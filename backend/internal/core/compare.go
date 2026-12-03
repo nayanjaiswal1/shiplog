@@ -141,6 +141,17 @@ func Category(pr *PR, shippedBefore map[string]bool) string {
 	return CatOther
 }
 
+// isReleasePR reports a release-please version-bump PR ("autorelease: pending/tagged").
+// ponytail: release-please only; add other release bots' labels when a project uses one.
+func isReleasePR(pr *PR) bool {
+	for _, l := range pr.Labels {
+		if strings.HasPrefix(l, "autorelease:") {
+			return true
+		}
+	}
+	return false
+}
+
 func allRemoved(files []File) bool {
 	if len(files) == 0 {
 		return false
@@ -192,6 +203,9 @@ func Compare(in CompareInput) Result {
 		prs := slices.Clone(rr.PRs)
 		slices.SortFunc(prs, func(a, b *PR) int { return a.MergedAt.Compare(b.MergedAt) })
 		for _, pr := range prs {
+			if isReleasePR(pr) {
+				continue // the version bump itself, not a change
+			}
 			cat := Category(pr, in.ShippedBefore)
 			ref := Ref(pr, cat)
 			res.Summary.Total++

@@ -17,6 +17,8 @@ func TestCompareCategoriesAndGaps(t *testing.T) {
 		{Repo: "o/api", Number: 4, MergedAt: at(4), Class: Classification{Type: "refactor", Breaking: true}, Feature: Link{"auth", RuleScope}},
 		{Repo: "o/api", Number: 5, MergedAt: at(5), Title: "Restyle"},
 		{Repo: "o/api", Number: 6, MergedAt: at(6), Class: Classification{Type: "chore"}},
+		{Repo: "o/api", Number: 7, MergedAt: at(7), Class: Classification{Type: "chore", Scope: "master"}, Feature: Link{"master", RuleScope},
+			Labels: []string{"autorelease: tagged"}}, // release PR: skipped entirely
 	}
 	res := Compare(CompareInput{
 		From: "v1.0.0", To: "v1.1.0", ShippedBefore: map[string]bool{"auth": true},
