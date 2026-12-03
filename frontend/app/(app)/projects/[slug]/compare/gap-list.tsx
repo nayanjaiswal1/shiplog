@@ -1,5 +1,5 @@
 import { BookX, CircleCheck, CircleDot, FlaskConicalOff, HelpCircle, OctagonX } from "lucide-react";
-import { EmptyState } from "@/shared/ui/empty-state";
+import { EmptyState } from "@nayanjaiswal1/kit/ui/empty-state";
 import type { Gap } from "@/lib/types";
 
 const KINDS: Record<string, { label: string; icon: typeof BookX }> = {

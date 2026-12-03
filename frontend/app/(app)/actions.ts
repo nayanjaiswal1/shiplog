@@ -2,7 +2,7 @@
 
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
-import { apiAction, authPost, type ActionResult } from "@/shared/api/server";
+import { apiAction, authPost, type ActionResult } from "@nayanjaiswal1/kit/api/server";
 
 const SLUG = /^[a-z0-9][a-z0-9-]{0,62}$/;
 

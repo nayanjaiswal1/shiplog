@@ -5,7 +5,7 @@ go 1.26.5
 require (
 	github.com/go-chi/chi/v5 v5.5.0
 	github.com/jackc/pgx/v5 v5.13.0
-	github.com/nayanjaiswal1/kit v0.1.0
+	github.com/nayanjaiswal1/kit v0.2.0
 	golang.org/x/oauth2 v0.38.0
 	gopkg.in/yaml.v3 v3.0.1
 )

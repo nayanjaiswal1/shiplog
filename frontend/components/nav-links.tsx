@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { FolderGit2, PlugZap } from "lucide-react";
-import { cn } from "@/shared/lib/utils";
+import { cn } from "@nayanjaiswal1/kit/lib/utils";
 
 const LINKS = [
   { href: "/projects", label: "Projects", icon: FolderGit2 },

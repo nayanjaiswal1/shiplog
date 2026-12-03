@@ -1,9 +1,9 @@
 import type { Metadata } from "next";
 import { KeyRound } from "lucide-react";
-import { apiGet } from "@/shared/api/server";
-import { CopyButton } from "@/shared/ui/copy-button";
-import { EmptyState } from "@/shared/ui/empty-state";
-import { PageHeader } from "@/shared/ui/page-header";
+import { apiGet } from "@nayanjaiswal1/kit/api/server";
+import { CopyButton } from "@nayanjaiswal1/kit/ui/copy-button";
+import { EmptyState } from "@nayanjaiswal1/kit/ui/empty-state";
+import { PageHeader } from "@nayanjaiswal1/kit/ui/page-header";
 import { RelativeTime } from "@/components/relative-time";
 import type { McpToken } from "@/lib/types";
 import { CreateTokenForm } from "./create-token-form";

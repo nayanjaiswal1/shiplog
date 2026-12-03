@@ -56,6 +56,11 @@ func newApp(ctx context.Context) (*app, error) {
 		pool.Close()
 		return nil, err
 	}
+	// kit's session tables; 001_init.sql already created them, so this records the baseline.
+	if err := auth.Migrate(ctx, pool); err != nil {
+		pool.Close()
+		return nil, err
+	}
 	vault, err := secrets.New(cfg.EncryptionKey, cfg.EncryptionKeyPrevious)
 	if err != nil {
 		pool.Close()

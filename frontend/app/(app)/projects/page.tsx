@@ -1,10 +1,10 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { FileCode2, FolderGit2, Plus } from "lucide-react";
-import { apiGet } from "@/shared/api/server";
-import { Button } from "@/shared/ui/button";
-import { EmptyState } from "@/shared/ui/empty-state";
-import { PageHeader } from "@/shared/ui/page-header";
+import { apiGet } from "@nayanjaiswal1/kit/api/server";
+import { Button } from "@nayanjaiswal1/kit/ui/button";
+import { EmptyState } from "@nayanjaiswal1/kit/ui/empty-state";
+import { PageHeader } from "@nayanjaiswal1/kit/ui/page-header";
 import { Pagination } from "@/components/pagination";
 import { RelativeTime } from "@/components/relative-time";
 import type { Page, ProjectSummary } from "@/lib/types";

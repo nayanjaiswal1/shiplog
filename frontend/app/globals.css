@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @import "tw-animate-css";
+@source "../node_modules/@nayanjaiswal1/kit/web";
 
 /* Design tokens, shared with MindForge (ink-blue accent). Components never
    hard-code colours, radii or shadows and never use `dark:` variants: each

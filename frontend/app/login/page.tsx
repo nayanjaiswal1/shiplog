@@ -2,24 +2,18 @@ import type { Metadata } from "next";
 import { CircleAlert } from "lucide-react";
 import { GitHubMark } from "@/components/github-mark";
 import { Logo } from "@/components/logo";
-import { apiTry } from "@/shared/api/server";
-import { AuthPageShell } from "@/shared/auth/auth-shell";
-import { Button } from "@/shared/ui/button";
+import { apiTry } from "@nayanjaiswal1/kit/api/server";
+import { AuthPageShell } from "@nayanjaiswal1/kit/auth/auth-shell";
+import { signInErrorMessage } from "@nayanjaiswal1/kit/auth/errors";
+import { Button } from "@nayanjaiswal1/kit/ui/button";
 import { BrandPanel } from "./brand-panel";
 import { DevLoginButton } from "./dev-login-button";
 
 export const metadata: Metadata = { title: "Sign in" };
 
-const ERRORS: Record<string, string> = {
-  state_mismatch: "The sign-in link expired. Start again.",
-  missing_code: "GitHub sign-in was cancelled.",
-  account_error: "Could not read your GitHub account. Start again.",
-  missing_token: "The sign-in link expired. Start again.",
-  exchange_failed: "Sign-in could not be completed. Start again.",
-};
-
 export default async function LoginPage({ searchParams }: { searchParams: Promise<{ error?: string; next?: string }> }) {
-  const { error, next } = await searchParams;
+  const { error: errorCode, next } = await searchParams;
+  const error = signInErrorMessage(errorCode);
   const methods = await apiTry<{ github: boolean; dev: boolean }>("/api/auth/methods");
 
   return (
@@ -34,7 +28,7 @@ export default async function LoginPage({ searchParams }: { searchParams: Promis
         {error ? (
           <p role="alert" className="alert-error">
             <CircleAlert aria-hidden className="mt-0.5 size-4 shrink-0" />
-            {ERRORS[error] ?? "Sign-in failed. Start again."}
+            {error}
           </p>
         ) : null}
         {!methods.ok ? (

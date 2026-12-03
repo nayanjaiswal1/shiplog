@@ -4,8 +4,8 @@ import { RefreshCw } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useEffect, useTransition } from "react";
 import { toast } from "sonner";
-import { Button } from "@/shared/ui/button";
-import { Card } from "@/shared/ui/card";
+import { Button } from "@nayanjaiswal1/kit/ui/button";
+import { Card } from "@nayanjaiswal1/kit/ui/card";
 import type { SyncRun } from "@/lib/types";
 import { startSync } from "../../actions";
 

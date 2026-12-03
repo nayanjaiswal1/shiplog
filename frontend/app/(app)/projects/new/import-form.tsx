@@ -5,10 +5,10 @@ import { useRouter } from "next/navigation";
 import { useForm } from "react-hook-form";
 import { toast } from "sonner";
 import { z } from "zod";
-import { Button } from "@/shared/ui/button";
-import { Card } from "@/shared/ui/card";
-import { Field } from "@/shared/ui/field";
-import { Textarea } from "@/shared/ui/textarea";
+import { Button } from "@nayanjaiswal1/kit/ui/button";
+import { Card } from "@nayanjaiswal1/kit/ui/card";
+import { Field } from "@nayanjaiswal1/kit/ui/field";
+import { Textarea } from "@nayanjaiswal1/kit/ui/textarea";
 import { importProjects } from "../../actions";
 
 const EXAMPLE = `projects:
