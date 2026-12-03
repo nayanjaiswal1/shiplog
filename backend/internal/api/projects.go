@@ -88,12 +88,12 @@ func (h *Handler) get(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	versions, err := h.Reports.Versions(r.Context(), p)
+	versions, unreleased, err := h.Reports.Versions(r.Context(), p)
 	if err != nil {
 		serverError(w, "versions", err)
 		return
 	}
-	httputil.WriteJSON(w, http.StatusOK, map[string]any{"project": p, "versions": versions})
+	httputil.WriteJSON(w, http.StatusOK, map[string]any{"project": p, "versions": versions, "unreleased": unreleased})
 }
 
 // checkRepos confirms the caller's GitHub token can read every repo and

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -122,22 +123,52 @@ func (rp *Reports) repoTags(ctx context.Context, repoID string) (map[string]stri
 }
 
 // Versions lists the project's version tags across repos, newest first.
-func (rp *Reports) Versions(ctx context.Context, p projects.Project) ([]string, error) {
+// Version is one release tag of a project: when it was cut (latest across
+// repos) and how many merged PRs it shipped.
+type Version struct {
+	Name string    `json:"name"`
+	Date time.Time `json:"date"`
+	PRs  int       `json:"prs"`
+}
+
+// Versions lists the project's version tags, newest first, and the number of
+// PRs merged after each repo's latest tag (waiting for the next release). PRs
+// without a release that predate a tag are history, not waiting.
+func (rp *Reports) Versions(ctx context.Context, p projects.Project) ([]Version, int, error) {
 	ids := repoIDs(p)
-	rows, err := rp.pool.Query(ctx, `SELECT DISTINCT name FROM tags WHERE repo_id = ANY($1)`, ids)
+	rows, err := rp.pool.Query(ctx, `
+		SELECT t.name, max(t.committed_at),
+		       (SELECT count(*) FROM pull_requests pr WHERE pr.repo_id = ANY($1) AND pr.release_tag = t.name)
+		FROM tags t WHERE t.repo_id = ANY($1) GROUP BY t.name`, ids)
 	if err != nil {
-		return nil, fmt.Errorf("report: versions: %w", err)
+		return nil, 0, fmt.Errorf("report: versions: %w", err)
 	}
-	names, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
-		return nil, fmt.Errorf("report: versions: %w", err)
+	byName := map[string]Version{}
+	names := []string{}
+	for rows.Next() {
+		var v Version
+		if err := rows.Scan(&v.Name, &v.Date, &v.PRs); err != nil {
+			rows.Close()
+			return nil, 0, fmt.Errorf("report: versions: %w", err)
+		}
+		byName[v.Name] = v
+		names = append(names, v.Name)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, fmt.Errorf("report: versions: %w", err)
 	}
 	sorted := core.SortVersions(names)
-	out := make([]string, 0, len(sorted))
+	out := make([]Version, 0, len(sorted))
 	for i := len(sorted) - 1; i >= 0; i-- {
-		out = append(out, sorted[i])
+		out = append(out, byName[sorted[i]])
 	}
-	return out, nil
+	var unreleased int
+	if err := rp.pool.QueryRow(ctx,
+		`SELECT count(*) FROM pull_requests pr WHERE pr.repo_id = ANY($1) AND pr.release_tag = ''
+		   AND pr.merged_at > coalesce((SELECT max(committed_at) FROM tags t WHERE t.repo_id = pr.repo_id), '-infinity')`, ids).Scan(&unreleased); err != nil {
+		return nil, 0, fmt.Errorf("report: unreleased: %w", err)
+	}
+	return out, unreleased, nil
 }
 
 func repoIDs(p projects.Project) []string {

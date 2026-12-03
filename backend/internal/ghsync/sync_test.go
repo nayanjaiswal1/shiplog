@@ -155,6 +155,14 @@ func TestSyncThenCompare(t *testing.T) {
 		t.Fatalf("stats = %+v", st)
 	}
 
+	vs, unreleased, err := report.New(pool).Versions(ctx, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vs) != 2 || vs[0].Name != "v0.2.0" || vs[0].PRs != 3 || vs[1].PRs != 0 || unreleased != 0 || vs[0].Date.IsZero() {
+		t.Fatalf("versions = %+v unreleased = %d", vs, unreleased)
+	}
+
 	res, err := report.New(pool).Compare(ctx, p, "v0.1.0", "v0.2.0")
 	if err != nil {
 		t.Fatal(err)
