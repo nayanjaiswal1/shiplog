@@ -154,7 +154,7 @@ html[data-theme="dark"]  { color-scheme: dark; }
     transition: transform var(--duration-normal) var(--ease-smooth);
   }
   .segmented-item {
-    @apply relative inline-flex h-9 min-w-11 cursor-pointer items-center justify-center gap-1.5 rounded-pill px-3.5 text-sm font-medium text-muted-foreground no-underline hover:no-underline;
+    @apply relative inline-flex h-9 min-w-11 cursor-pointer items-center whitespace-nowrap justify-center gap-1.5 rounded-pill px-3.5 text-sm font-medium text-muted-foreground no-underline hover:no-underline;
     transition: color var(--duration-fast);
   }
   .segmented-item:hover,
