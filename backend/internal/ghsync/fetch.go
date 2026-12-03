@@ -190,9 +190,14 @@ func (s *Syncer) storePull(ctx context.Context, gh *github.Client, repoID, base 
 		if _, err := tx.Exec(ctx, `DELETE FROM pr_files WHERE repo_id = $1 AND pr_number = $2`, repoID, pr.Number); err != nil {
 			return fmt.Errorf("clear files of #%d: %w", pr.Number, err)
 		}
-		rows := make([][]any, len(files))
-		for i, f := range files {
-			rows[i] = []any{repoID, pr.Number, f.Filename, f.Status, f.Additions, f.Deletions}
+		// The files API can repeat a path across pages; keep one row per path.
+		rows := make([][]any, 0, len(files))
+		seen := make(map[string]bool, len(files))
+		for _, f := range files {
+			if !seen[f.Filename] {
+				seen[f.Filename] = true
+				rows = append(rows, []any{repoID, pr.Number, f.Filename, f.Status, f.Additions, f.Deletions})
+			}
 		}
 		if _, err := tx.CopyFrom(ctx, pgx.Identifier{"pr_files"},
 			[]string{"repo_id", "pr_number", "path", "status", "additions", "deletions"}, pgx.CopyFromRows(rows)); err != nil {
