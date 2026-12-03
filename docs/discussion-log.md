@@ -1,0 +1,45 @@
+# Discussion log
+
+How the design got to its current shape, in order. Dates: 2026-12-03.
+
+1. **Problem raised.** We ship many features and fixes but have no single track of them. Release notes, product docs, TestRail and automation code are four sources of truth.
+   → Proposal: give every feature one ID and have every artifact reference it; generate release notes and a traceability matrix from those links.
+
+2. **"How do we know what is new vs fixed vs changed compared to old?"**
+   → Compare two git tags. Commit type (`feat` / `fix`) says fixed vs new; whether the feature existed before says new vs changed; test/doc files in the range say tested/documented. Any two versions can be compared.
+
+3. **"Replace all these tools with a new tool, with GitHub."**
+   → GitHub-native mapping: repo = data, tags = versions, Actions = automation, Pages = site, issues = test runs.
+
+4. **"It should auto-update and be queryable."**
+   → Dropped the hand-maintained feature registry. The PR is the unit of truth; everything is derived from PRs, tags, issues and CI. Query in plain English through an AI, or SQL.
+
+5. **"New product or part of MindForge?"**
+   → New product. MindForge is a learning platform (students); this is engineering tooling (teams). MindForge is the first real user and test data (≈570 commits, tags v0.2–v0.4, conventional PR titles).
+
+6. **"Multiple projects, all metadata, end to end."**
+   → Workspace → Project → Repos → Components hierarchy; full metadata table; linking rules; architecture; phases; risks. Multi-team implies Postgres for the hosted phase.
+
+7. **"Phase 1 should let users connect their existing AI to do code → human text."**
+   → Phase 1 is an MCP server. Rule: facts from code, prose from the user's AI. No database; GitHub is the store; outputs are written back to GitHub.
+
+8. **"But we need a UI."**
+   → Same core, three surfaces: MCP, web UI (`shiplog ui`, local), CLI/Action. AI text reaches the UI by being saved to GitHub; optional BYO API key for in-UI generation.
+
+9. **"How do we see, assign, mark in testing, schedule retest, test flow and test cases?"**
+   → Test lifecycle (In dev → Ready for test → In testing → Passed/Failed → Retest → Released), automatic transitions via Action, cases as markdown in the repo, test items as issues, status/date/assignee in GitHub Projects, run screen and test board in the UI.
+
+10. **Repo and tickets created** from this design (milestones per phase).
+
+## Decisions taken
+
+- Separate product, MindForge as first user
+- PR = unit of truth, no manual registry
+- Facts deterministic, AI writes prose only, bring-your-own AI over MCP
+- GitHub is the store in phase 1; Postgres only when hosted / multi-team
+- TypeScript for phase 1 (one-line `npx` install); hosted backend stack decided in phase 2
+- Private repo until the license decision is made
+
+## Still open
+
+See [design.md §13](design.md#13-open-decisions).
