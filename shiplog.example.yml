@@ -1,0 +1,13 @@
+# shiplog.yml: projects, their repos and optional classification overrides.
+# Validate: cd backend && go run ./cmd/shiplog check ../shiplog.example.yml
+projects:
+  mindforge:                       # slug: lowercase letters, digits, dashes
+    name: MindForge
+    repos: [nayanjaiswal1/lms]
+    components:                    # path globs inside a repo
+      backend: "backend/**"
+      frontend: "frontend/**"
+    overrides:
+      tests: ["e2e/**"]            # extra test-file globs
+      docs: ["handbook/**"]        # extra doc-file globs
+      features: { accounts: auth } # conventional scope -> feature key
