@@ -1,0 +1,212 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+/* Design tokens, shared with MindForge (ink-blue accent). Components never
+   hard-code colours, radii or shadows and never use `dark:` variants: each
+   colour is one light-dark() value, resolved by `color-scheme`, which
+   html[data-theme] forces and otherwise follows the OS. See docs/design-language.md. */
+
+@theme inline {
+  --color-background:             light-dark(hsl(210 40% 98%), hsl(222 47% 8%));
+  --color-foreground:             light-dark(hsl(222 47% 11%), hsl(220 14% 92%));
+  --color-card:                   light-dark(hsl(0 0% 100%), hsl(221 39% 11%));
+  --color-card-foreground:        light-dark(hsl(222 47% 11%), hsl(220 14% 92%));
+  --color-popover:                light-dark(hsl(0 0% 100%), hsl(221 39% 11%));
+  --color-popover-foreground:     light-dark(hsl(222 47% 11%), hsl(220 14% 92%));
+  --color-primary:                light-dark(hsl(225 41% 29%), hsl(225 65% 74%));
+  --color-primary-foreground:     light-dark(hsl(0 0% 100%), hsl(222 47% 11%));
+  --color-secondary:              light-dark(hsl(210 40% 96%), hsl(217 33% 17%));
+  --color-secondary-foreground:   light-dark(hsl(222 47% 11%), hsl(220 14% 92%));
+  --color-muted:                  light-dark(hsl(210 40% 96%), hsl(217 33% 14%));
+  --color-muted-foreground:       light-dark(hsl(215 19% 35%), hsl(218 11% 65%));
+  --color-accent:                 light-dark(hsl(210 25% 94%), hsl(217 33% 17%));
+  --color-accent-foreground:      light-dark(hsl(222 47% 11%), hsl(220 14% 92%));
+  --color-destructive:            light-dark(hsl(0 72% 42%), hsl(0 84% 66%));
+  --color-destructive-foreground: light-dark(hsl(0 0% 98%), hsl(0 0% 0%));
+  --color-success:                light-dark(hsl(142 76% 27%), hsl(142 70% 50%));
+  --color-success-foreground:     light-dark(hsl(0 0% 100%), hsl(0 0% 0%));
+  --color-warning:                light-dark(hsl(32 95% 29%), hsl(38 92% 55%));
+  --color-warning-foreground:     light-dark(hsl(0 0% 100%), hsl(0 0% 0%));
+  --color-border:                 light-dark(hsl(214 32% 91%), hsl(215 28% 17%));
+  --color-input:                  light-dark(hsl(240 4% 56%), hsl(20 6% 40%));
+  --color-ring:                   var(--color-primary);
+  --color-sidebar:                light-dark(hsl(210 40% 96%), hsl(222 47% 7%));
+  --color-sidebar-border:         light-dark(hsl(214 32% 91%), hsl(215 28% 17%));
+  --color-code-inline:            light-dark(hsl(30 12% 91%), hsl(25 10% 18%));
+  --color-code-inline-foreground: light-dark(hsl(25 35% 24%), hsl(35 35% 82%));
+  --color-code:                   hsl(240 21% 15%);   /* editor-dark in both themes */
+  --color-code-foreground:        hsl(226 64% 88%);
+  --color-code-muted:             hsl(228 24% 72%);
+
+  /* Change categories: always shown with a glyph and a word, never colour alone. */
+  --color-cat-new:      light-dark(hsl(142 76% 27%), hsl(142 70% 50%));
+  --color-cat-changed:  light-dark(hsl(225 60% 42%), hsl(225 65% 74%));
+  --color-cat-fixed:    light-dark(hsl(32 95% 30%), hsl(38 92% 55%));
+  --color-cat-removed:  light-dark(hsl(0 72% 42%), hsl(0 84% 66%));
+  --color-cat-other:    var(--color-muted-foreground);
+
+  --radius-sm:   4px;
+  --radius-md:   8px;
+  --radius-lg:   10px;
+  --radius-xl:   16px;
+  --radius-pill: 9999px;
+
+  --shadow-card:   0 1px 2px color-mix(in srgb, var(--color-foreground) 9%, transparent),
+                   0 2px 4px color-mix(in srgb, var(--color-foreground) 5%, transparent),
+                   0 0 0 1px color-mix(in srgb, var(--color-foreground) 2%, transparent);
+  --shadow-raised: 0 2px 4px color-mix(in srgb, var(--color-foreground) 5%, transparent),
+                   0 4px 8px color-mix(in srgb, var(--color-foreground) 9%, transparent),
+                   0 8px 16px color-mix(in srgb, var(--color-foreground) 10%, transparent);
+
+  --duration-fast:   120ms;
+  --duration-normal: 200ms;
+  --ease-smooth: cubic-bezier(0.22, 1, 0.36, 1);
+
+  /* Tailwind only makes z-<name> utilities from the --z-index-* namespace. */
+  --z-index-raised: 10;
+  --z-index-sticky: 200;
+  --z-index-toast:  500;
+
+  --font-sans: var(--font-plus-jakarta), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-jetbrains-mono), ui-monospace, monospace;
+}
+
+/* No data-theme: follow the OS. */
+html                    { color-scheme: light dark; }
+html[data-theme="light"] { color-scheme: light; }
+html[data-theme="dark"]  { color-scheme: dark; }
+
+@layer base {
+  *, *::before, *::after { @apply border-border; }
+
+  html {
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+    /* Compact density from 640px up: every rem (type and spacing) scales to a
+       14px base. Phones keep 16px so body text and inputs stay readable. */
+    @media (width >= 40rem) { font-size: 87.5%; }
+  }
+  body {
+    @apply bg-background text-foreground font-sans antialiased;
+    scrollbar-gutter: stable;
+    touch-action: manipulation;
+  }
+  h1 { @apply text-xl sm:text-2xl font-semibold tracking-tight leading-tight; text-wrap: balance; }
+  h2 { @apply text-base font-semibold tracking-tight leading-snug; text-wrap: balance; }
+  h3 { @apply text-sm font-semibold leading-snug; }
+  p  { @apply leading-6; text-wrap: pretty; }
+  a  { @apply text-primary underline-offset-4 hover:underline; }
+  code { @apply font-mono text-[0.857em] bg-code-inline text-code-inline-foreground rounded-sm px-1.5 py-0.5; }
+  pre  { @apply font-mono text-sm bg-code text-code-foreground rounded-lg p-4 overflow-x-auto leading-relaxed; }
+  pre code { @apply bg-transparent p-0 text-inherit; }
+  select { @apply bg-background text-foreground; }
+
+  /* One focus ring for every interactive element; components never redefine it. */
+  :focus-visible { @apply outline-none ring-2 ring-ring ring-offset-2 ring-offset-background; }
+  .focus-inset :focus-visible { @apply ring-inset ring-offset-0; }
+
+  ::selection { background-color: color-mix(in srgb, var(--color-primary) 18%, transparent); }
+  * { scrollbar-width: thin; scrollbar-color: var(--color-border) transparent; }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+  }
+}
+
+@layer components {
+  /* ── Page frame ─────────────────────────────────────────────── */
+  .page-header      { @apply flex flex-wrap items-end justify-between gap-4 pb-6; }
+  .page-title       { @apply text-xl sm:text-2xl font-semibold tracking-tight; }
+  .page-description { @apply text-sm text-muted-foreground; }
+  .section-title    { @apply text-base font-semibold tracking-tight; }
+  .eyebrow          { @apply text-xs font-medium text-muted-foreground; }
+
+  /* ── Surfaces ───────────────────────────────────────────────── */
+  .card-base   { @apply rounded-lg border border-border bg-card text-card-foreground; box-shadow: var(--shadow-card); }
+  .card-header { @apply flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3; }
+  .row-link    { @apply transition-colors hover:bg-accent/60; transition-duration: var(--duration-fast); }
+  .skeleton    { @apply bg-muted rounded-md animate-pulse; }
+
+  /* ── Empty state: icon, title, one sentence, next action ────── */
+  .empty-state      { @apply flex flex-col items-center gap-3 px-6 py-14 text-center; }
+  .empty-state-icon { @apply flex size-11 items-center justify-center rounded-lg bg-muted text-muted-foreground; }
+
+  /* ── Inline alerts ──────────────────────────────────────────── */
+  .alert-error   { @apply flex items-start gap-2 rounded-md border border-destructive/25 bg-destructive/10 px-3 py-2.5 text-sm text-destructive; }
+  .alert-warning { @apply flex items-start gap-2 rounded-md border border-warning/25 bg-warning/10 px-3 py-2.5 text-sm text-foreground; }
+
+  /* ── Status chips ───────────────────────────────────────────── */
+  .chip            { @apply inline-flex items-center gap-1.5 whitespace-nowrap rounded-pill border px-2 py-0.5 text-xs font-medium; }
+  .chip-success    { @apply border-success/25 bg-success/10 text-success; }
+  .chip-warning    { @apply border-warning/25 bg-warning/10 text-warning; }
+  .chip-danger     { @apply border-destructive/25 bg-destructive/10 text-destructive; }
+  .chip-muted      { @apply border-border bg-muted text-muted-foreground; }
+  .chip-primary    { @apply border-primary/25 bg-primary/10 text-primary; }
+  .tag-chip        { @apply inline-flex items-center rounded-sm border border-border bg-card px-1.5 py-0.5 font-mono text-xs text-foreground; }
+
+  /* ── Segmented switch: one pill slides to the active item. Set --i (active index)
+     and --n (item count) on .segmented-pill; keep the pill mounted so it animates. ── */
+  .segmented      { @apply relative inline-grid grid-flow-col auto-cols-fr items-center rounded-pill border border-border bg-card p-0.5; }
+  .segmented-pill {
+    @apply pointer-events-none absolute top-0.5 bottom-0.5 left-0.5 rounded-pill bg-primary/12;
+    width: calc((100% - 0.25rem) / var(--n, 1));
+    transform: translateX(calc(var(--i, 0) * 100%));
+    transition: transform var(--duration-normal) var(--ease-smooth);
+  }
+  .segmented-item {
+    @apply relative inline-flex h-9 min-w-11 cursor-pointer items-center justify-center gap-1.5 rounded-pill px-3.5 text-sm font-medium text-muted-foreground no-underline hover:no-underline;
+    transition: color var(--duration-fast);
+  }
+  .segmented-item:hover,
+  .segmented-item[aria-selected="true"],
+  .segmented-item[aria-pressed="true"],
+  .segmented-item[aria-current="page"] { @apply text-foreground; }
+  .segmented-icon .segmented-item { @apply px-0 w-9; }
+
+  /* ── Release timeline rail ──────────────────────────────────── */
+  .timeline      { @apply relative flex flex-col; }
+  .timeline::before { content: ""; @apply absolute top-3 bottom-3 left-[0.6875rem] w-px bg-border; }
+  .timeline-node { @apply relative z-raised mt-1 flex size-6 shrink-0 items-center justify-center rounded-pill border border-border bg-card; }
+
+  /* ── Tables ─────────────────────────────────────────────────── */
+  .data-table    { @apply w-full border-collapse text-sm; }
+  .data-table th { @apply border-b border-border px-4 py-2.5 text-left text-xs font-medium text-muted-foreground; }
+  .data-table td { @apply border-b border-border px-4 py-3 align-middle; }
+  .data-table tbody tr:last-child td { @apply border-b-0; }
+
+  /* ── Touch targets: WCAG 2.5.5 ──────────────────────────────── */
+  .touch-target { @apply inline-flex min-h-11 min-w-11 items-center justify-center; }
+}
+
+/* Table rows become stacked cards below 40rem. Unlayered so it beats per-cell
+   utilities. Cell labels come from data-label (adapted from MindForge). */
+@media (width < 40rem) {
+  .table-cards { border: 0; background: transparent; box-shadow: none; }
+  .table-cards table, .table-cards tbody { display: block; width: 100%; }
+  .table-cards thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  .table-cards tbody { display: flex; flex-direction: column; gap: 0.75rem; }
+  .table-cards tr {
+    display: block;
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-lg);
+    background: var(--color-card);
+    box-shadow: var(--shadow-card);
+    padding: 0 1rem 0.5rem;
+  }
+  .table-cards td {
+    display: flex; align-items: center; justify-content: space-between; gap: 1rem;
+    padding: 0.375rem 0; border: 0; text-align: right; overflow-wrap: anywhere;
+  }
+  .table-cards tr > td:first-child {
+    justify-content: flex-start; text-align: left;
+    margin: 0 -1rem 0.375rem; padding: 0.75rem 1rem;
+    border-bottom: 1px solid var(--color-border);
+  }
+  .table-cards td[data-label]::before {
+    content: attr(data-label);
+    flex-shrink: 0; text-align: left; font-size: 0.75rem; font-weight: 500;
+    color: var(--color-muted-foreground);
+  }
+  .table-cards tr > td:first-child::before { content: none; }
+  .table-cards td:empty { display: none; }
+}
