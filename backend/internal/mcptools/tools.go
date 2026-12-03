@@ -11,7 +11,7 @@ import (
 	"github.com/nayanjaiswal1/shiplog/backend/internal/manifest"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/projects"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/report"
-	"github.com/nayanjaiswal1/shiplog/backend/pkg/mcp"
+	"github.com/nayanjaiswal1/kit/mcp"
 )
 
 // Instructions tells the model how the tools fit together.

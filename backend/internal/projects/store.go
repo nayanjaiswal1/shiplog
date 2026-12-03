@@ -14,7 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/nayanjaiswal1/shiplog/backend/internal/manifest"
-	"github.com/nayanjaiswal1/shiplog/backend/pkg/db"
+	"github.com/nayanjaiswal1/kit/db"
 )
 
 var (

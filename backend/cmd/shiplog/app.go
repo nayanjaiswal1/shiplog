@@ -20,13 +20,13 @@ import (
 	"github.com/nayanjaiswal1/shiplog/backend/internal/report"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/store/migrations"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/users"
-	"github.com/nayanjaiswal1/shiplog/backend/pkg/auth"
-	"github.com/nayanjaiswal1/shiplog/backend/pkg/db"
-	"github.com/nayanjaiswal1/shiplog/backend/pkg/httputil"
-	"github.com/nayanjaiswal1/shiplog/backend/pkg/mcp"
-	"github.com/nayanjaiswal1/shiplog/backend/pkg/middleware"
-	"github.com/nayanjaiswal1/shiplog/backend/pkg/oauth"
-	"github.com/nayanjaiswal1/shiplog/backend/pkg/secrets"
+	"github.com/nayanjaiswal1/kit/auth"
+	"github.com/nayanjaiswal1/kit/db"
+	"github.com/nayanjaiswal1/kit/httputil"
+	"github.com/nayanjaiswal1/kit/mcp"
+	"github.com/nayanjaiswal1/kit/middleware"
+	"github.com/nayanjaiswal1/kit/oauth"
+	"github.com/nayanjaiswal1/kit/secrets"
 )
 
 // version is set at build time with -ldflags "-X main.version=...".

@@ -17,8 +17,8 @@ import (
 	"github.com/nayanjaiswal1/shiplog/backend/internal/projects"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/report"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/users"
-	"github.com/nayanjaiswal1/shiplog/backend/pkg/auth"
-	"github.com/nayanjaiswal1/shiplog/backend/pkg/httputil"
+	"github.com/nayanjaiswal1/kit/auth"
+	"github.com/nayanjaiswal1/kit/httputil"
 )
 
 // Handler serves the project endpoints.

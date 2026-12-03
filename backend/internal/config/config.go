@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nayanjaiswal1/shiplog/backend/pkg/envconf"
+	"github.com/nayanjaiswal1/kit/envconf"
 )
 
 // Config is the server configuration.

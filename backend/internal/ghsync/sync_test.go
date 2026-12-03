@@ -18,8 +18,8 @@ import (
 	"github.com/nayanjaiswal1/shiplog/backend/internal/report"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/store/migrations"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/users"
-	"github.com/nayanjaiswal1/shiplog/backend/pkg/db/dbtest"
-	"github.com/nayanjaiswal1/shiplog/backend/pkg/secrets"
+	"github.com/nayanjaiswal1/kit/db/dbtest"
+	"github.com/nayanjaiswal1/kit/secrets"
 )
 
 var day = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)

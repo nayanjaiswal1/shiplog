@@ -9,8 +9,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/nayanjaiswal1/shiplog/backend/pkg/auth"
-	"github.com/nayanjaiswal1/shiplog/backend/pkg/mcp"
+	"github.com/nayanjaiswal1/kit/auth"
+	"github.com/nayanjaiswal1/kit/mcp"
 )
 
 // MCPTokenPrefix marks shiplog MCP tokens so secret scanners can spot them.
