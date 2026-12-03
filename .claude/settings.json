@@ -1,0 +1,19 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(**/bun.lock)",
+      "Read(**/package-lock.json)",
+      "Read(**/go.sum)",
+      "Read(**/.env)",
+      "Read(docs/screenshots/**)"
+    ]
+  },
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Write|Edit",
+        "hooks": [{ "type": "command", "command": "bash .claude/hooks/post-edit.sh" }]
+      }
+    ]
+  }
+}
