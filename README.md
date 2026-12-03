@@ -6,7 +6,53 @@ Replaces the separate sources of truth teams usually keep: release notes, produc
 
 - **Facts come from code.** PRs, tags, issues and CI runs are read from GitHub and classified/linked deterministically.
 - **Prose comes from your own AI.** shiplog ships an MCP server; Claude, Cursor or Copilot turn the facts into release notes, docs and test cases.
-- **GitHub stays the store.** Outputs are written back as Releases, PRs, issues and repo files. No separate database in phase 1.
-- **A UI for everyone else.** `shiplog ui` serves dashboards: compare versions, test board, run screen, release readiness.
+- **GitHub stays the source of truth.** shiplog syncs it into Postgres; outputs are written back as Releases, PRs, issues and repo files.
+- **A UI for everyone else.** Compare versions, test board, run screen, release readiness.
 
-Status: design. See [docs/design.md](docs/design.md) and the [discussion log](docs/discussion-log.md). Work is tracked in issues by milestone.
+Status: MVP (auth, projects, GitHub sync, compare, MCP read tools). See [docs/design.md](docs/design.md) and the [discussion log](docs/discussion-log.md). Work is tracked in issues by milestone.
+
+## Screens
+
+| Compare | Project |
+|---|---|
+| ![Compare two releases](docs/screenshots/compare-features-desktop-light.png) | ![Project with release timeline](docs/screenshots/project-desktop-dark.png) |
+
+Every screen at desktop and mobile width, light and dark: [docs/screenshots](docs/screenshots). Design notes: [docs/design-language.md](docs/design-language.md).
+
+## Run it locally
+
+Needs Go 1.26+, Bun 1.4+, Docker (for Postgres) and the GitHub CLI.
+
+```sh
+make db            # throwaway Postgres "shiplog-pg" on 127.0.0.1:55432
+make env           # writes backend/.env with fresh secrets (never commit it)
+make dev-backend   # API on 127.0.0.1:8080, runs migrations on start
+make dev-frontend  # web UI on http://localhost:3000
+make test          # Go tests (DB tests use the same Postgres) + frontend tests
+make db-rm         # remove the Postgres container
+```
+
+### Sign-in
+
+- **Local:** with `SHIPLOG_DEV=1`, no OAuth app configured and the API bound to localhost, the login page offers "Sign in with local gh CLI" (uses `gh auth token`).
+- **GitHub OAuth:** create an OAuth app at GitHub → Settings → Developer settings → OAuth Apps with callback URL `http://localhost:3000/api/auth/github/callback`, then set `SHIPLOG_GITHUB_CLIENT_ID` and `SHIPLOG_GITHUB_CLIENT_SECRET` in `backend/.env`. shiplog asks for the `repo` and `read:user` scopes. Configuring OAuth turns the local login off.
+
+### Projects
+
+Create a project in the UI, add repos (`owner/name`), press **Sync now**, then **Compare** two version tags. Projects can also be imported from a `shiplog.yml` (see `shiplog.example.yml`; validate with `go run ./cmd/shiplog check ../shiplog.yml` from `backend/`).
+
+### MCP
+
+Create a token under **MCP access**, then for Claude Code:
+
+```sh
+claude mcp add --transport http shiplog http://localhost:3000/mcp --header "Authorization: Bearer <token>"
+```
+
+Tools: `list_projects`, `compare_releases`, `get_change`, `feature_status`, `find_gaps`. Prompts: `release-notes`, `what-changed`, `retest-plan`, `feature-doc`, `test-cases-from-pr`.
+
+### Layout
+
+- `backend/pkg/` generic packages (sessions, OAuth, DB + migrations, HTTP helpers, MCP transport). No shiplog imports.
+- `backend/internal/` shiplog: config, GitHub client, sync, classify/link/compare, MCP tools, API.
+- `frontend/shared/` reusable UI, API client and auth shell. No shiplog imports.

@@ -1,0 +1,177 @@
+// Package github is a small REST client for the endpoints shiplog reads. It
+// follows Link pagination, sends conditional requests (ETag) and waits out
+// rate limits instead of failing half way.
+package github
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// ErrNotFound is returned for 404 (missing, or no access with this token).
+var ErrNotFound = errors.New("github: not found")
+
+// ErrUnauthorized is returned for 401 (token revoked or expired).
+var ErrUnauthorized = errors.New("github: token rejected")
+
+// maxRateWait bounds how long one request waits for a rate-limit reset.
+const maxRateWait = 20 * time.Minute
+
+// Client calls the GitHub REST API with one user's token.
+type Client struct {
+	base  string
+	token string
+	http  *http.Client
+}
+
+// New returns a client for base (https://api.github.com, or a test server).
+func New(base, token string) *Client {
+	return &Client{base: strings.TrimRight(base, "/"), token: token, http: &http.Client{Timeout: 60 * time.Second}}
+}
+
+// Response is the part of a reply callers need beyond the body.
+type Response struct {
+	ETag        string
+	NotModified bool
+	Next        string // absolute URL of the next page, "" on the last
+}
+
+// Get fetches path (relative "/repos/..." or an absolute Next URL) into out.
+// When etag is set and the resource is unchanged, it returns NotModified and
+// leaves out untouched (a 304 costs no rate limit).
+func (c *Client) Get(ctx context.Context, path, etag string, out any) (Response, error) {
+	url := path
+	if strings.HasPrefix(path, "/") {
+		url = c.base + path
+	}
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return Response{}, fmt.Errorf("github: build request: %w", err)
+		}
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+		req.Header.Set("Authorization", "Bearer "+c.token)
+		if etag != "" {
+			req.Header.Set("If-None-Match", etag)
+		}
+		resp, err := c.http.Do(req)
+		if err != nil {
+			if attempt < 3 && ctx.Err() == nil {
+				if err := sleep(ctx, backoff(attempt)); err != nil {
+					return Response{}, err
+				}
+				continue
+			}
+			return Response{}, fmt.Errorf("github: GET %s: %w", redactURL(url), err)
+		}
+		wait, retry := retryAfter(resp, attempt)
+		if retry {
+			_ = drain(resp)
+			if wait > maxRateWait {
+				return Response{}, fmt.Errorf("github: rate limited until %s", time.Now().Add(wait).Format(time.RFC3339))
+			}
+			slog.Info("github: waiting for rate limit", "seconds", int(wait.Seconds()))
+			if err := sleep(ctx, wait); err != nil {
+				return Response{}, err
+			}
+			continue
+		}
+		return decode(resp, url, out)
+	}
+}
+
+func decode(resp *http.Response, url string, out any) (Response, error) {
+	defer drain(resp) //nolint:errcheck
+	r := Response{ETag: resp.Header.Get("ETag"), Next: nextLink(resp.Header.Get("Link"))}
+	switch {
+	case resp.StatusCode == http.StatusNotModified:
+		r.NotModified = true
+		return r, nil
+	case resp.StatusCode == http.StatusNotFound:
+		return r, ErrNotFound
+	case resp.StatusCode == http.StatusUnauthorized:
+		return r, ErrUnauthorized
+	case resp.StatusCode >= 300:
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return r, fmt.Errorf("github: GET %s: %d %s", redactURL(url), resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		return r, fmt.Errorf("github: decode %s: %w", redactURL(url), err)
+	}
+	return r, nil
+}
+
+// retryAfter decides whether a response is a rate limit or transient error
+// worth waiting for, and for how long.
+func retryAfter(resp *http.Response, attempt int) (time.Duration, bool) {
+	if attempt >= 5 {
+		return 0, false
+	}
+	if resp.StatusCode >= 500 {
+		return backoff(attempt), true
+	}
+	if resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusTooManyRequests {
+		return 0, false
+	}
+	if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil {
+		return time.Duration(s) * time.Second, true
+	}
+	if resp.Header.Get("X-RateLimit-Remaining") == "0" {
+		if reset, err := strconv.ParseInt(resp.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil {
+			return time.Until(time.Unix(reset, 0)) + time.Second, true
+		}
+		return time.Minute, true
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return backoff(attempt), true
+	}
+	return 0, false // a plain 403 is a permission error
+}
+
+func backoff(attempt int) time.Duration { return time.Duration(1<<attempt) * time.Second }
+
+func sleep(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+func drain(resp *http.Response) error {
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	return resp.Body.Close()
+}
+
+var linkNext = regexp.MustCompile(`<([^>]+)>;\s*rel="next"`)
+
+func nextLink(h string) string {
+	if m := linkNext.FindStringSubmatch(h); m != nil {
+		return m[1]
+	}
+	return ""
+}
+
+// redactURL drops the query string from logged URLs.
+func redactURL(u string) string {
+	if i := strings.IndexByte(u, '?'); i >= 0 {
+		return u[:i]
+	}
+	return u
+}

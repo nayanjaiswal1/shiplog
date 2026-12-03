@@ -1,0 +1,161 @@
+import type { Metadata } from "next";
+import Link from "next/link";
+import { ArrowLeft, GitCompareArrows, GitMerge, Tag } from "lucide-react";
+import { apiGet } from "@/shared/api/server";
+import { Button } from "@/shared/ui/button";
+import { Card } from "@/shared/ui/card";
+import { EmptyState } from "@/shared/ui/empty-state";
+import { PageHeader } from "@/shared/ui/page-header";
+import { RelativeTime } from "@/components/relative-time";
+import type { ProjectDetail } from "@/lib/types";
+import { AddRepoForm } from "./add-repo-form";
+import { RemoveRepoButton } from "./remove-repo-button";
+import { SyncPanel } from "./sync-panel";
+
+type Params = { params: Promise<{ slug: string }> };
+
+export async function generateMetadata({ params }: Params): Promise<Metadata> {
+  const { slug } = await params;
+  const { project } = await apiGet<ProjectDetail>(`/api/projects/${encodeURIComponent(slug)}`);
+  return { title: project.name };
+}
+
+const dateFmt = new Intl.DateTimeFormat("en", { day: "numeric", month: "short", year: "numeric" });
+
+export default async function ProjectPage({ params }: Params) {
+  const { slug } = await params;
+  const { project, versions, unreleased } = await apiGet<ProjectDetail>(`/api/projects/${encodeURIComponent(slug)}`);
+  const [latest, previous] = versions;
+  const compareHref = (from: string, to: string) =>
+    `/projects/${project.slug}/compare?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`;
+
+  return (
+    <>
+      <Link href="/projects" className="mb-3 inline-flex min-h-11 items-center gap-1 text-sm text-muted-foreground lg:min-h-0">
+        <ArrowLeft aria-hidden className="size-4" />
+        Projects
+      </Link>
+      <PageHeader title={project.name} description={<p className="font-mono text-sm text-muted-foreground">{project.slug}</p>}>
+        {latest && previous ? (
+          <Button asChild>
+            <Link href={compareHref(previous.name, latest.name)} className="hover:no-underline">
+              <GitCompareArrows aria-hidden />
+              Compare latest release
+            </Link>
+          </Button>
+        ) : null}
+      </PageHeader>
+
+      <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_20rem]">
+        <Card as="section" aria-labelledby="releases" className="h-fit">
+          <div className="card-header">
+            <h2 id="releases">Releases</h2>
+            {versions.length ? <span className="text-sm text-muted-foreground tabular-nums">{versions.length} versions</span> : null}
+          </div>
+          {versions.length === 0 ? (
+            <EmptyState icon={<Tag />} title={project.repos.length ? "No version tags yet" : "Add a repo to start"}>
+              {project.repos.length
+                ? "shiplog reads semver tags such as v1.2.0. Sync after you tag a release."
+                : "Add the repos that ship with this project, then sync their history."}
+            </EmptyState>
+          ) : (
+            <div className="px-4 py-3">
+            <ol className="timeline">
+              {unreleased > 0 && latest ? (
+                <li className="flex gap-3 py-2.5">
+                  <span aria-hidden className="timeline-node border-dashed text-muted-foreground">
+                    <GitMerge className="size-3.5" />
+                  </span>
+                  <div className="flex min-w-0 flex-col">
+                    <span className="font-medium">Unreleased</span>
+                    <span className="text-sm text-muted-foreground">
+                      {unreleased} merged PR{unreleased === 1 ? "" : "s"} since <span className="font-mono">{latest.name}</span>
+                    </span>
+                  </div>
+                </li>
+              ) : null}
+              {versions.map((v, i) => {
+                const older = versions[i + 1];
+                return (
+                  <li key={v.name} className="flex gap-3 py-2.5">
+                    <span aria-hidden className={`timeline-node ${i === 0 ? "border-primary bg-primary text-primary-foreground" : "text-muted-foreground"}`}>
+                      <Tag className="size-3" />
+                    </span>
+                    <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-4 gap-y-1">
+                      <div className="flex min-w-0 flex-col">
+                        <span className="flex items-center gap-2">
+                          <span className="font-mono font-medium">{v.name}</span>
+                          {i === 0 ? <span className="chip chip-primary">Latest</span> : null}
+                        </span>
+                        <span className="text-sm text-muted-foreground">
+                          <time dateTime={v.date}>{dateFmt.format(new Date(v.date))}</time>
+                          {older ? (
+                            <>
+                              {" · "}
+                              <span className="tabular-nums">{v.prs}</span> PR{v.prs === 1 ? "" : "s"}
+                            </>
+                          ) : null}
+                        </span>
+                      </div>
+                      {older ? (
+                        <Link
+                          href={compareHref(older.name, v.name)}
+                          className="ml-auto inline-flex min-h-11 items-center gap-1.5 text-sm lg:min-h-0"
+                          aria-label={`Compare ${older.name} to ${v.name}`}
+                        >
+                          <GitCompareArrows aria-hidden className="size-4" />
+                          vs {older.name}
+                        </Link>
+                      ) : (
+                        <span className="ml-auto text-sm text-muted-foreground">First version</span>
+                      )}
+                    </div>
+                  </li>
+                );
+              })}
+            </ol>
+            </div>
+          )}
+        </Card>
+
+        <div className="flex flex-col gap-6">
+          <SyncPanel slug={project.slug} run={project.last_sync} hasRepos={project.repos.length > 0} />
+          <Card as="section" aria-labelledby="repos">
+            <div className="card-header">
+              <h2 id="repos">Repos</h2>
+              <span className="text-sm text-muted-foreground tabular-nums">{project.repos.length}</span>
+            </div>
+            {project.repos.length ? (
+              <ul className="divide-y divide-border">
+                {project.repos.map((r) => (
+                  <li key={r.id} className="flex items-center gap-2 py-2 pr-2 pl-4">
+                    <div className="flex min-w-0 flex-1 flex-col">
+                      <a href={`https://github.com/${r.full_name}`} target="_blank" rel="noreferrer" className="truncate font-mono text-sm">
+                        {r.full_name}
+                      </a>
+                      <span className="text-xs text-muted-foreground">
+                        {r.default_branch ? <span className="font-mono">{r.default_branch}</span> : null}
+                        {r.default_branch ? " · " : null}
+                        {r.synced_at ? (
+                          <>
+                            synced <RelativeTime iso={r.synced_at} />
+                          </>
+                        ) : (
+                          "not synced yet"
+                        )}
+                      </span>
+                    </div>
+                    <RemoveRepoButton slug={project.slug} repoId={r.id} name={r.full_name} />
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+            <div className="border-t border-border p-4">
+              <AddRepoForm slug={project.slug} />
+            </div>
+          </Card>
+        </div>
+      </div>
+    </>
+  );
+}

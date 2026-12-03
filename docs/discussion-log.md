@@ -31,13 +31,16 @@ How the design got to its current shape, in order. Dates: 2026-12-03.
 
 10. **Repo and tickets created** from this design (milestones per phase).
 
+11. **"Reuse the MindForge code for auth and setup."**
+    → Stack changed from a TypeScript npm package to Go (chi, pgx, SQL migrations) + Next.js + Postgres, copied and trimmed from MindForge. Postgres from the start instead of a local cache. The MCP server is in Go and served by the same binary. Generic parts go in `backend/pkg` and `frontend/shared` so they can later become a library shared with MindForge.
+
 ## Decisions taken
 
 - Separate product, MindForge as first user
 - PR = unit of truth, no manual registry
 - Facts deterministic, AI writes prose only, bring-your-own AI over MCP
-- GitHub is the store in phase 1; Postgres only when hosted / multi-team
-- TypeScript for phase 1 (one-line `npx` install); hosted backend stack decided in phase 2
+- GitHub is the source of truth; Postgres holds the synced copy and derived links
+- Go backend + Next.js + Postgres, auth and setup reused from MindForge (replaces the earlier TypeScript/npm plan)
 - Private repo until the license decision is made
 
 ## Still open

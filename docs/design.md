@@ -104,8 +104,10 @@ Any two versions can be compared (e.g. `v0.2.0 → v0.4.0` = what an old custome
 
 All three read the same facts, so the AI and the UI never disagree.
 
-- **Phase 1:** TypeScript, one npm package: `shiplog mcp`, `shiplog ui` (React + Vite served by a small local Node API), `shiplog <cli commands>`. Auth via the user's existing `gh auth token` or `GITHUB_TOKEN`. Local cache only.
-- **Phase 2+:** hosted backend (webhooks, queue, workers, Postgres, row-level tenancy). Postgres replaces the local cache once there are multiple teams and history must persist. Hosted MCP endpoint so remote-only clients (ChatGPT) work.
+- **Stack (decided 2026-12-03, replaces the TypeScript/npm plan):** Go backend (chi, pgx, plain SQL migrations), Next.js web UI, Postgres from day one. Auth and setup are reused from MindForge: rotating refresh-token sessions, CSRF double-submit, GitHub OAuth with a one-time exchange token, AES-GCM vault for the user's GitHub token. The MCP server is part of the Go binary (Streamable HTTP at `/mcp`, bearer tokens per user).
+- **Code layout:** generic code that MindForge and shiplog will share later lives in `backend/pkg/...` (auth/session, oauth, db + migrate runner, httputil, middleware, envconf, mcp transport, secrets) and in `frontend/shared/` (UI primitives, API client, auth shell). These import nothing shiplog-specific; table and env names come in through config structs. shiplog-specific code (projects, sync, classify, link, compare, MCP tools) lives in `backend/internal/` and the rest of `frontend/`.
+- **Sync:** incremental GitHub fetch into Postgres (PRs + files, semver tags + compare commits, issues, CI runs at tags) with `since` cursors and ETags; classification and links are recomputed from stored rows after each sync. Sync runs in-process for now; a queue and webhooks come with phase 2.
+- **Local dev login:** when no OAuth app is configured, `SHIPLOG_DEV=1` and the server is bound to localhost, "Sign in with local gh CLI" uses `gh auth token`.
 
 ## 8. MCP surface (phase 1)
 
@@ -198,13 +200,13 @@ AI text in the UI: written via MCP and saved to GitHub, the UI displays it. Opti
 
 | Phase | Scope | Exit check |
 |---|---|---|
-| 0 Setup | repo scaffold, CI, auth, `shiplog.yml` | `shiplog list` prints projects |
+| 0 Setup | repo scaffold, CI, auth (GitHub OAuth + local gh login), `shiplog.yml`, Postgres | sign in and list projects |
 | 1a Core | fetch, classify, link, compare, gaps | MindForge v0.3→v0.4 compare is correct |
-| 1b MCP | read tools, prompts, write tools, npm publish | release notes for a real tag written via Claude |
+| 1b MCP | read tools, prompts, write tools | release notes for a real tag written via Claude |
 | 1c Test flow | case format, test items, lifecycle Action, JUnit ingest | one full fail → bug → fix → retest cycle |
 | 1d UI | compare, test board, run screen, readiness, then the rest | a tester runs a release without touching GitHub UI |
-| 2 Live | webhooks, workers, Postgres, auto notes on tag, hosted MCP | updates within a minute of a merge |
-| 3 Multi-team | GitHub App, workspaces, OAuth, hosted web app | a second team onboards alone |
+| 2 Live | webhooks, job queue, auto notes on tag, hosted deploy | updates within a minute of a merge |
+| 3 Multi-team | GitHub App, workspaces, hosted web app | a second team onboards alone |
 | 4+ Product | deployments, metrics, AI doc PRs, TestRail/Jira import, Slack, billing | driven by users |
 
 ## 12. Risks
@@ -225,4 +227,5 @@ AI text in the UI: written via MCP and saved to GitHub, the UI displays it. Opti
 - Name (working: shiplog)
 - License: open source or closed / paid
 - Second pilot team besides MindForge (ideally one that uses TestRail today)
+- When to extract `backend/pkg` and `frontend/shared` into a library shared with MindForge
 - Projects v2 needs the `project` token scope (`gh auth refresh -s project`); labels are the fallback
