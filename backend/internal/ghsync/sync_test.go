@@ -1,0 +1,226 @@
+package ghsync_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/nayanjaiswal1/shiplog/backend/internal/core"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/ghsync"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/manifest"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/projects"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/report"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/store/migrations"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/users"
+	"github.com/nayanjaiswal1/shiplog/backend/pkg/db/dbtest"
+	"github.com/nayanjaiswal1/shiplog/backend/pkg/secrets"
+)
+
+var day = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+func at(d int) string { return day.AddDate(0, 0, d).Format(time.RFC3339) }
+
+// fakeGitHub serves one repo, acme/app: v0.1.0 on day 2 and v0.2.0 on day 6.
+func fakeGitHub(t *testing.T, calls *atomic.Int32) *httptest.Server {
+	pr := func(n int, title, body string, merged int, sha string) map[string]any {
+		m := map[string]any{"number": n, "title": title, "body": body, "user": map[string]any{"login": "dev"},
+			"labels": []any{}, "merge_commit_sha": sha, "html_url": fmt.Sprintf("https://github.com/acme/app/pull/%d", n),
+			"updated_at": at(merged), "merged_at": nil}
+		if merged > 0 {
+			m["merged_at"] = at(merged)
+		}
+		return m
+	}
+	files := map[string][]map[string]any{
+		"1": {{"filename": "auth/login.go", "status": "added"}},
+		"2": {{"filename": "auth/sso.go", "status": "added"}, {"filename": "auth/sso_test.go", "status": "added"}},
+		"3": {{"filename": "billing/round.go", "status": "modified"}},
+		"4": {{"filename": "web/page.tsx", "status": "modified"}},
+	}
+	commit := func(sha, msg string, d int) map[string]any {
+		return map[string]any{"sha": sha, "commit": map[string]any{"message": msg, "committer": map[string]any{"date": at(d)}}}
+	}
+	mux := http.NewServeMux()
+	write := func(w http.ResponseWriter, v any) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(v)
+	}
+	mux.HandleFunc("GET /user", func(w http.ResponseWriter, r *http.Request) {
+		write(w, map[string]any{"id": 42, "login": "dev"})
+	})
+	mux.HandleFunc("GET /repos/acme/app", func(w http.ResponseWriter, r *http.Request) {
+		write(w, map[string]any{"full_name": "acme/app", "default_branch": "main"})
+	})
+	mux.HandleFunc("GET /repos/acme/app/pulls", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") == `"pulls-v1"` {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", `"pulls-v1"`)
+		write(w, []any{
+			pr(5, "wip", "", 0, ""), // closed without merging: ignored
+			pr(4, "Restyle the page", "", 5, "m4"),
+			pr(3, "fix(billing): round totals", "Fixes #10", 4, "m3"),
+			pr(2, "feat(auth): single sign-on", "", 3, "m2"),
+			pr(1, "feat(auth): login", "", 1, "m1"),
+		})
+	})
+	mux.HandleFunc("GET /repos/acme/app/pulls/{n}/files", func(w http.ResponseWriter, r *http.Request) {
+		write(w, files[r.PathValue("n")])
+	})
+	mux.HandleFunc("GET /repos/acme/app/tags", func(w http.ResponseWriter, r *http.Request) {
+		write(w, []any{
+			map[string]any{"name": "v0.2.0", "commit": map[string]any{"sha": "t2"}},
+			map[string]any{"name": "v0.1.0", "commit": map[string]any{"sha": "t1"}},
+			map[string]any{"name": "nightly", "commit": map[string]any{"sha": "zz"}},
+		})
+	})
+	mux.HandleFunc("GET /repos/acme/app/commits/{sha}", func(w http.ResponseWriter, r *http.Request) {
+		write(w, commit(r.PathValue("sha"), "release", map[string]int{"t1": 2, "t2": 6}[r.PathValue("sha")]))
+	})
+	mux.HandleFunc("GET /repos/acme/app/compare/{spec}", func(w http.ResponseWriter, r *http.Request) {
+		if r.PathValue("spec") != "v0.1.0...v0.2.0" {
+			http.NotFound(w, r)
+			return
+		}
+		write(w, map[string]any{"total_commits": 3, "commits": []any{
+			commit("m2", "feat(auth): single sign-on (#2)", 3),
+			commit("x3", "fix(billing): round totals (#3)", 4), // squash: linked by number
+			commit("m4", "Restyle the page", 5),
+		}})
+	})
+	mux.HandleFunc("GET /repos/acme/app/issues", func(w http.ResponseWriter, r *http.Request) {
+		write(w, []any{
+			map[string]any{"number": 10, "title": "Totals off by a paisa", "state": "open", "labels": []any{},
+				"updated_at": at(4), "html_url": "https://github.com/acme/app/issues/10"},
+			map[string]any{"number": 3, "title": "pr", "state": "closed", "labels": []any{}, "updated_at": at(4),
+				"html_url": "x", "pull_request": map[string]any{"url": "x"}},
+		})
+	})
+	mux.HandleFunc("GET /repos/acme/app/actions/runs", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("head_sha") != "t2" {
+			write(w, map[string]any{"workflow_runs": []any{}})
+			return
+		}
+		write(w, map[string]any{"workflow_runs": []any{map[string]any{
+			"id": 7, "name": "CI", "head_sha": "t2", "status": "completed", "conclusion": "failure",
+			"html_url": "https://github.com/acme/app/actions/runs/7", "created_at": at(6)}}})
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Header.Get("Authorization") != "Bearer gh-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestSyncThenCompare(t *testing.T) {
+	ctx := context.Background()
+	pool := dbtest.New(t, migrations.FS)
+	var calls atomic.Int32
+	gh := fakeGitHub(t, &calls)
+	vault, err := secrets.New(strings.Repeat("k", 32), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	us := users.New(pool, vault, gh.URL)
+	uid, err := us.UpsertFromToken(ctx, "gh-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := projects.NewStore(pool)
+	if err := store.Save(ctx, uid, manifest.Project{Slug: "app", Name: "App", Repos: []string{"acme/app"}}, false); err != nil {
+		t.Fatal(err)
+	}
+	p, err := store.Get(ctx, uid, "app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	syncer := ghsync.New(pool, us)
+	st, err := syncer.Run(ctx, p, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.PRs != 4 || st.Tags != 2 || st.Issues != 1 || st.Runs != 1 {
+		t.Fatalf("stats = %+v", st)
+	}
+
+	vs, unreleased, err := report.New(pool).Versions(ctx, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vs) != 2 || vs[0].Name != "v0.2.0" || vs[0].PRs != 3 || vs[1].PRs != 0 || unreleased != 0 || vs[0].Date.IsZero() {
+		t.Fatalf("versions = %+v unreleased = %d", vs, unreleased)
+	}
+
+	res, err := report.New(pool).Compare(ctx, p, "v0.1.0", "v0.2.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[int]string{}
+	features := map[int]string{}
+	for _, f := range res.Features {
+		for cat, refs := range map[string][]core.ChangeRef{"new": f.New, "changed": f.Changed, "fixed": f.Fixed, "other": f.Other} {
+			for _, r := range refs {
+				got[r.Number] = cat
+				features[r.Number] = f.Feature
+			}
+		}
+	}
+	// #2 extends auth, which #1 shipped before the first tag; #3 is a fix;
+	// #4 has no conventional type ("Restyle" is not a known verb).
+	if got[2] != "changed" || got[3] != "fixed" || len(res.Unclassified) != 1 || res.Unclassified[0].Number != 4 {
+		t.Fatalf("categories = %v unclassified = %+v", got, res.Unclassified)
+	}
+	if features[2] != "auth" || got[1] != "" {
+		t.Fatalf("features = %v (PR #1 is in v0.1.0, not this range)", features)
+	}
+	kinds := map[string]bool{}
+	for _, g := range res.Gaps {
+		kinds[g.Kind] = true
+	}
+	if kinds["feature_without_tests"] {
+		t.Errorf("auth has sso_test.go, yet got feature_without_tests")
+	}
+	for _, k := range []string{"ci_failing_at_tag", "issue_open_after_fix", "feature_without_docs", "pr_without_type"} {
+		if !kinds[k] {
+			t.Errorf("missing gap %s in %+v", k, res.Gaps)
+		}
+	}
+
+	// An unchanged repo re-syncs on conditional requests: no PR refetch.
+	before := calls.Load()
+	st, err = syncer.Run(ctx, p, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.PRs != 0 || st.Tags != 0 {
+		t.Fatalf("second sync refetched: %+v", st)
+	}
+	if n := calls.Load() - before; n > 6 {
+		t.Fatalf("second sync made %d requests", n)
+	}
+
+	// Another user cannot see the project.
+	other, err := pool.Exec(ctx, `INSERT INTO users (github_id, login, github_token_enc) VALUES (7, 'eve', '\x00')`)
+	if err != nil || other.RowsAffected() != 1 {
+		t.Fatal(err)
+	}
+	var eve string
+	if err := pool.QueryRow(ctx, `SELECT id::text FROM users WHERE login = 'eve'`).Scan(&eve); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Get(ctx, eve, "app"); err != projects.ErrNotFound {
+		t.Fatalf("other user's Get: %v", err)
+	}
+}
