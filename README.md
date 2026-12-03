@@ -11,6 +11,14 @@ Replaces the separate sources of truth teams usually keep: release notes, produc
 
 Status: MVP (auth, projects, GitHub sync, compare, MCP read tools). See [docs/design.md](docs/design.md) and the [discussion log](docs/discussion-log.md). Work is tracked in issues by milestone.
 
+## Screens
+
+| Compare | Project |
+|---|---|
+| ![Compare two releases](docs/screenshots/compare-features-desktop-light.png) | ![Project with release timeline](docs/screenshots/project-desktop-dark.png) |
+
+Every screen at desktop and mobile width, light and dark: [docs/screenshots](docs/screenshots). Design notes: [docs/design-language.md](docs/design-language.md).
+
 ## Run it locally
 
 Needs Go 1.26+, Bun 1.4+, Docker (for Postgres) and the GitHub CLI.
