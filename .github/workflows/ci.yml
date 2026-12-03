@@ -19,13 +19,13 @@ jobs:
         image: postgres:17-alpine
         env:
           POSTGRES_USER: shiplog
-          POSTGRES_PASSWORD: shiplog
+          POSTGRES_HOST_AUTH_METHOD: trust # no password: reachable only inside the runner
           POSTGRES_DB: shiplog
         ports: ["5432:5432"]
         options: >-
           --health-cmd "pg_isready -U shiplog" --health-interval 5s --health-timeout 5s --health-retries 10
     env:
-      TEST_DATABASE_URL: postgres://shiplog:shiplog@localhost:5432/shiplog?sslmode=disable
+      TEST_DATABASE_URL: postgres://shiplog@localhost:5432/shiplog?sslmode=disable
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5

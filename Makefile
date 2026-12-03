@@ -1,14 +1,14 @@
 # shiplog developer tasks. Needs Go, Bun, Docker and the GitHub CLI.
 DB_CONTAINER := shiplog-pg
 DB_PORT      := 55432
-DB_URL       := postgres://shiplog:shiplog@127.0.0.1:$(DB_PORT)/shiplog?sslmode=disable
+DB_URL       := postgres://shiplog@127.0.0.1:$(DB_PORT)/shiplog?sslmode=disable
 
 .PHONY: db db-rm env dev-backend dev-frontend test lint check
 
 ## Start the throwaway Postgres container (idempotent).
 db:
 	@docker start $(DB_CONTAINER) >/dev/null 2>&1 || docker run -d --name $(DB_CONTAINER) \
-		-e POSTGRES_USER=shiplog -e POSTGRES_PASSWORD=shiplog -e POSTGRES_DB=shiplog \
+		-e POSTGRES_USER=shiplog -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=shiplog \
 		-p 127.0.0.1:$(DB_PORT):5432 postgres:17-alpine >/dev/null
 	@echo "Postgres on $(DB_URL)"
 
