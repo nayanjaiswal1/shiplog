@@ -9,7 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/nayanjaiswal1/kit/auth"
+	"github.com/nayanjaiswal1/kit/authtoken"
 	"github.com/nayanjaiswal1/kit/mcp"
 )
 
@@ -32,20 +32,16 @@ type MCPToken struct {
 
 // CreateMCPToken mints a bearer token for the MCP endpoint; only its hash is kept.
 func (s *Service) CreateMCPToken(ctx context.Context, userID, name string) (string, MCPToken, error) {
-	rnd, err := auth.RandomHex(32)
-	if err != nil {
-		return "", MCPToken{}, err
-	}
-	raw := MCPTokenPrefix + rnd
+	raw := MCPTokenPrefix + authtoken.RandomHex(32)
 	t := MCPToken{Name: name}
 	// The count check and insert are one statement so concurrent creates
 	// cannot overshoot the cap.
-	err = s.pool.QueryRow(ctx,
+	err := s.pool.QueryRow(ctx,
 		`INSERT INTO mcp_tokens (user_id, name, token_hash)
 		 SELECT $1, $2, $3
 		 WHERE (SELECT count(*) FROM mcp_tokens WHERE user_id = $1 AND revoked_at IS NULL) < $4
 		 RETURNING id::text, created_at`,
-		userID, name, auth.HashToken(raw), MaxMCPTokens,
+		userID, name, authtoken.Hash(raw), MaxMCPTokens,
 	).Scan(&t.ID, &t.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", MCPToken{}, ErrTooManyTokens
@@ -93,7 +89,7 @@ func (s *Service) AuthenticateMCP(ctx context.Context, raw string) (string, erro
 	err := s.pool.QueryRow(ctx,
 		`UPDATE mcp_tokens SET last_used_at = now()
 		 WHERE token_hash = $1 AND revoked_at IS NULL
-		 RETURNING user_id::text`, auth.HashToken(raw)).Scan(&userID)
+		 RETURNING user_id::text`, authtoken.Hash(raw)).Scan(&userID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", mcp.ErrInvalidToken
 	}
