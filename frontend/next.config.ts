@@ -5,6 +5,7 @@ const backendUrl = process.env.BACKEND_URL;
 
 const nextConfig: NextConfig = {
   turbopack: { root: fileURLToPath(new URL(".", import.meta.url)) },
+  output: "standalone",
   reactStrictMode: true,
   // kit ships TypeScript source.
   transpilePackages: ["@nayanjaiswal1/kit"],

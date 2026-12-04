@@ -42,6 +42,8 @@ type Config struct {
 	AgentAllowHosts []string
 	AgentWorker     bool
 	ChromePath      string
+	// BrowserURL is the headless Chrome DevTools address for AI test runs; empty turns them off.
+	BrowserURL string
 }
 
 // Load reads and validates the environment, reporting every problem at once.
@@ -59,6 +61,7 @@ func Load() (*Config, error) {
 		GitHubClientID:        r.String("SHIPLOG_GITHUB_CLIENT_ID", ""),
 		GitHubClientSecret:    r.String("SHIPLOG_GITHUB_CLIENT_SECRET", ""),
 		GitHubAPIURL:          strings.TrimRight(r.String("SHIPLOG_GITHUB_API_URL", "https://api.github.com"), "/"),
+		BrowserURL:            r.String("SHIPLOG_BROWSER_URL", ""),
 		Dev:                   r.Bool("SHIPLOG_DEV"),
 		AccessTTL:             r.Duration("SHIPLOG_ACCESS_TTL", 15*time.Minute),
 		RefreshTTL:            r.Duration("SHIPLOG_REFRESH_TTL", 30*24*time.Hour),
