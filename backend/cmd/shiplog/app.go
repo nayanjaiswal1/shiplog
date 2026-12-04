@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -28,6 +29,7 @@ import (
 	"github.com/nayanjaiswal1/shiplog/backend/internal/ghsync"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/mcptools"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/projects"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/qa"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/report"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/store/migrations"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/users"
@@ -44,6 +46,7 @@ type app struct {
 	users    *users.Service
 	projects *api.Handler
 	syncer   *ghsync.Syncer
+	qa       *qa.Service
 	mcp      *mcp.Server
 	agent    *agent.Handler
 	stop     context.CancelFunc // ends background agent work
@@ -87,18 +90,23 @@ func newApp(ctx context.Context) (*app, error) {
 		pool.Close()
 		return nil, err
 	}
+	tester := qa.New(pool, us, vault, cfg.BrowserURL)
+	if err := tester.FailInterrupted(ctx); err != nil {
+		pool.Close()
+		return nil, err
+	}
 	store := projects.NewStore(pool)
 	reports := report.New(pool)
 	a := &app{
-		cfg: cfg, pool: pool, sessions: sessions, users: us, syncer: syncer,
-		projects: &api.Handler{Projects: store, Sync: syncer, Reports: reports, Users: us},
+		cfg: cfg, pool: pool, sessions: sessions, users: us, syncer: syncer, qa: tester,
+		projects: &api.Handler{Projects: store, Sync: syncer, Reports: reports, Users: us, QA: tester},
 		mcp: &mcp.Server{
 			Name: "shiplog", Version: version, Instructions: mcptools.Instructions,
 			Tools: mcptools.Tools(store, reports), Prompts: mcptools.Prompts(),
 			Authenticate: us.AuthenticateMCP,
 		},
 	}
-	a.agent = newAgent(cfg, pool)
+	a.agent = newAgent(cfg, pool, us)
 	if cfg.OAuthEnabled() {
 		a.oauth = oauth.New(oauth.Config{
 			Provider: "github",
@@ -118,7 +126,7 @@ func newApp(ctx context.Context) (*app, error) {
 
 // newAgent builds the browser agent on the configured AI provider. Without
 // credentials live sessions are off, but saved tests still replay.
-func newAgent(cfg *config.Config, pool *pgxpool.Pool) *agent.Handler {
+func newAgent(cfg *config.Config, pool *pgxpool.Pool, us *users.Service) *agent.Handler {
 	m := agent.Model{Limits: agent.Limits{MaxTurns: 60, RunTime: 15 * time.Minute, MaxTokens: int64(cfg.AgentMaxTokens)}}
 	if cfg.AgentEnabled() {
 		switch cfg.AgentProvider {
@@ -142,6 +150,17 @@ func newAgent(cfg *config.Config, pool *pgxpool.Pool) *agent.Handler {
 		M: agent.NewManager(agent.Config{
 			ChromePath: cfg.ChromePath, AllowHosts: cfg.AgentAllowHosts, DenyHosts: deny,
 			Slots: cfg.AgentSlots, PerUser: cfg.AgentPerUser, Idle: 10 * time.Minute, Glide: 450 * time.Millisecond, Model: m,
+			// No server key: each user's own Anthropic key (Settings → AI testing).
+			UserProvider: func(ctx context.Context, userID string) (agent.Provider, error) {
+				key, err := us.AnthropicKey(ctx, userID)
+				if errors.Is(err, users.ErrNoAnthropicKey) {
+					return nil, nil
+				}
+				if err != nil {
+					return nil, err
+				}
+				return &agent.AnthropicProvider{Client: anthropic.NewClient(option.WithAPIKey(key)), Model: cfg.AgentModel, Effort: anthropic.OutputConfigEffort(cfg.AgentEffort)}, nil
+			},
 		}),
 		Store: agent.NewStore(pool),
 	}
@@ -162,6 +181,7 @@ func (a *app) close() {
 	}
 	a.agent.M.Shutdown()
 	a.syncer.Shutdown()
+	a.qa.Shutdown()
 	a.pool.Close()
 }
 
@@ -197,6 +217,11 @@ func (a *app) routes() http.Handler {
 			r.Get("/me", a.users.HandleMe)
 			r.Route("/projects", a.projects.Routes)
 			r.Route("/agent", a.agent.Routes)
+			r.Route("/settings/anthropic-key", func(r chi.Router) {
+				r.Get("/", a.users.HandleGetAnthropicKey)
+				r.Post("/", a.users.HandleSetAnthropicKey)
+				r.Delete("/", a.users.HandleDeleteAnthropicKey)
+			})
 			r.Route("/mcp-tokens", func(r chi.Router) {
 				r.Get("/", a.users.HandleListMCPTokens)
 				r.Post("/", a.users.HandleCreateMCPToken)

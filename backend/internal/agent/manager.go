@@ -21,6 +21,9 @@ type Config struct {
 	Idle       time.Duration
 	Glide      time.Duration
 	Model      Model
+	// UserProvider, when set, supplies a user's own model if Model has no provider
+	// (each user brings an API key). A nil provider means that user has none.
+	UserProvider func(ctx context.Context, userID string) (Provider, error)
 }
 
 var (
@@ -53,7 +56,7 @@ func NewManager(cfg Config) *Manager {
 }
 
 // HasModel reports whether live sessions can run.
-func (m *Manager) HasModel() bool { return m.cfg.Model.Provider != nil }
+func (m *Manager) HasModel() bool { return m.cfg.Model.Provider != nil || m.cfg.UserProvider != nil }
 
 // chrome returns the running browser, (re)starting it if it is not running.
 func (m *Manager) chrome() (*Browser, *Egress, error) {
@@ -98,8 +101,16 @@ func newID() string {
 }
 
 // Create opens a live session for a user.
-func (m *Manager) Create(userID string) (*Session, error) {
-	if !m.HasModel() {
+func (m *Manager) Create(ctx context.Context, userID string) (*Session, error) {
+	model := m.cfg.Model
+	if model.Provider == nil && m.cfg.UserProvider != nil {
+		p, err := m.cfg.UserProvider(ctx, userID)
+		if err != nil {
+			return nil, fmt.Errorf("load user model: %w", err)
+		}
+		model.Provider = p
+	}
+	if model.Provider == nil {
 		return nil, ErrNoModel
 	}
 	m.mu.Lock()
@@ -126,7 +137,7 @@ func (m *Manager) Create(userID string) (*Session, error) {
 		m.release()
 		return nil, fmt.Errorf("open browser tab: %w", err)
 	}
-	s := newSession(newID(), userID, m.cfg.Model, tab, eg, m.cfg.Glide)
+	s := newSession(newID(), userID, model, tab, eg, m.cfg.Glide)
 	m.mu.Lock()
 	m.sessions[s.ID] = s
 	m.mu.Unlock()

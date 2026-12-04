@@ -86,10 +86,10 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
-	s, err := h.M.Create(uid(r))
+	s, err := h.M.Create(r.Context(), uid(r))
 	switch {
 	case errors.Is(err, ErrNoModel):
-		httputil.WriteError(w, http.StatusServiceUnavailable, "The browser agent isn't set up on this server: set SHIPLOG_AGENT_API_KEY (or a local model with SHIPLOG_AGENT_BASE_URL).")
+		httputil.WriteError(w, http.StatusServiceUnavailable, "Add your Anthropic API key in Settings → AI testing to use the browser agent.")
 	case errors.Is(err, ErrUserLimit):
 		httputil.WriteError(w, http.StatusConflict, "You already have a live browser open. Close it first.")
 	case errors.Is(err, ErrCapacity):

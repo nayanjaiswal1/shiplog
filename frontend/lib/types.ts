@@ -185,3 +185,77 @@ export interface UiTestRun {
   created_at: string;
   finished_at?: string;
 }
+
+export type QaStatus = "passed" | "failed" | "blocked" | "error";
+
+export interface QaSettings {
+  target_url: string;
+  notes: string;
+  login_username: string;
+  has_password: boolean;
+  updated_at: string;
+}
+
+export interface QaCase {
+  id: string;
+  code: string;
+  feature: string;
+  title: string;
+  priority: "high" | "medium" | "low";
+  steps: string[];
+  expected: string;
+  needs_login: boolean;
+  status: QaStatus | "";
+  summary: string;
+  last_run_at: string | null;
+}
+
+export interface QaRun {
+  id: number;
+  kind: "generate" | "run";
+  status: "running" | "succeeded" | "failed" | "canceled";
+  error: string;
+  total: number;
+  done: number;
+  passed: number;
+  failed: number;
+  blocked: number;
+  input_tokens: number;
+  output_tokens: number;
+  started_at: string;
+  finished_at: string | null;
+}
+
+export interface QaStep {
+  action: string;
+  detail: string;
+  error?: string;
+}
+
+export interface QaResult {
+  id: number;
+  run_id: number;
+  case_id: string;
+  case_code: string;
+  case_title: string;
+  status: QaStatus;
+  summary: string;
+  steps: QaStep[];
+  has_screenshot: boolean;
+  duration_ms: number;
+  created_at: string;
+}
+
+export interface QaOverview {
+  enabled: boolean;
+  has_key: boolean;
+  settings: QaSettings;
+  cases: QaCase[];
+  active_run: QaRun | null;
+  max_cases: number;
+}
+
+export interface AnthropicKeyStatus {
+  configured: boolean;
+  hint: string;
+}

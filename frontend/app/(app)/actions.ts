@@ -3,6 +3,7 @@
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { apiAction, authPost, type ActionResult } from "@nayanjaiswal1/kit/api/server";
+import type { AnthropicKeyStatus } from "@/lib/types";
 
 const SLUG = /^[a-z0-9][a-z0-9-]{0,62}$/;
 
@@ -50,6 +51,53 @@ export async function createMcpToken(name: string): Promise<ActionResult<{ token
 export async function revokeMcpToken(id: string): Promise<ActionResult> {
   const res = await apiAction("DELETE", `/api/mcp-tokens/${encodeURIComponent(id)}`);
   if (res.ok) revalidatePath("/settings/mcp");
+  return res;
+}
+
+export async function saveAnthropicKey(apiKey: string): Promise<ActionResult<AnthropicKeyStatus>> {
+  const res = await apiAction<AnthropicKeyStatus>("POST", "/api/settings/anthropic-key", { api_key: apiKey });
+  if (res.ok) revalidatePath("/settings/ai");
+  return res;
+}
+
+export async function deleteAnthropicKey(): Promise<ActionResult<AnthropicKeyStatus>> {
+  const res = await apiAction<AnthropicKeyStatus>("DELETE", "/api/settings/anthropic-key");
+  if (res.ok) revalidatePath("/settings/ai");
+  return res;
+}
+
+const testsPath = (slug: string) => `/projects/${slug}/tests`;
+
+export async function saveQaSettings(
+  slug: string,
+  input: { target_url: string; notes: string; login_username: string; login_password: string | null },
+): Promise<ActionResult> {
+  const res = await apiAction("POST", `${projectPath(slug)}/qa/settings`, input);
+  if (res.ok) revalidatePath(testsPath(slug));
+  return res;
+}
+
+export async function generateTests(slug: string): Promise<ActionResult> {
+  const res = await apiAction("POST", `${projectPath(slug)}/qa/generate`);
+  if (res.ok) revalidatePath(testsPath(slug));
+  return res;
+}
+
+export async function runTests(slug: string, input: { case_ids?: string[]; only_failed?: boolean }): Promise<ActionResult<{ run_id: number }>> {
+  const res = await apiAction<{ run_id: number }>("POST", `${projectPath(slug)}/qa/runs`, input);
+  if (res.ok) revalidatePath(testsPath(slug), "layout");
+  return res;
+}
+
+export async function cancelTestRun(slug: string, runId: number): Promise<ActionResult> {
+  const res = await apiAction("POST", `${projectPath(slug)}/qa/runs/${runId}/cancel`);
+  if (res.ok) revalidatePath(testsPath(slug), "layout");
+  return res;
+}
+
+export async function deleteTestCase(slug: string, caseId: string): Promise<ActionResult> {
+  const res = await apiAction("DELETE", `${projectPath(slug)}/qa/cases/${encodeURIComponent(caseId)}`);
+  if (res.ok) revalidatePath(testsPath(slug));
   return res;
 }
 
