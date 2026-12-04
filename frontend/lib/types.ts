@@ -124,3 +124,64 @@ export interface McpToken {
   created_at: string;
   last_used_at: string | null;
 }
+
+// Browser agent (backend/internal/agent).
+
+export type AgentState = "idle" | "working" | "takeover" | "stopped" | "error";
+
+export interface AgentEvent {
+  kind: "pointer" | "click" | "typing" | "url" | "status" | "message" | "step" | "frame" | "error";
+  x?: number;
+  y?: number;
+  text?: string;
+  role?: "user" | "assistant" | "system";
+  data?: string;
+  state?: AgentState | "ok" | "failed";
+}
+
+export interface AgentStatus {
+  enabled: boolean;
+  sessions: string[] | null;
+}
+
+export interface TestStep {
+  action: string;
+  role?: string;
+  name?: string;
+  x?: number;
+  y?: number;
+  text?: string;
+  value?: string | number | boolean;
+  url?: string;
+  method?: string;
+  path?: string;
+  status?: number;
+}
+
+export interface UiTestSummary {
+  id: string;
+  name: string;
+  start_url: string;
+  steps: number;
+  created_at: string;
+  last_status?: UiTestRunStatus;
+  last_run_at?: string;
+}
+
+export interface UiTest {
+  id: string;
+  created_at: string;
+  spec: { name: string; task: string; start_url: string; steps: TestStep[] };
+}
+
+export type UiTestRunStatus = "queued" | "running" | "passed" | "failed" | "error";
+
+export interface UiTestRun {
+  id: number;
+  test_id: string;
+  status: UiTestRunStatus;
+  result: { passed: boolean; ms: number; steps: { index: number; ok: boolean; error?: string; ms: number }[] | null };
+  error?: string;
+  created_at: string;
+  finished_at?: string;
+}

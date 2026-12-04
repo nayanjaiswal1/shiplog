@@ -40,6 +40,10 @@ jobs:
         run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - run: go vet ./...
       - run: go build ./...
+      # Ubuntu 24.04 blocks unprivileged user namespaces, which Chrome's sandbox
+      # needs. Lift that on the runner instead of running Chrome with --no-sandbox.
+      - name: Allow the Chrome sandbox
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: go test ./...
 
   frontend:

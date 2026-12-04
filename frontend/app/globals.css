@@ -46,6 +46,10 @@
   --color-cat-removed:  light-dark(hsl(0 72% 42%), hsl(0 84% 66%));
   --color-cat-other:    var(--color-muted-foreground);
 
+  /* The browser agent: orange marks what the AI is doing, nothing else. */
+  --color-agent:            light-dark(hsl(24 95% 38%), hsl(27 96% 61%));
+  --color-agent-foreground: light-dark(hsl(0 0% 100%), hsl(24 60% 10%));
+
   --radius-sm:   4px;
   --radius-md:   8px;
   --radius-lg:   10px;
@@ -210,4 +214,48 @@ html[data-theme="dark"]  { color-scheme: dark; }
   }
   .table-cards tr > td:first-child::before { content: none; }
   .table-cards td:empty { display: none; }
+}
+
+/* Browser agent live view. Coordinates arrive in page pixels (1280x800); the
+   stage is a size container, so 100cqw/100cqh map them without JS layout reads. */
+@layer components {
+  .agent-stage {
+    @apply relative overflow-hidden rounded-md border border-border bg-muted;
+    aspect-ratio: 1280 / 800;
+    container-type: size;
+    transition: box-shadow var(--duration-normal) var(--ease-smooth);
+  }
+  .agent-stage[data-working="true"] {
+    box-shadow: 0 0 0 2px var(--color-agent), 0 0 24px 2px color-mix(in srgb, var(--color-agent) 45%, transparent);
+  }
+  .agent-stage[data-control="user"] { box-shadow: 0 0 0 2px var(--color-primary); cursor: crosshair; }
+  .agent-pill {
+    @apply absolute left-1/2 top-2 z-raised inline-flex -translate-x-1/2 items-center gap-1.5 rounded-pill px-3 py-1 text-xs font-semibold;
+    background: var(--color-agent); color: var(--color-agent-foreground);
+  }
+  .agent-pill-user { @apply bg-primary text-primary-foreground; }
+  .agent-pointer {
+    @apply pointer-events-none absolute left-0 top-0 z-raised;
+    translate: calc(var(--x) / 1280 * 100cqw) calc(var(--y) / 800 * 100cqh);
+    transition: translate 450ms var(--ease-smooth);
+  }
+  .agent-pointer svg { color: var(--color-agent); filter: drop-shadow(0 1px 1px rgb(0 0 0 / 0.4)); }
+  .agent-ripple {
+    @apply pointer-events-none absolute left-0 top-0 size-10 rounded-pill border-2;
+    border-color: var(--color-agent);
+    translate: calc(var(--x) / 1280 * 100cqw - 50%) calc(var(--y) / 800 * 100cqh - 50%);
+    animation: agent-ripple 600ms var(--ease-smooth) forwards;
+  }
+  .agent-typing {
+    @apply absolute left-5 top-5 max-w-56 truncate rounded-sm px-2 py-0.5 text-xs font-medium;
+    background: var(--color-agent); color: var(--color-agent-foreground);
+  }
+  @keyframes agent-ripple {
+    from { scale: 0.3; opacity: 1; }
+    to { scale: 1.6; opacity: 0; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .agent-pointer { transition: none; }
+    .agent-ripple { animation-duration: 1ms; }
+  }
 }

@@ -67,6 +67,7 @@ func serve() error {
 		return err
 	}
 	defer app.close()
+	app.start(ctx)
 
 	srv := &http.Server{
 		Addr:              app.cfg.Addr,

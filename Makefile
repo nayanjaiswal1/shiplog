@@ -3,7 +3,7 @@ DB_CONTAINER := shiplog-pg
 DB_PORT      := 55432
 DB_URL       := postgres://shiplog@127.0.0.1:$(DB_PORT)/shiplog?sslmode=disable
 
-.PHONY: db db-rm env dev-backend dev-frontend test lint check
+.PHONY: db db-rm env dev-backend dev-frontend testsite test lint check
 
 ## Start the throwaway Postgres container (idempotent).
 db:
@@ -32,6 +32,11 @@ dev-backend:
 ## Run the Next app on :3000.
 dev-frontend:
 	cd frontend && bun install && bun run dev
+
+## Test shop for the browser agent on 127.0.0.1:3999 (allow it with
+## SHIPLOG_AGENT_ALLOW_HOSTS=127.0.0.1:3999).
+testsite:
+	cd backend && go run ./cmd/testsite
 
 ## All tests; DB tests use the shiplog-pg container.
 test:

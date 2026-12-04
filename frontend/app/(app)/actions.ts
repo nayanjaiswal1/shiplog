@@ -57,3 +57,70 @@ export async function signOut(): Promise<void> {
   await authPost("/api/auth/logout");
   redirect("/login");
 }
+
+// Browser agent. Ids are checked here so a crafted id can't change the API path.
+const SESSION_ID = /^[0-9a-f]{32}$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+function sessionPath(id: string): string {
+  if (!SESSION_ID.test(id)) throw new Error("invalid session id");
+  return `/api/agent/sessions/${id}`;
+}
+
+function testPath(id: string): string {
+  if (!UUID.test(id)) throw new Error("invalid test id");
+  return `/api/agent/tests/${id}`;
+}
+
+export async function startAgentSession(): Promise<ActionResult<{ id: string }>> {
+  return apiAction<{ id: string }>("POST", "/api/agent/sessions");
+}
+
+export async function endAgentSession(id: string): Promise<ActionResult> {
+  return apiAction("DELETE", sessionPath(id));
+}
+
+export async function sendAgentMessage(id: string, text: string): Promise<ActionResult> {
+  return apiAction("POST", `${sessionPath(id)}/messages`, { text });
+}
+
+export async function controlAgent(id: string, op: "stop" | "takeover" | "resume"): Promise<ActionResult> {
+  return apiAction("POST", `${sessionPath(id)}/${op}`);
+}
+
+export type AgentInput =
+  | { type: "click" | "move"; x: number; y: number }
+  | { type: "wheel"; x: number; y: number; dx: number; dy: number }
+  | { type: "key"; key: string }
+  | { type: "text"; text: string }
+  | { type: "navigate"; url: string };
+
+export async function sendAgentInput(id: string, input: AgentInput): Promise<ActionResult> {
+  return apiAction("POST", `${sessionPath(id)}/input`, input);
+}
+
+export async function saveAgentTest(id: string, name: string): Promise<ActionResult<{ id: string; steps: number }>> {
+  const res = await apiAction<{ id: string; steps: number }>("POST", `${sessionPath(id)}/save`, { name });
+  if (res.ok) revalidatePath("/agent");
+  return res;
+}
+
+export async function runUiTest(id: string): Promise<ActionResult<{ id: number }>> {
+  const res = await apiAction<{ id: number }>("POST", `${testPath(id)}/runs`);
+  if (res.ok) {
+    revalidatePath(`/agent/tests/${id}`);
+    revalidatePath("/agent");
+  }
+  return res;
+}
+
+export async function exportUiTest(id: string): Promise<ActionResult<{ filename: string; content: string }>> {
+  return apiAction<{ filename: string; content: string }>("GET", `${testPath(id)}/playwright`);
+}
+
+export async function deleteUiTest(id: string): Promise<ActionResult> {
+  const res = await apiAction("DELETE", testPath(id));
+  if (!res.ok) return res;
+  revalidatePath("/agent");
+  redirect("/agent");
+}
