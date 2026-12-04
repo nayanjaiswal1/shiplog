@@ -11,7 +11,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@nayanjaiswal1/kit": "git+https://github.com/nayanjaiswal1/kit.git#v0.2.0",
+    "@nayanjaiswal1/kit": "git+ssh://git@github.com/nayanjaiswal1/kit.git#v0.2.0",
     "@hookform/resolvers": "^7.0.6",
     "@radix-ui/react-label": "^2.1.10",
     "@radix-ui/react-slot": "^1.1.2",
