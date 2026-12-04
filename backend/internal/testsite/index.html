@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Testshop</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; margin: 0; color: #1f2328; background: #fff; }
+  header { display: flex; gap: 16px; align-items: center; padding: 16px 32px; border-bottom: 1px solid #d0d7de; }
+  header a { color: #0969da; }
+  main { max-width: 760px; margin: 32px auto; padding: 0 16px; }
+  form { display: flex; gap: 8px; }
+  input[type=search] { flex: 1; padding: 10px 12px; font-size: 16px; border: 1px solid #d0d7de; border-radius: 6px; }
+  button { padding: 10px 16px; font-size: 16px; border-radius: 6px; border: 1px solid #1f883d; background: #1f883d; color: #fff; cursor: pointer; }
+  button.secondary { background: #f6f8fa; color: #1f2328; border-color: #d0d7de; }
+  ul { list-style: none; padding: 0; }
+  li { padding: 12px 0; border-bottom: 1px solid #eaeef2; }
+  li a { font-size: 18px; color: #0969da; }
+  .muted { color: #59636e; }
+</style>
+</head>
+<body>
+<header>
+  <strong>Testshop</strong>
+  <a href="/">Home</a>
+  <a href="/deals">Deals</a>
+  <a href="/login">Sign in</a>
+</header>
+<main>
+  <h1>Find something</h1>
+  <form id="search" role="search">
+    <input type="search" name="q" aria-label="Search products" placeholder="Search products">
+    <button type="submit">Search</button>
+    <button type="button" class="secondary" id="clear">Clear</button>
+  </form>
+  <p id="status" class="muted" aria-live="polite">Type a word and press Search.</p>
+  <ul id="results"></ul>
+</main>
+<script>
+  const form = document.getElementById('search');
+  const status = document.getElementById('status');
+  const list = document.getElementById('results');
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const q = form.q.value.trim();
+    if (!q) { status.textContent = 'Type a word first.'; return; }
+    status.textContent = 'Searching…';
+    const res = await fetch('/api/search?q=' + encodeURIComponent(q));
+    const items = await res.json();
+    list.replaceChildren(...items.map((it) => {
+      const li = document.createElement('li');
+      const a = document.createElement('a');
+      a.href = '/product/' + it.id;
+      a.textContent = it.name;
+      li.append(a, document.createTextNode(' — ₹' + it.price));
+      return li;
+    }));
+    status.textContent = items.length + ' results for "' + q + '"';
+  });
+  document.getElementById('clear').addEventListener('click', () => {
+    form.q.value = ''; list.replaceChildren(); status.textContent = 'Type a word and press Search.';
+  });
+</script>
+</body>
+</html>

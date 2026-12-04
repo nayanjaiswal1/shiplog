@@ -26,6 +26,22 @@ type Config struct {
 	Dev                   bool
 	AccessTTL             time.Duration
 	RefreshTTL            time.Duration
+
+	// Live browser agent. Any provider: "anthropic" (native browser tool) or
+	// "openai" (any OpenAI-compatible API: OpenAI, Gemini, Groq, DeepSeek,
+	// Mistral, OpenRouter, Ollama, vLLM). Without credentials live sessions are
+	// off; saved tests still replay, since replays make no model calls.
+	AgentProvider   string
+	AgentAPIKey     string
+	AgentBaseURL    string
+	AgentModel      string
+	AgentEffort     string
+	AgentSlots      int
+	AgentPerUser    int
+	AgentMaxTokens  int
+	AgentAllowHosts []string
+	AgentWorker     bool
+	ChromePath      string
 }
 
 // Load reads and validates the environment, reporting every problem at once.
@@ -46,6 +62,51 @@ func Load() (*Config, error) {
 		Dev:                   r.Bool("SHIPLOG_DEV"),
 		AccessTTL:             r.Duration("SHIPLOG_ACCESS_TTL", 15*time.Minute),
 		RefreshTTL:            r.Duration("SHIPLOG_REFRESH_TTL", 30*24*time.Hour),
+		AgentProvider:         r.String("SHIPLOG_AGENT_PROVIDER", "anthropic"),
+		AgentAPIKey:           r.String("SHIPLOG_AGENT_API_KEY", ""),
+		AgentBaseURL:          strings.TrimRight(r.String("SHIPLOG_AGENT_BASE_URL", ""), "/"),
+		AgentModel:            r.String("SHIPLOG_AGENT_MODEL", ""),
+		AgentEffort:           r.String("SHIPLOG_AGENT_EFFORT", "medium"),
+		AgentSlots:            r.Int("SHIPLOG_AGENT_SLOTS", 4),
+		AgentPerUser:          r.Int("SHIPLOG_AGENT_SESSIONS_PER_USER", 1),
+		AgentMaxTokens:        r.Int("SHIPLOG_AGENT_MAX_TOKENS", 3_000_000),
+		AgentAllowHosts:       splitList(r.String("SHIPLOG_AGENT_ALLOW_HOSTS", "")),
+		AgentWorker:           r.String("SHIPLOG_AGENT_WORKER", "1") != "0",
+		ChromePath:            r.String("SHIPLOG_CHROME_PATH", ""),
+	}
+	switch c.AgentProvider {
+	case "anthropic":
+		if c.AgentAPIKey == "" {
+			c.AgentAPIKey = r.String("ANTHROPIC_API_KEY", "")
+		}
+		if c.AgentModel == "" {
+			c.AgentModel = "claude-opus-5-5"
+		}
+	case "openai":
+		if c.AgentAPIKey == "" {
+			c.AgentAPIKey = r.String("OPENAI_API_KEY", "")
+		}
+		if c.AgentBaseURL == "" {
+			c.AgentBaseURL = "https://api.openai.com/v1"
+		}
+		if c.AgentModel == "" && c.AgentEnabled() {
+			r.Fail("SHIPLOG_AGENT_MODEL is required with SHIPLOG_AGENT_PROVIDER=openai")
+		}
+	default:
+		r.Fail("SHIPLOG_AGENT_PROVIDER must be anthropic or openai (any OpenAI-compatible API)")
+	}
+	if c.AgentBaseURL != "" {
+		if u, err := url.Parse(c.AgentBaseURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			r.Fail("SHIPLOG_AGENT_BASE_URL must be an absolute http(s) URL")
+		}
+	}
+	switch c.AgentEffort {
+	case "low", "medium", "high", "xhigh", "max":
+	default:
+		r.Fail("SHIPLOG_AGENT_EFFORT must be low, medium, high, xhigh or max")
+	}
+	if c.AgentSlots < 1 || c.AgentSlots > 256 || c.AgentPerUser < 1 || c.AgentMaxTokens < 10_000 {
+		r.Fail("SHIPLOG_AGENT_SLOTS (1-256), SHIPLOG_AGENT_SESSIONS_PER_USER (>=1) and SHIPLOG_AGENT_MAX_TOKENS (>=10000) are out of range")
 	}
 	if (c.GitHubClientID == "") != (c.GitHubClientSecret == "") {
 		r.Fail("SHIPLOG_GITHUB_CLIENT_ID and SHIPLOG_GITHUB_CLIENT_SECRET must be set together")
@@ -57,6 +118,15 @@ func Load() (*Config, error) {
 		r.Fail("SHIPLOG_GITHUB_CLIENT_ID/SECRET are required unless SHIPLOG_DEV=1 (local dev login via gh)")
 	}
 	return c, r.Err()
+}
+
+// AgentEnabled reports whether live agent sessions can run: a key is set, or
+// an OpenAI-compatible server other than OpenAI's (a local model) is named.
+func (c *Config) AgentEnabled() bool {
+	if c.AgentAPIKey != "" {
+		return true
+	}
+	return c.AgentProvider == "openai" && c.AgentBaseURL != "https://api.openai.com/v1"
 }
 
 // SecureCookies is true when the app is served over HTTPS.
@@ -83,4 +153,14 @@ func IsLoopbackAddr(addr string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+func splitList(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }

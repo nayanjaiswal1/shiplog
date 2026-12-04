@@ -4,8 +4,11 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"time"
 
+	"github.com/anthropics/anthropic-sdk-go/v2"
+	"github.com/anthropics/anthropic-sdk-go/v2/option"
 	"github.com/go-chi/chi/v5"
 	chimw "github.com/go-chi/chi/v5/middleware"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -19,6 +22,7 @@ import (
 	"github.com/nayanjaiswal1/kit/middleware"
 	"github.com/nayanjaiswal1/kit/oauth"
 	"github.com/nayanjaiswal1/kit/secrets"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/agent"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/api"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/config"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/ghsync"
@@ -41,6 +45,8 @@ type app struct {
 	projects *api.Handler
 	syncer   *ghsync.Syncer
 	mcp      *mcp.Server
+	agent    *agent.Handler
+	stop     context.CancelFunc // ends background agent work
 }
 
 func newApp(ctx context.Context) (*app, error) {
@@ -92,6 +98,7 @@ func newApp(ctx context.Context) (*app, error) {
 			Authenticate: us.AuthenticateMCP,
 		},
 	}
+	a.agent = newAgent(cfg, pool)
 	if cfg.OAuthEnabled() {
 		a.oauth = oauth.New(oauth.Config{
 			Provider: "github",
@@ -109,7 +116,51 @@ func newApp(ctx context.Context) (*app, error) {
 	return a, nil
 }
 
+// newAgent builds the browser agent on the configured AI provider. Without
+// credentials live sessions are off, but saved tests still replay.
+func newAgent(cfg *config.Config, pool *pgxpool.Pool) *agent.Handler {
+	m := agent.Model{Limits: agent.Limits{MaxTurns: 60, RunTime: 15 * time.Minute, MaxTokens: int64(cfg.AgentMaxTokens)}}
+	if cfg.AgentEnabled() {
+		switch cfg.AgentProvider {
+		case "anthropic":
+			opts := []option.RequestOption{option.WithAPIKey(cfg.AgentAPIKey)}
+			if cfg.AgentBaseURL != "" {
+				opts = append(opts, option.WithBaseURL(cfg.AgentBaseURL))
+			}
+			m.Provider = &agent.AnthropicProvider{
+				Client: anthropic.NewClient(opts...), Model: cfg.AgentModel, Effort: anthropic.OutputConfigEffort(cfg.AgentEffort),
+			}
+		case "openai":
+			m.Provider = &agent.OpenAIProvider{BaseURL: cfg.AgentBaseURL, APIKey: cfg.AgentAPIKey, Model: cfg.AgentModel}
+		}
+	}
+	var deny []string
+	if u, err := url.Parse(cfg.PublicURL); err == nil {
+		deny = append(deny, u.Host, u.Hostname())
+	}
+	return &agent.Handler{
+		M: agent.NewManager(agent.Config{
+			ChromePath: cfg.ChromePath, AllowHosts: cfg.AgentAllowHosts, DenyHosts: deny,
+			Slots: cfg.AgentSlots, PerUser: cfg.AgentPerUser, Idle: 10 * time.Minute, Glide: 450 * time.Millisecond, Model: m,
+		}),
+		Store: agent.NewStore(pool),
+	}
+}
+
+// start runs the agent's idle reaper and, if enabled, its replay worker.
+func (a *app) start(ctx context.Context) {
+	ctx, a.stop = context.WithCancel(ctx)
+	go a.agent.M.Reap(ctx)
+	if a.cfg.AgentWorker {
+		go a.agent.M.Work(ctx, a.agent.Store)
+	}
+}
+
 func (a *app) close() {
+	if a.stop != nil {
+		a.stop()
+	}
+	a.agent.M.Shutdown()
 	a.syncer.Shutdown()
 	a.pool.Close()
 }
@@ -145,6 +196,7 @@ func (a *app) routes() http.Handler {
 			r.Use(a.sessions.RequireAuth, a.sessions.RequireCSRF)
 			r.Get("/me", a.users.HandleMe)
 			r.Route("/projects", a.projects.Routes)
+			r.Route("/agent", a.agent.Routes)
 			r.Route("/mcp-tokens", func(r chi.Router) {
 				r.Get("/", a.users.HandleListMCPTokens)
 				r.Post("/", a.users.HandleCreateMCPToken)
