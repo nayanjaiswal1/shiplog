@@ -29,7 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # Private shared kit (github.com/nayanjaiswal1/kit): read-only deploy key for go/bun.
-      - uses: nayanjaiswal1/kit/.github/actions/access@2b0bf171af362abde2f0e2e68794a618cda5a16e # main
+      - uses: nayanjaiswal1/kit/.github/actions/access@c783446abed46ca4e18f78ea793b9e448a15ba85 # main
         with:
           deploy-key: ${{ secrets.KIT_DEPLOY_KEY }}
       - uses: actions/setup-go@v5
@@ -50,7 +50,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # Private shared kit (github.com/nayanjaiswal1/kit): read-only deploy key for go/bun.
-      - uses: nayanjaiswal1/kit/.github/actions/access@2b0bf171af362abde2f0e2e68794a618cda5a16e # main
+      - uses: nayanjaiswal1/kit/.github/actions/access@c783446abed46ca4e18f78ea793b9e448a15ba85 # main
         with:
           deploy-key: ${{ secrets.KIT_DEPLOY_KEY }}
       - uses: oven-sh/setup-bun@v2

@@ -12,6 +12,13 @@ import (
 	"golang.org/x/oauth2"
 	ghoauth "golang.org/x/oauth2/github"
 
+	"github.com/nayanjaiswal1/kit/auth"
+	"github.com/nayanjaiswal1/kit/db"
+	"github.com/nayanjaiswal1/kit/httputil"
+	"github.com/nayanjaiswal1/kit/mcp"
+	"github.com/nayanjaiswal1/kit/middleware"
+	"github.com/nayanjaiswal1/kit/oauth"
+	"github.com/nayanjaiswal1/kit/secrets"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/api"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/config"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/ghsync"
@@ -20,13 +27,6 @@ import (
 	"github.com/nayanjaiswal1/shiplog/backend/internal/report"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/store/migrations"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/users"
-	"github.com/nayanjaiswal1/kit/auth"
-	"github.com/nayanjaiswal1/kit/db"
-	"github.com/nayanjaiswal1/kit/httputil"
-	"github.com/nayanjaiswal1/kit/mcp"
-	"github.com/nayanjaiswal1/kit/middleware"
-	"github.com/nayanjaiswal1/kit/oauth"
-	"github.com/nayanjaiswal1/kit/secrets"
 )
 
 // version is set at build time with -ldflags "-X main.version=...".

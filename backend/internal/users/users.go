@@ -10,8 +10,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/nayanjaiswal1/shiplog/backend/internal/github"
 	"github.com/nayanjaiswal1/kit/secrets"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/github"
 )
 
 // ErrNotFound means no such user.
