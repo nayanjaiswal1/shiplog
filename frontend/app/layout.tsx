@@ -1,8 +1,8 @@
 import type { Metadata, Viewport } from "next";
 import { JetBrains_Mono, Plus_Jakarta_Sans } from "next/font/google";
 import { cookies } from "next/headers";
-import { THEME_COOKIE, parseTheme } from "@/shared/theme/theme";
-import { Toaster } from "@/shared/ui/sonner";
+import { THEME_COOKIE, parseTheme } from "@nayanjaiswal1/kit/theme/theme";
+import { Toaster } from "@nayanjaiswal1/kit/ui/sonner";
 import "./globals.css";
 
 const sans = Plus_Jakarta_Sans({ subsets: ["latin"], weight: ["400", "500", "600", "700"], variable: "--font-plus-jakarta", display: "swap" });

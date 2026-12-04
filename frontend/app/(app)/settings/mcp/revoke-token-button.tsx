@@ -2,7 +2,7 @@
 
 import { useTransition } from "react";
 import { toast } from "sonner";
-import { Button } from "@/shared/ui/button";
+import { Button } from "@nayanjaiswal1/kit/ui/button";
 import { revokeMcpToken } from "../../actions";
 
 export function RevokeTokenButton({ id, name }: { id: string; name: string }) {

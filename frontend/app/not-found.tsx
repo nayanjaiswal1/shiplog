@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { Compass } from "lucide-react";
-import { Button } from "@/shared/ui/button";
-import { EmptyState } from "@/shared/ui/empty-state";
+import { Button } from "@nayanjaiswal1/kit/ui/button";
+import { EmptyState } from "@nayanjaiswal1/kit/ui/empty-state";
 
 // Renders inside the app shell for app routes, on its own for anything else.
 export default function NotFound() {

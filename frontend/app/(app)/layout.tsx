@@ -3,10 +3,10 @@ import { cookies } from "next/headers";
 import { LogOut } from "lucide-react";
 import { Logo } from "@/components/logo";
 import { NavLinks } from "@/components/nav-links";
-import { apiGet } from "@/shared/api/server";
-import { THEME_COOKIE, parseTheme } from "@/shared/theme/theme";
-import { ThemeSwitcher } from "@/shared/theme/theme-switcher";
-import { Button } from "@/shared/ui/button";
+import { apiGet } from "@nayanjaiswal1/kit/api/server";
+import { THEME_COOKIE, parseTheme } from "@nayanjaiswal1/kit/theme/theme";
+import { ThemeSwitcher } from "@nayanjaiswal1/kit/theme/theme-switcher";
+import { Button } from "@nayanjaiswal1/kit/ui/button";
 import type { User } from "@/lib/types";
 import { signOut } from "./actions";
 

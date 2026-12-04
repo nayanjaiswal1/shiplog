@@ -1,11 +1,11 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { ArrowLeft, GitCompareArrows, GitMerge, Tag } from "lucide-react";
-import { apiGet } from "@/shared/api/server";
-import { Button } from "@/shared/ui/button";
-import { Card } from "@/shared/ui/card";
-import { EmptyState } from "@/shared/ui/empty-state";
-import { PageHeader } from "@/shared/ui/page-header";
+import { apiGet } from "@nayanjaiswal1/kit/api/server";
+import { Button } from "@nayanjaiswal1/kit/ui/button";
+import { Card } from "@nayanjaiswal1/kit/ui/card";
+import { EmptyState } from "@nayanjaiswal1/kit/ui/empty-state";
+import { PageHeader } from "@nayanjaiswal1/kit/ui/page-header";
 import { RelativeTime } from "@/components/relative-time";
 import type { ProjectDetail } from "@/lib/types";
 import { AddRepoForm } from "./add-repo-form";

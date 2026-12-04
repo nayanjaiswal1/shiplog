@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { ChevronRight, ChevronsLeft } from "lucide-react";
-import { Button } from "@/shared/ui/button";
+import { Button } from "@nayanjaiswal1/kit/ui/button";
 
 /** Cursor pagination: forward with the API's next_cursor, back to the first page. */
 export function Pagination({ basePath, cursor, next }: { basePath: string; cursor?: string; next: string }) {

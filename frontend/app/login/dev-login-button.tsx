@@ -3,7 +3,7 @@
 import { Terminal } from "lucide-react";
 import { useTransition } from "react";
 import { toast } from "sonner";
-import { Button } from "@/shared/ui/button";
+import { Button } from "@nayanjaiswal1/kit/ui/button";
 import { devLogin } from "./actions";
 
 /** `primary` when it is the only way to sign in. */

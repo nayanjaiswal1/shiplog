@@ -6,6 +6,7 @@
       "name": "shiplog-frontend",
       "dependencies": {
         "@hookform/resolvers": "^7.0.6",
+        "@nayanjaiswal1/kit": "git+ssh://git@github.com/nayanjaiswal1/kit.git#v0.3.0",
         "@radix-ui/react-label": "^2.1.10",
         "@radix-ui/react-slot": "^1.1.2",
         "class-variance-authority": "^0.7.1",
@@ -119,6 +120,8 @@
     "@jridgewell/sourcemap-codec": ["@jridgewell/sourcemap-codec@1.6.0", "", {}, "sha512-T7jf+5zgsZHwNJ4lvQ7/aezbyk0nNX+zJVWpmHA7VYsEx7a7qr5Rg5IbtJFqkgze5Y2sruq1RUY8Q837Od7iFw=="],
 
     "@jridgewell/trace-mapping": ["@jridgewell/trace-mapping@0.3.31", "", { "dependencies": { "@jridgewell/resolve-uri": "^3.1.0", "@jridgewell/sourcemap-codec": "^1.4.14" } }, "sha512-zzNR+SdQSDJzc8joaeP8QQoCQr8NuYx2dIIytl1QeBEZHJ9uW6hebsrYgbz8hJwUQao3TWCMtmfV8Nu1twOLAw=="],
+
+    "@nayanjaiswal1/kit": ["@nayanjaiswal1/kit@git+ssh://git@github.com/nayanjaiswal1/kit.git#d6eb139b29a41daf152b773bc13992aecb4a3681", { "peerDependencies": { "@radix-ui/react-label": "^2.1.10", "@radix-ui/react-slot": "^1.1.2", "class-variance-authority": "^0.7.1", "clsx": "^2.1.1", "lucide-react": ">=1.73.0", "next": ">=16.4.0", "react": "^19.3.1", "server-only": "^0.0.1", "sonner": "^2.0.7", "tailwind-merge": "^3.6.0" } }, "d6eb139b29a41daf152b773bc13992aecb4a3681"],
 
     "@next/env": ["@next/env@16.4.6", "", {}, "sha512-SunBjJ6t+oBtecS3dTjdVuMhUogP5wD/vrGL5EVuQYM1iS4O5ilL51HkiJ3sPjMzRHiCChvr4dbaSJbR7F3lxA=="],
 

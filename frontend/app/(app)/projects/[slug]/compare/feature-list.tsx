@@ -1,5 +1,5 @@
 import { Check, Layers, X } from "lucide-react";
-import { EmptyState } from "@/shared/ui/empty-state";
+import { EmptyState } from "@nayanjaiswal1/kit/ui/empty-state";
 import { CATEGORY_ORDER } from "@/lib/categories";
 import type { ChangeRef, FeatureChange } from "@/lib/types";
 import { ChangeRow } from "./change-row";

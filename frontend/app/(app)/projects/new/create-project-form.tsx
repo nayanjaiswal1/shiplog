@@ -4,11 +4,11 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { useForm } from "react-hook-form";
 import { toast } from "sonner";
 import { z } from "zod";
-import { Button } from "@/shared/ui/button";
-import { Card } from "@/shared/ui/card";
-import { Field } from "@/shared/ui/field";
-import { Input } from "@/shared/ui/input";
-import { Textarea } from "@/shared/ui/textarea";
+import { Button } from "@nayanjaiswal1/kit/ui/button";
+import { Card } from "@nayanjaiswal1/kit/ui/card";
+import { Field } from "@nayanjaiswal1/kit/ui/field";
+import { Input } from "@nayanjaiswal1/kit/ui/input";
+import { Textarea } from "@nayanjaiswal1/kit/ui/textarea";
 import { REPO_PATTERN, SLUG_PATTERN } from "@/lib/validation";
 import { createProject } from "../../actions";
 

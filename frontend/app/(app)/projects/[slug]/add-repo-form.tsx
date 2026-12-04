@@ -4,9 +4,9 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { useForm } from "react-hook-form";
 import { toast } from "sonner";
 import { z } from "zod";
-import { Button } from "@/shared/ui/button";
-import { Field } from "@/shared/ui/field";
-import { Input } from "@/shared/ui/input";
+import { Button } from "@nayanjaiswal1/kit/ui/button";
+import { Field } from "@nayanjaiswal1/kit/ui/field";
+import { Input } from "@nayanjaiswal1/kit/ui/input";
 import { REPO_PATTERN } from "@/lib/validation";
 import { addRepo } from "../../actions";
 

@@ -3,7 +3,7 @@
 import { Trash2 } from "lucide-react";
 import { useTransition } from "react";
 import { toast } from "sonner";
-import { Button } from "@/shared/ui/button";
+import { Button } from "@nayanjaiswal1/kit/ui/button";
 import { removeRepo } from "../../actions";
 
 export function RemoveRepoButton({ slug, repoId, name }: { slug: string; repoId: string; name: string }) {

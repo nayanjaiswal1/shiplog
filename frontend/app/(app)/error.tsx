@@ -1,8 +1,8 @@
 "use client";
 
 import { CircleAlert } from "lucide-react";
-import { Button } from "@/shared/ui/button";
-import { EmptyState } from "@/shared/ui/empty-state";
+import { Button } from "@nayanjaiswal1/kit/ui/button";
+import { EmptyState } from "@nayanjaiswal1/kit/ui/empty-state";
 
 export default function ErrorPage({ error, reset }: { error: Error & { digest?: string }; reset: () => void }) {
   const down = error.name === "BackendUnavailableError";

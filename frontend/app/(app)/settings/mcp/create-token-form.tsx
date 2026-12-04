@@ -5,10 +5,10 @@ import { useState } from "react";
 import { useForm } from "react-hook-form";
 import { toast } from "sonner";
 import { z } from "zod";
-import { Button } from "@/shared/ui/button";
-import { CopyButton } from "@/shared/ui/copy-button";
-import { Field } from "@/shared/ui/field";
-import { Input } from "@/shared/ui/input";
+import { Button } from "@nayanjaiswal1/kit/ui/button";
+import { CopyButton } from "@nayanjaiswal1/kit/ui/copy-button";
+import { Field } from "@nayanjaiswal1/kit/ui/field";
+import { Input } from "@nayanjaiswal1/kit/ui/input";
 import { createMcpToken } from "../../actions";
 
 const schema = z.object({ name: z.string().trim().min(1, "Name the client this token is for.").max(60, "Keep it under 60 characters.") });

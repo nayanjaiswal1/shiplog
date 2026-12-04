@@ -1,8 +1,8 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { ArrowLeft } from "lucide-react";
-import { PageHeader } from "@/shared/ui/page-header";
-import { SegmentedTabs } from "@/shared/ui/segmented-tabs";
+import { PageHeader } from "@nayanjaiswal1/kit/ui/page-header";
+import { SegmentedTabs } from "@nayanjaiswal1/kit/ui/segmented-tabs";
 import { CreateProjectForm } from "./create-project-form";
 import { ImportForm } from "./import-form";
 

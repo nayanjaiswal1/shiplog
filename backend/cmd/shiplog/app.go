@@ -12,6 +12,13 @@ import (
 	"golang.org/x/oauth2"
 	ghoauth "golang.org/x/oauth2/github"
 
+	"github.com/nayanjaiswal1/kit/auth"
+	"github.com/nayanjaiswal1/kit/db"
+	"github.com/nayanjaiswal1/kit/httputil"
+	"github.com/nayanjaiswal1/kit/mcp"
+	"github.com/nayanjaiswal1/kit/middleware"
+	"github.com/nayanjaiswal1/kit/oauth"
+	"github.com/nayanjaiswal1/kit/secrets"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/api"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/config"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/ghsync"
@@ -20,13 +27,6 @@ import (
 	"github.com/nayanjaiswal1/shiplog/backend/internal/report"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/store/migrations"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/users"
-	"github.com/nayanjaiswal1/shiplog/backend/pkg/auth"
-	"github.com/nayanjaiswal1/shiplog/backend/pkg/db"
-	"github.com/nayanjaiswal1/shiplog/backend/pkg/httputil"
-	"github.com/nayanjaiswal1/shiplog/backend/pkg/mcp"
-	"github.com/nayanjaiswal1/shiplog/backend/pkg/middleware"
-	"github.com/nayanjaiswal1/shiplog/backend/pkg/oauth"
-	"github.com/nayanjaiswal1/shiplog/backend/pkg/secrets"
 )
 
 // version is set at build time with -ldflags "-X main.version=...".
@@ -53,6 +53,11 @@ func newApp(ctx context.Context) (*app, error) {
 		return nil, err
 	}
 	if err := db.Migrate(ctx, pool, db.MigrateConfig{FS: migrations.FS, Table: "schema_migrations", LockID: 0x5348_4950}); err != nil {
+		pool.Close()
+		return nil, err
+	}
+	// kit's session tables; 001_init.sql already created them, so this records the baseline.
+	if err := auth.Migrate(ctx, pool); err != nil {
 		pool.Close()
 		return nil, err
 	}

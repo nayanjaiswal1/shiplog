@@ -1,4 +1,4 @@
-import { oauthCallback } from "@/shared/auth/oauth-callback";
+import { oauthCallback } from "@nayanjaiswal1/kit/auth/oauth-callback";
 
 export const GET = oauthCallback({
   exchangePath: "/api/auth/exchange",

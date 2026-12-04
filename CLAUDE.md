@@ -23,7 +23,8 @@ Run `make check` (Go vet/fmt/tests against the `shiplog-pg` container + frontend
 
 ## Coding rules
 
-1. **Reuse existing code first.** Grep `backend/pkg`, `frontend/shared`, `frontend/components` and `frontend/lib` for a helper, component or type before writing one; extend it with a prop or option instead of copying.
+1. **Reuse existing code first.** Grep the shared kit (`github.com/nayanjaiswal1/kit`, `@nayanjaiswal1/kit`), `frontend/components` and `frontend/lib` for a helper, component or type before writing one; extend it with a prop or option instead of copying.
+   Generic code (HTTP helpers, middleware, crypto, pagination, auth/session/OAuth, MCP transport, UI primitives) goes in kit, not here: PR there, release, bump `backend/go.mod` and `frontend/package.json`. kit is private: CI reads it with the `KIT_DEPLOY_KEY` secret through kit's access action; locally `git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"` and `GOPRIVATE=github.com/nayanjaiswal1/*`.
 2. Wrap errors: `fmt.Errorf("context: %w", err)`. Validate input at the boundary, before DB or GitHub calls.
 3. Every query is scoped to the owning user. Multi-table writes in one transaction.
 4. Lists are paginated (keyset cursors) and bounded. Return `[]`, not `null`.

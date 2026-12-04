@@ -3,7 +3,7 @@ package mcptools
 import (
 	"fmt"
 
-	"github.com/nayanjaiswal1/shiplog/backend/pkg/mcp"
+	"github.com/nayanjaiswal1/kit/mcp"
 )
 
 var (

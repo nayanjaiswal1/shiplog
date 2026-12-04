@@ -1,11 +1,11 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { ArrowLeft, ArrowRight, CircleAlert, CircleHelp, Tags } from "lucide-react";
-import { apiGet, apiTry } from "@/shared/api/server";
-import { Button } from "@/shared/ui/button";
-import { EmptyState } from "@/shared/ui/empty-state";
-import { PageHeader } from "@/shared/ui/page-header";
-import { SegmentedTabs } from "@/shared/ui/segmented-tabs";
+import { apiGet, apiTry } from "@nayanjaiswal1/kit/api/server";
+import { Button } from "@nayanjaiswal1/kit/ui/button";
+import { EmptyState } from "@nayanjaiswal1/kit/ui/empty-state";
+import { PageHeader } from "@nayanjaiswal1/kit/ui/page-header";
+import { SegmentedTabs } from "@nayanjaiswal1/kit/ui/segmented-tabs";
 import { CATEGORIES, CATEGORY_ORDER } from "@/lib/categories";
 import type { CompareResult, ProjectDetail } from "@/lib/types";
 import { ChangeRow } from "./change-row";
