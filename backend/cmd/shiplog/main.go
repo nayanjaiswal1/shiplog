@@ -1,6 +1,7 @@
 // Command shiplog runs the shiplog server, or checks a shiplog.yml.
 //
 //	shiplog serve          start the API and MCP server (default)
+//	shiplog worker         run only background work: sync jobs, test replays, reconcile
 //	shiplog check [file]   validate a shiplog.yml (default ./shiplog.yml)
 package main
 
@@ -27,7 +28,9 @@ func main() {
 	var err error
 	switch cmd {
 	case "serve":
-		err = serve()
+		err = run(false)
+	case "worker":
+		err = run(true)
 	case "check":
 		file := "shiplog.yml"
 		if len(os.Args) > 2 {
@@ -35,7 +38,7 @@ func main() {
 		}
 		err = check(file)
 	default:
-		err = fmt.Errorf("unknown command %q (want serve or check)", cmd)
+		err = fmt.Errorf("unknown command %q (want serve, worker or check)", cmd)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -59,7 +62,13 @@ func check(file string) error {
 	return nil
 }
 
-func serve() error {
+// drainDelay keeps serving after SIGTERM while /readyz reports 503, so the
+// load balancer stops routing here before connections close.
+const drainDelay = 5 * time.Second
+
+// run starts the API server, or with worker only the background work and the
+// health endpoints. Workers claim jobs with SKIP LOCKED, so any number can run.
+func run(worker bool) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	app, err := newApp(ctx)
@@ -67,11 +76,21 @@ func serve() error {
 		return err
 	}
 	defer app.close()
+	handler := app.healthRoutes()
+	if !worker {
+		// AI test runs live in the API process: a run left "running" by a
+		// previous process is dead. ponytail: so the API runs one replica; a
+		// run heartbeat would let replicas sweep each other's dead runs.
+		if err := app.qa.FailInterrupted(ctx); err != nil {
+			return err
+		}
+		handler = app.routes()
+	}
 	app.start(ctx)
 
 	srv := &http.Server{
 		Addr:              app.cfg.Addr,
-		Handler:           app.routes(),
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      2 * time.Minute,
@@ -79,7 +98,8 @@ func serve() error {
 	}
 	errc := make(chan error, 1)
 	go func() {
-		slog.Info("shiplog listening", "addr", app.cfg.Addr, "github_oauth", app.cfg.OAuthEnabled(), "dev_login", app.cfg.DevLoginEnabled())
+		slog.Info("shiplog listening", "addr", app.cfg.Addr, "worker", worker, "version", version,
+			"public_url", app.cfg.PublicURL, "github_oauth", app.cfg.OAuthEnabled(), "github_app", app.cfg.AppEnabled(), "dev_login", app.cfg.DevLoginEnabled())
 		errc <- srv.ListenAndServe()
 	}()
 	select {
@@ -89,7 +109,10 @@ func serve() error {
 		}
 	case <-ctx.Done():
 	}
-	shutdown, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	app.draining.Store(true)
+	slog.Info("shutting down", "drain", drainDelay.String())
+	time.Sleep(drainDelay)
+	shutdown, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	return srv.Shutdown(shutdown)
 }

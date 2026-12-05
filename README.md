@@ -32,6 +32,8 @@ make test          # Go tests (DB tests use the same Postgres) + frontend tests
 make db-rm         # remove the Postgres container
 ```
 
+To host it (images, Kubernetes manifests, GitHub OAuth/App setup, every env var): [docs/hosting.md](docs/hosting.md).
+
 ### Sign-in
 
 - **Local:** with `SHIPLOG_DEV=1`, no OAuth app configured and the API bound to localhost, the login page offers "Sign in with local gh CLI" (uses `gh auth token`).

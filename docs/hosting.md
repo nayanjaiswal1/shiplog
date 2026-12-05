@@ -1,0 +1,107 @@
+# Hosting shiplog
+
+One origin serves everything: the web app at `/`, the API at `/api`, MCP at `/mcp` and its OAuth server at `/.well-known/*` and `/oauth/{token,register,revoke}` (`/oauth/authorize` is the consent page in the web app). Every external URL derives from `SHIPLOG_PUBLIC_URL`.
+
+## What runs
+
+| Piece | Image | Notes |
+|---|---|---|
+| API | `ghcr.io/nayanjaiswal1/shiplog-backend`, `serve` | One replica: live agent sessions and AI test runs live in the process. Runs migrations at start under a Postgres advisory lock. |
+| Worker | same image, `worker` | GitHub sync jobs, saved-test replays, the reconcile loop. Jobs are claimed with `SKIP LOCKED`; scale freely (HPA in the manifests). |
+| Web | `ghcr.io/nayanjaiswal1/shiplog-frontend` | Next.js standalone server. Stateless; scale freely. |
+| Chrome | `chromedp/headless-shell` | Browser for AI test runs; a NetworkPolicy lets only the API reach it and it only reaches the public internet. |
+| Postgres 17 | yours | Managed or in-cluster; the k3s overlay runs one with nightly dumps. |
+
+CI pushes both images on every merge to `main` as `:main` and `:sha-<commit>`. Both run as non-root on a read-only root filesystem. The packages are private: give the cluster a pull secret (below) or make them public in the package settings.
+
+Probes: `/livez` (process up) and `/readyz` (database reachable, not draining) on the API and the worker. On SIGTERM the API fails `/readyz` for 5 s, then finishes in-flight requests for up to 20 s. Logs are JSON lines on stderr (text with `SHIPLOG_DEV=1`), one `http` line per request with status, duration, client IP and request ID.
+
+## 1. GitHub OAuth app (sign-in)
+
+GitHub, Settings, Developer settings, OAuth Apps, New:
+
+- Homepage URL: `https://<domain>`
+- Authorization callback URL: `https://<domain>/api/auth/github/callback`
+
+shiplog asks for `repo`, `read:user` and `read:org`.
+
+## 2. GitHub App (optional, team workspaces and live updates)
+
+GitHub, Settings, Developer settings, GitHub Apps, New:
+
+- Setup URL: `https://<domain>/github/setup`, tick "Redirect on update"
+- Webhook URL: `https://<domain>/api/github/webhook`, a random secret (`openssl rand -hex 32`)
+- Permissions, read-only: Contents, Issues, Pull requests, Actions, Checks, Metadata
+- Events: Pull request, Push, Create, Delete, Release, Issues, Workflow run, Check suite, Member, Repository
+- Generate a private key (.pem)
+
+## 3. Secrets
+
+```sh
+kubectl create namespace shiplog
+kubectl -n shiplog create secret generic shiplog-secrets \
+  --from-literal=SHIPLOG_DATABASE_URL='postgres://USER:PASS@HOST:5432/shiplog?sslmode=require' \
+  --from-literal=SHIPLOG_JWT_SECRET="$(openssl rand -hex 32)" \
+  --from-literal=SHIPLOG_COOKIE_SECRET="$(openssl rand -hex 32)" \
+  --from-literal=SHIPLOG_ENCRYPTION_KEY="$(openssl rand -hex 32)" \
+  --from-literal=SHIPLOG_GITHUB_CLIENT_ID=... \
+  --from-literal=SHIPLOG_GITHUB_CLIENT_SECRET=... \
+  --from-literal=SHIPLOG_GITHUB_APP_ID=... \
+  --from-literal=SHIPLOG_GITHUB_APP_SLUG=... \
+  --from-literal=SHIPLOG_GITHUB_APP_WEBHOOK_SECRET=... \
+  --from-file=SHIPLOG_GITHUB_APP_PRIVATE_KEY=app.private-key.pem
+# Private GHCR images: a token with read:packages.
+kubectl -n shiplog create secret docker-registry ghcr --docker-server=ghcr.io --docker-username=<user> --docker-password=<token>
+kubectl -n shiplog patch serviceaccount default -p '{"imagePullSecrets":[{"name":"ghcr"}]}'
+```
+
+Leave out the four `SHIPLOG_GITHUB_APP_*` keys to run without the App (they are all or none). Keep the encryption key safe: it seals stored GitHub tokens. To rotate a secret, move the old value to `SHIPLOG_JWT_SECRET_PREVIOUS` / `SHIPLOG_ENCRYPTION_KEY_PREVIOUS`.
+
+## 4. Environment
+
+| Variable | Where | Value |
+|---|---|---|
+| `SHIPLOG_PUBLIC_URL` | ConfigMap, all pods | `https://<domain>`, no path. Required once `SHIPLOG_ADDR` is not loopback; must be https unless it is a loopback URL. |
+| `SHIPLOG_ADDR` | ConfigMap | `0.0.0.0:8080` |
+| `SHIPLOG_TRUSTED_PROXIES` | ConfigMap | CIDRs of the ingress controller and other proxies; `X-Forwarded-For` is believed only from them. Rate limits key on the client IP, so a missing entry makes every user share the proxy's limit. The base trusts the private ranges. |
+| `SHIPLOG_DATABASE_URL`, `SHIPLOG_JWT_SECRET`, `SHIPLOG_COOKIE_SECRET`, `SHIPLOG_ENCRYPTION_KEY` | Secret | required; secrets at least 32 bytes |
+| `SHIPLOG_GITHUB_CLIENT_ID`, `_SECRET` | Secret | required in hosted mode |
+| `SHIPLOG_GITHUB_APP_ID`, `_SLUG`, `_PRIVATE_KEY`, `_WEBHOOK_SECRET` | Secret | optional, all four together |
+| `SHIPLOG_SYNC_WORKERS`, `SHIPLOG_AGENT_WORKER` | Deployment | `0`/`0` on the API, `4`/`1` on the worker |
+| `SHIPLOG_BROWSER_URL` | API | `ws://chrome:9222` for AI test runs |
+| `BACKEND_URL` | web | `http://backend:8080` (also baked into the image's rewrites) |
+
+The rest (agent model, limits, reconcile interval) are in [`.env.example`](../.env.example). The server checks the whole environment at start and exits listing every problem.
+
+## 5. Deploy
+
+```sh
+mkdir -p deploy/k8s/prod && cd deploy/k8s/prod
+cat > kustomization.yaml <<'EOF'
+resources: [../base]
+patches:
+  - patch: |-
+      apiVersion: v1
+      kind: ConfigMap
+      metadata: { name: shiplog-config, namespace: shiplog }
+      data: { SHIPLOG_PUBLIC_URL: https://<domain> }
+  - target: { kind: Ingress, name: shiplog }
+    patch: |-
+      - { op: replace, path: /spec/tls/0/hosts/0, value: <domain> }
+      - { op: replace, path: /spec/rules/0/host, value: <domain> }
+images: # pin a commit; :main moves
+  - { name: ghcr.io/nayanjaiswal1/shiplog-backend, newTag: sha-<commit> }
+  - { name: ghcr.io/nayanjaiswal1/shiplog-frontend, newTag: sha-<commit> }
+EOF
+kubectl apply -k .
+```
+
+The Ingress expects cert-manager with a `letsencrypt` ClusterIssuer (or replace the TLS block with your own certificate) and sends the API's paths straight to the Go server. It must accept 25 MiB bodies for GitHub webhooks (the nginx annotation is set). The ideapad k3s box uses `deploy/deploy-k3s.sh`, which builds on the box and applies `deploy/k8s/k3s` (Postgres in-cluster, Cloudflare tunnel and a Traefik Gateway instead of the Ingress).
+
+## Limits
+
+Per client IP, per API process: GitHub sign-in 30/min, OAuth client registration 100/hour (plus a global 500/hour), OAuth token and revoke 600/min, webhooks 3000/min. Over the limit is `429` with `Retry-After`. Request bodies: 1 MiB for the JSON API, 25 MiB for webhooks.
+
+## Connect an MCP client
+
+`https://<domain>/mcp`. Remote clients (claude.ai, ChatGPT) discover the OAuth server and register themselves; local ones can use a personal token from Settings, MCP access.

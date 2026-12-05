@@ -1,0 +1,35 @@
+# The ideapad k3s box, next to mindforge and fms: deploy/deploy-k3s.sh builds the images on
+# the box and applies this. Public traffic: Cloudflare tunnel (TLS at the edge) -> Traefik :80
+# -> Gateway "public" listener, so the base Ingress is swapped for a Gateway; Postgres runs in-cluster.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: shiplog
+resources:
+  - ../base
+  - postgres.yaml
+  - gateway.yaml
+images:
+  - name: ghcr.io/nayanjaiswal1/shiplog-backend
+    newName: shiplog-backend
+    newTag: local
+  - name: ghcr.io/nayanjaiswal1/shiplog-frontend
+    newName: shiplog-frontend
+    newTag: local
+patches:
+  - patch: |-
+      $patch: delete
+      apiVersion: networking.k8s.io/v1
+      kind: Ingress
+      metadata: { name: shiplog }
+  - patch: |-
+      apiVersion: v1
+      kind: ConfigMap
+      metadata: { name: shiplog-config }
+      data:
+        SHIPLOG_PUBLIC_URL: https://shiplog.sadhaklab.in
+  # Images are imported into containerd on the box, never pulled.
+  - target: { kind: Deployment, name: backend|worker|frontend }
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: Never

@@ -9,9 +9,9 @@ COPY package.json bun.lock ./
 RUN --mount=type=ssh bun install --frozen-lockfile
 COPY . .
 # Rewrites (/api, /mcp -> backend) are baked into the build, so BACKEND_URL must be set here too.
+# SHIPLOG_PUBLIC_URL is read at runtime: one image serves any domain.
 ARG BACKEND_URL=http://backend:8080
-ARG APP_URL
-ENV BACKEND_URL=$BACKEND_URL APP_URL=$APP_URL NEXT_TELEMETRY_DISABLED=1
+ENV BACKEND_URL=$BACKEND_URL NEXT_TELEMETRY_DISABLED=1
 RUN bun run build
 
 FROM node:26-alpine

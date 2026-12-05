@@ -28,7 +28,7 @@ func newTestTab(t *testing.T) (*Tab, *Egress, string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = eg.Close() })
-	b, err := NewBrowser("", eg.Addr())
+	b, err := NewBrowser("", eg.Addr(), false)
 	if err != nil {
 		if errors.Is(err, exec.ErrNotFound) || strings.Contains(err.Error(), "executable file not found") {
 			t.Skip("Chrome is not installed")

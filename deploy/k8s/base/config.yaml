@@ -1,0 +1,12 @@
+# Non-secret settings shared by every shiplog pod. Secrets live in the
+# "shiplog-secrets" Secret, which is never committed (docs/hosting.md).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: shiplog-config
+data:
+  # The one public origin: OAuth callback, MCP resource, GitHub App setup and webhook URLs derive from it.
+  SHIPLOG_PUBLIC_URL: https://shiplog.example.com
+  # In-cluster proxies (ingress controller, Next.js) whose X-Forwarded-For is trusted for the client IP.
+  SHIPLOG_TRUSTED_PROXIES: 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7
+  SHIPLOG_ADDR: 0.0.0.0:8080

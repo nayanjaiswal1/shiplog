@@ -13,9 +13,12 @@ import (
 
 // Config is the server configuration.
 type Config struct {
-	DatabaseURL           string
-	Addr                  string // listen address, e.g. 127.0.0.1:8080
-	PublicURL             string // the browser-facing origin (the Next.js app)
+	DatabaseURL string
+	Addr        string // listen address, e.g. 127.0.0.1:8080
+	PublicURL   string // the browser-facing origin (the Next.js app)
+	// TrustedProxies are the CIDRs of the ingress/proxies in front of the
+	// API; X-Forwarded-For is believed only from them (rate limits key on it).
+	TrustedProxies        []string
 	JWTSecret             string
 	JWTSecretPrevious     string
 	CookieSecret          string
@@ -49,6 +52,7 @@ type Config struct {
 	AgentAllowHosts []string
 	AgentWorker     bool
 	ChromePath      string
+	ChromeNoSandbox bool
 	// Sync job workers in this process (0: none, run workers elsewhere) and
 	// how stale an App-linked project may get before a full sync is queued.
 	SyncWorkers    int
@@ -63,7 +67,8 @@ func Load() (*Config, error) {
 	c := &Config{
 		DatabaseURL:           r.Required("SHIPLOG_DATABASE_URL"),
 		Addr:                  r.String("SHIPLOG_ADDR", "127.0.0.1:8080"),
-		PublicURL:             strings.TrimRight(r.String("SHIPLOG_PUBLIC_URL", "http://localhost:3000"), "/"),
+		PublicURL:             strings.TrimRight(r.String("SHIPLOG_PUBLIC_URL", ""), "/"),
+		TrustedProxies:        splitList(r.String("SHIPLOG_TRUSTED_PROXIES", "")),
 		JWTSecret:             r.Required("SHIPLOG_JWT_SECRET"),
 		JWTSecretPrevious:     r.String("SHIPLOG_JWT_SECRET_PREVIOUS", ""),
 		CookieSecret:          r.Required("SHIPLOG_COOKIE_SECRET"),
@@ -94,6 +99,7 @@ func Load() (*Config, error) {
 		SyncWorkers:            r.Int("SHIPLOG_SYNC_WORKERS", 4),
 		ReconcileEvery:         r.Duration("SHIPLOG_RECONCILE_EVERY", 6*time.Hour),
 		ChromePath:             r.String("SHIPLOG_CHROME_PATH", ""),
+		ChromeNoSandbox:        r.Bool("SHIPLOG_CHROME_NO_SANDBOX"),
 	}
 	switch c.AgentProvider {
 	case "anthropic":
@@ -141,13 +147,39 @@ func Load() (*Config, error) {
 	if c.GitHubAppID < 0 || (c.GitHubAppSlug != "" && !appSlugRE.MatchString(c.GitHubAppSlug)) {
 		r.Fail("SHIPLOG_GITHUB_APP_ID must be positive and SHIPLOG_GITHUB_APP_SLUG the app's URL name")
 	}
-	if u, err := url.Parse(c.PublicURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		r.Fail("SHIPLOG_PUBLIC_URL must be an absolute http(s) URL")
+	c.validatePublicURL(&r)
+	for _, cidr := range c.TrustedProxies {
+		if _, _, err := net.ParseCIDR(cidr); err != nil {
+			r.Fail("SHIPLOG_TRUSTED_PROXIES: %q is not a CIDR (e.g. 10.0.0.0/8)", cidr)
+		}
 	}
 	if c.GitHubClientID == "" && !c.Dev {
 		r.Fail("SHIPLOG_GITHUB_CLIENT_ID/SECRET are required unless SHIPLOG_DEV=1 (local dev login via gh)")
 	}
 	return c, r.Err()
+}
+
+// validatePublicURL checks the one origin every external URL derives from:
+// the OAuth callback, the MCP resource and OAuth issuer, and the GitHub App's
+// setup and webhook URLs. A server bound beyond loopback is hosted: it must
+// name its URL, and anything but a loopback URL must be https, so cookies are
+// Secure and OAuth redirects cannot be read on the wire.
+func (c *Config) validatePublicURL(r *envconf.Reader) {
+	if c.PublicURL == "" {
+		if !IsLoopbackAddr(c.Addr) {
+			r.Fail("SHIPLOG_PUBLIC_URL is required when SHIPLOG_ADDR is not loopback (the https URL users open)")
+			return
+		}
+		c.PublicURL = "http://localhost:3000"
+	}
+	u, err := url.Parse(c.PublicURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		r.Fail("SHIPLOG_PUBLIC_URL must be an origin like https://shiplog.example.com (no path)")
+		return
+	}
+	if u.Scheme != "https" && !IsLoopbackAddr(u.Hostname()) {
+		r.Fail("SHIPLOG_PUBLIC_URL must be https unless it is a loopback URL")
+	}
 }
 
 var appSlugRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,99}$`)
