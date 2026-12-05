@@ -112,3 +112,25 @@ func (c *Client) Repository(ctx context.Context, owner, name string) (Repo, erro
 	_, err := c.Get(ctx, "/repos/"+owner+"/"+name, "", &r)
 	return r, err
 }
+
+// UserByLogin returns a public account, ErrNotFound when there is none.
+func (c *Client) UserByLogin(ctx context.Context, login string) (User, error) {
+	var u User
+	_, err := c.Get(ctx, "/users/"+login, "", &u)
+	return u, err
+}
+
+// OrgMembership is GET /user/memberships/orgs/{org}: the token user's
+// membership. ErrNotFound when not a member; ErrForbidden when the token lacks
+// read:org.
+type OrgMembership struct {
+	State string `json:"state"` // "active" or "pending"
+	Role  string `json:"role"`  // "admin" or "member"
+}
+
+// MyOrgMembership returns the token user's membership in org.
+func (c *Client) MyOrgMembership(ctx context.Context, org string) (OrgMembership, error) {
+	var m OrgMembership
+	_, err := c.Get(ctx, "/user/memberships/orgs/"+org, "", &m)
+	return m, err
+}

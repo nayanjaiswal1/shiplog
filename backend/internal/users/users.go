@@ -51,8 +51,13 @@ func (s *Service) UpsertFromToken(ctx context.Context, token string) (string, er
 	if err != nil {
 		return "", fmt.Errorf("users: encrypt token: %w", err)
 	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return "", fmt.Errorf("users: begin: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
 	var id string
-	err = s.pool.QueryRow(ctx,
+	err = tx.QueryRow(ctx,
 		`INSERT INTO users (github_id, login, name, avatar_url, github_token_enc)
 		 VALUES ($1, $2, $3, $4, $5)
 		 ON CONFLICT (github_id) DO UPDATE SET login = EXCLUDED.login, name = EXCLUDED.name,
@@ -62,6 +67,21 @@ func (s *Service) UpsertFromToken(ctx context.Context, token string) (string, er
 	).Scan(&id)
 	if err != nil {
 		return "", fmt.Errorf("users: upsert: %w", err)
+	}
+	// Every user has a personal workspace; a new user starts in it.
+	if _, err := tx.Exec(ctx,
+		`WITH w AS (
+		   INSERT INTO workspaces (name, personal_owner) VALUES ($2, $1)
+		   ON CONFLICT (personal_owner) DO NOTHING RETURNING id
+		 ), m AS (
+		   INSERT INTO workspace_members (workspace_id, user_id, role) SELECT id, $1, 'owner' FROM w
+		 )
+		 UPDATE users SET active_workspace_id = (SELECT id FROM w)
+		 WHERE id = $1 AND active_workspace_id IS NULL AND EXISTS (SELECT 1 FROM w)`, id, gu.Login); err != nil {
+		return "", fmt.Errorf("users: personal workspace: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", fmt.Errorf("users: commit: %w", err)
 	}
 	return id, nil
 }

@@ -1,5 +1,7 @@
-// Package projects stores projects and the repos attached to them. Every
-// query is scoped to the owning user.
+// Package projects stores projects and the repos attached to them. Projects
+// belong to a workspace; reads are scoped to a member of it and show only the
+// projects whose every repo the member can read on GitHub (repo_access,
+// mirrored by package workspaces).
 package projects
 
 import (
@@ -18,9 +20,9 @@ import (
 )
 
 var (
-	// ErrNotFound means no such project for this owner.
+	// ErrNotFound means no such project visible to this member.
 	ErrNotFound = errors.New("projects: not found")
-	// ErrExists means the slug is taken for this owner.
+	// ErrExists means the slug is taken in this workspace.
 	ErrExists = errors.New("projects: slug already exists")
 	// ErrRepoExists means the repo is already attached.
 	ErrRepoExists = errors.New("projects: repo already attached")
@@ -57,12 +59,13 @@ type SyncRun struct {
 
 // Project is a project with its repos and latest sync.
 type Project struct {
-	ID       string            `json:"id"`
-	Slug     string            `json:"slug"`
-	Name     string            `json:"name"`
-	Settings manifest.Settings `json:"settings"`
-	Repos    []Repo            `json:"repos"`
-	LastSync *SyncRun          `json:"last_sync"`
+	ID          string            `json:"id"`
+	WorkspaceID string            `json:"-"`
+	Slug        string            `json:"slug"`
+	Name        string            `json:"name"`
+	Settings    manifest.Settings `json:"settings"`
+	Repos       []Repo            `json:"repos"`
+	LastSync    *SyncRun          `json:"last_sync"`
 }
 
 // Summary is a list row.
@@ -74,17 +77,25 @@ type Summary struct {
 	CreatedAt time.Time  `json:"created_at"`
 }
 
-// List returns one page of the owner's projects ordered by slug, plus the
-// cursor for the next page ("" on the last).
-func (s *Store) List(ctx context.Context, ownerID, after string) ([]Summary, string, error) {
+// visible is the SQL condition for "member $2 of workspace $1 may see
+// project p": a member, able to read every repo of the project on GitHub.
+const visible = `p.workspace_id = $1
+	AND EXISTS (SELECT 1 FROM workspace_members m WHERE m.workspace_id = $1 AND m.user_id = $2)
+	AND NOT EXISTS (
+	  SELECT 1 FROM repos vr WHERE vr.project_id = p.id AND NOT EXISTS (
+	    SELECT 1 FROM repo_access a WHERE a.user_id = $2 AND a.full_name = lower(vr.full_name) AND a.readable))`
+
+// List returns one page of the projects in a workspace that the user may
+// see, ordered by slug, plus the cursor for the next page ("" on the last).
+func (s *Store) List(ctx context.Context, workspaceID, userID, after string) ([]Summary, string, error) {
 	rows, err := s.pool.Query(ctx,
 		`SELECT p.slug, p.name, p.created_at,
 		        COALESCE(array_agg(r.full_name ORDER BY r.full_name) FILTER (WHERE r.id IS NOT NULL), '{}'),
 		        max(r.synced_at)
 		 FROM projects p LEFT JOIN repos r ON r.project_id = p.id
-		 WHERE p.owner_id = $1 AND p.slug > $2
-		 GROUP BY p.id ORDER BY p.slug LIMIT $3`,
-		ownerID, after, PageSize+1)
+		 WHERE `+visible+` AND p.slug > $3
+		 GROUP BY p.id ORDER BY p.slug LIMIT $4`,
+		workspaceID, userID, after, PageSize+1)
 	if err != nil {
 		return nil, "", fmt.Errorf("projects: list: %w", err)
 	}
@@ -103,13 +114,14 @@ func (s *Store) List(ctx context.Context, ownerID, after string) ([]Summary, str
 	return items, next, nil
 }
 
-// Get loads a project by slug for its owner.
-func (s *Store) Get(ctx context.Context, ownerID, slug string) (Project, error) {
+// Get loads a project by slug for a member who may see it.
+func (s *Store) Get(ctx context.Context, workspaceID, userID, slug string) (Project, error) {
 	var p Project
 	var settings []byte
 	err := s.pool.QueryRow(ctx,
-		`SELECT id::text, slug, name, settings FROM projects WHERE owner_id = $1 AND slug = $2`, ownerID, slug,
-	).Scan(&p.ID, &p.Slug, &p.Name, &settings)
+		`SELECT p.id::text, p.workspace_id::text, p.slug, p.name, p.settings FROM projects p
+		 WHERE `+visible+` AND p.slug = $3`, workspaceID, userID, slug,
+	).Scan(&p.ID, &p.WorkspaceID, &p.Slug, &p.Name, &settings)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Project{}, ErrNotFound
 	}
@@ -153,7 +165,7 @@ func (s *Store) Get(ctx context.Context, ownerID, slug string) (Project, error) 
 // Save creates the project, or with replace=true updates an existing one
 // (name, settings) and makes its repo set equal to p.Repos. Removing a repo
 // drops its synced facts, which a sync can rebuild from GitHub.
-func (s *Store) Save(ctx context.Context, ownerID string, p manifest.Project, replace bool) error {
+func (s *Store) Save(ctx context.Context, workspaceID string, p manifest.Project, replace bool) error {
 	settings, err := json.Marshal(p.Settings())
 	if err != nil {
 		return fmt.Errorf("projects: encode settings: %w", err)
@@ -164,14 +176,14 @@ func (s *Store) Save(ctx context.Context, ownerID string, p manifest.Project, re
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
 
-	q := `INSERT INTO projects (owner_id, slug, name, settings) VALUES ($1, $2, $3, $4) RETURNING id::text`
+	q := `INSERT INTO projects (workspace_id, slug, name, settings) VALUES ($1, $2, $3, $4) RETURNING id::text`
 	if replace {
-		q = `INSERT INTO projects (owner_id, slug, name, settings) VALUES ($1, $2, $3, $4)
-		     ON CONFLICT (owner_id, slug) DO UPDATE SET name = EXCLUDED.name, settings = EXCLUDED.settings
+		q = `INSERT INTO projects (workspace_id, slug, name, settings) VALUES ($1, $2, $3, $4)
+		     ON CONFLICT (workspace_id, slug) DO UPDATE SET name = EXCLUDED.name, settings = EXCLUDED.settings
 		     RETURNING id::text`
 	}
 	var id string
-	if err := tx.QueryRow(ctx, q, ownerID, p.Slug, p.Name, settings).Scan(&id); err != nil {
+	if err := tx.QueryRow(ctx, q, workspaceID, p.Slug, p.Name, settings).Scan(&id); err != nil {
 		if db.IsUniqueViolation(err) {
 			return ErrExists
 		}

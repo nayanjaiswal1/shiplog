@@ -8,18 +8,23 @@ import { PageHeader } from "@nayanjaiswal1/kit/ui/page-header";
 import { Pagination } from "@/components/pagination";
 import { RelativeTime } from "@/components/relative-time";
 import type { Page, ProjectSummary } from "@/lib/types";
+import { activeWorkspace, canManage } from "@/lib/workspace";
 
 export const metadata: Metadata = { title: "Projects" };
 
 export default async function ProjectsPage({ searchParams }: { searchParams: Promise<{ cursor?: string }> }) {
   const { cursor } = await searchParams;
-  const page = await apiGet<Page<ProjectSummary>>(`/api/projects${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`);
+  const [page, ws] = await Promise.all([
+    apiGet<Page<ProjectSummary>>(`/api/projects${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`),
+    activeWorkspace(),
+  ]);
   const empty = page.items.length === 0 && !cursor;
+  const manage = canManage(ws);
 
   return (
     <>
       <PageHeader title="Projects" description="A project groups the repos that ship together under one version line.">
-        {empty ? null : (
+        {empty || !manage ? null : (
           <div className="flex gap-2">
             <Button asChild variant="outline">
               <Link href="/projects/new?mode=import" className="hover:no-underline">
@@ -37,7 +42,13 @@ export default async function ProjectsPage({ searchParams }: { searchParams: Pro
         )}
       </PageHeader>
 
-      {empty ? (
+      {empty && !manage ? (
+        <div className="card-base">
+          <EmptyState icon={<FolderGit2 />} title="No projects you can see yet">
+            Members see a project once they can read every repo in it on GitHub. Ask an owner or admin of {ws.name} to add one.
+          </EmptyState>
+        </div>
+      ) : empty ? (
         <div className="card-base">
           <EmptyState
             icon={<FolderGit2 />}

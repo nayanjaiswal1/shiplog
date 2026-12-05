@@ -27,7 +27,7 @@ export default async function McpPage() {
 
   return (
     <>
-      <PageHeader title="MCP access" description="Let Claude, Cursor or Copilot read your projects and write release notes from the same facts." />
+      <PageHeader title="MCP access" description="Let Claude, Cursor or Copilot read this workspace's projects and write release notes from the same facts. A token works only in the workspace it was created in." />
       <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_20rem]">
         <div className="flex min-w-0 flex-col gap-6">
           <section aria-labelledby="connect" className="card-base">

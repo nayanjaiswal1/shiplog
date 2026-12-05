@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { Bot, FlaskConical, FolderGit2, PlugZap } from "lucide-react";
+import { Bot, FlaskConical, FolderGit2, PlugZap, Users } from "lucide-react";
 import { cn } from "@nayanjaiswal1/kit/lib/utils";
 
 const LINKS = [
@@ -10,6 +10,7 @@ const LINKS = [
   { href: "/agent", label: "Browser agent", icon: Bot },
   { href: "/settings/ai", label: "AI testing", icon: FlaskConical },
   { href: "/settings/mcp", label: "MCP access", icon: PlugZap },
+  { href: "/workspace", label: "Members", icon: Users },
 ];
 
 /** Main navigation: a vertical list in the sidebar, a row in the mobile top bar. */

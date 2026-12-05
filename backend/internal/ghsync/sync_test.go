@@ -2,7 +2,11 @@ package ghsync_test
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -15,11 +19,13 @@ import (
 	"github.com/nayanjaiswal1/kit/secrets"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/core"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/ghsync"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/github"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/manifest"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/projects"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/report"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/store/migrations"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/users"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/workspaces"
 )
 
 var day = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -27,7 +33,7 @@ var day = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 func at(d int) string { return day.AddDate(0, 0, d).Format(time.RFC3339) }
 
 // fakeGitHub serves one repo, acme/app: v0.1.0 on day 2 and v0.2.0 on day 6.
-func fakeGitHub(t *testing.T, calls *atomic.Int32) *httptest.Server {
+func fakeGitHub(t *testing.T, calls, instCalls *atomic.Int32) *httptest.Server {
 	pr := func(n int, title, body string, merged int, sha string) map[string]any {
 		m := map[string]any{"number": n, "title": title, "body": body, "user": map[string]any{"login": "dev"},
 			"labels": []any{}, "merge_commit_sha": sha, "html_url": fmt.Sprintf("https://github.com/acme/app/pull/%d", n),
@@ -114,7 +120,13 @@ func fakeGitHub(t *testing.T, calls *atomic.Int32) *httptest.Server {
 	})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		if r.Header.Get("Authorization") != "Bearer gh-token" {
+		switch auth := r.Header.Get("Authorization"); {
+		case strings.HasPrefix(r.URL.Path, "/app/installations/9/access_tokens") && strings.HasPrefix(auth, "Bearer ey"):
+			write(w, map[string]any{"token": "inst-token", "expires_at": time.Now().Add(time.Hour)})
+			return
+		case auth == "Bearer inst-token":
+			instCalls.Add(1)
+		case auth != "Bearer gh-token":
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
@@ -127,8 +139,8 @@ func fakeGitHub(t *testing.T, calls *atomic.Int32) *httptest.Server {
 func TestSyncThenCompare(t *testing.T) {
 	ctx := context.Background()
 	pool := dbtest.New(t, migrations.FS)
-	var calls atomic.Int32
-	gh := fakeGitHub(t, &calls)
+	var calls, instCalls atomic.Int32
+	gh := fakeGitHub(t, &calls, &instCalls)
 	vault, err := secrets.New(strings.Repeat("k", 32), "")
 	if err != nil {
 		t.Fatal(err)
@@ -138,15 +150,24 @@ func TestSyncThenCompare(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	ws := workspaces.New(pool, us, nil)
+	cur, err := ws.Resolve(ctx, uid)
+	if err != nil || !cur.Personal || cur.Role != workspaces.RoleOwner {
+		t.Fatalf("personal workspace = %+v, %v", cur, err)
+	}
 	store := projects.NewStore(pool)
-	if err := store.Save(ctx, uid, manifest.Project{Slug: "app", Name: "App", Repos: []string{"acme/app"}}, false); err != nil {
+	if err := store.Save(ctx, cur.ID, manifest.Project{Slug: "app", Name: "App", Repos: []string{"acme/app"}}, false); err != nil {
 		t.Fatal(err)
 	}
-	p, err := store.Get(ctx, uid, "app")
+	if _, err := store.Get(ctx, cur.ID, uid, "app"); err != projects.ErrNotFound {
+		t.Fatalf("Get before GitHub access was checked: %v", err)
+	}
+	ws.RefreshAccess(ctx, cur.ID, uid)
+	p, err := store.Get(ctx, cur.ID, uid, "app")
 	if err != nil {
 		t.Fatal(err)
 	}
-	syncer := ghsync.New(pool, us)
+	syncer := ghsync.New(pool, ws)
 	st, err := syncer.Run(ctx, p, uid)
 	if err != nil {
 		t.Fatal(err)
@@ -220,7 +241,25 @@ func TestSyncThenCompare(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT id::text FROM users WHERE login = 'eve'`).Scan(&eve); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Get(ctx, eve, "app"); err != projects.ErrNotFound {
+	if _, err := store.Get(ctx, cur.ID, eve, "app"); err != projects.ErrNotFound {
 		t.Fatalf("other user's Get: %v", err)
+	}
+
+	// Linked to a GitHub App installation, the workspace syncs with the
+	// installation's token instead of the user's.
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, err := github.NewApp(gh.URL, 1, pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbtest.Exec(t, pool, `UPDATE workspaces SET github_installation_id = 9 WHERE id = $1`, cur.ID)
+	if _, err := ghsync.New(pool, workspaces.New(pool, us, app)).Run(ctx, p, uid); err != nil {
+		t.Fatal(err)
+	}
+	if instCalls.Load() == 0 {
+		t.Fatal("sync did not use the installation token")
 	}
 }

@@ -35,7 +35,8 @@ make db-rm         # remove the Postgres container
 ### Sign-in
 
 - **Local:** with `SHIPLOG_DEV=1`, no OAuth app configured and the API bound to localhost, the login page offers "Sign in with local gh CLI" (uses `gh auth token`).
-- **GitHub OAuth:** create an OAuth app at GitHub → Settings → Developer settings → OAuth Apps with callback URL `http://localhost:3000/api/auth/github/callback`, then set `SHIPLOG_GITHUB_CLIENT_ID` and `SHIPLOG_GITHUB_CLIENT_SECRET` in `backend/.env`. shiplog asks for the `repo` and `read:user` scopes. Configuring OAuth turns the local login off.
+- **GitHub OAuth:** create an OAuth app at GitHub → Settings → Developer settings → OAuth Apps with callback URL `http://localhost:3000/api/auth/github/callback`, then set `SHIPLOG_GITHUB_CLIENT_ID` and `SHIPLOG_GITHUB_CLIENT_SECRET` in `backend/.env`. shiplog asks for the `repo`, `read:user` and `read:org` scopes. Configuring OAuth turns the local login off.
+- **GitHub App (optional, for teams):** register an app, then set `SHIPLOG_GITHUB_APP_ID`, `_SLUG`, `_PRIVATE_KEY` and `_WEBHOOK_SECRET` (see `.env.example` for the Setup URL, webhook and permissions). Installing it on an org creates a team workspace that syncs with installation tokens; members see only the projects whose repos they can read on GitHub.
 
 ### Projects
 

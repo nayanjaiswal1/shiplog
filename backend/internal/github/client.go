@@ -23,10 +23,15 @@ var ErrNotFound = errors.New("github: not found")
 // ErrUnauthorized is returned for 401 (token revoked or expired).
 var ErrUnauthorized = errors.New("github: token rejected")
 
+// ErrForbidden is returned for a 403 that is not a rate limit (missing
+// permission or scope).
+var ErrForbidden = errors.New("github: forbidden")
+
 // maxRateWait bounds how long one request waits for a rate-limit reset.
 const maxRateWait = 20 * time.Minute
 
-// Client calls the GitHub REST API with one user's token.
+// Client calls the GitHub REST API with one token (a user's, an
+// installation's, or an App JWT).
 type Client struct {
 	base  string
 	token string
@@ -49,12 +54,22 @@ type Response struct {
 // When etag is set and the resource is unchanged, it returns NotModified and
 // leaves out untouched (a 304 costs no rate limit).
 func (c *Client) Get(ctx context.Context, path, etag string, out any) (Response, error) {
+	return c.do(ctx, http.MethodGet, path, etag, out)
+}
+
+// Post sends an empty POST to path and decodes the reply into out.
+func (c *Client) Post(ctx context.Context, path string, out any) error {
+	_, err := c.do(ctx, http.MethodPost, path, "", out)
+	return err
+}
+
+func (c *Client) do(ctx context.Context, method, path, etag string, out any) (Response, error) {
 	url := path
 	if strings.HasPrefix(path, "/") {
 		url = c.base + path
 	}
 	for attempt := 0; ; attempt++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		req, err := http.NewRequestWithContext(ctx, method, url, nil)
 		if err != nil {
 			return Response{}, fmt.Errorf("github: build request: %w", err)
 		}
@@ -72,7 +87,7 @@ func (c *Client) Get(ctx context.Context, path, etag string, out any) (Response,
 				}
 				continue
 			}
-			return Response{}, fmt.Errorf("github: GET %s: %w", redactURL(url), err)
+			return Response{}, fmt.Errorf("github: %s %s: %w", method, redactURL(url), err)
 		}
 		wait, retry := retryAfter(resp, attempt)
 		if retry {
@@ -86,11 +101,11 @@ func (c *Client) Get(ctx context.Context, path, etag string, out any) (Response,
 			}
 			continue
 		}
-		return decode(resp, url, out)
+		return decode(resp, method, url, out)
 	}
 }
 
-func decode(resp *http.Response, url string, out any) (Response, error) {
+func decode(resp *http.Response, method, url string, out any) (Response, error) {
 	defer drain(resp) //nolint:errcheck
 	r := Response{ETag: resp.Header.Get("ETag"), Next: nextLink(resp.Header.Get("Link"))}
 	switch {
@@ -101,9 +116,11 @@ func decode(resp *http.Response, url string, out any) (Response, error) {
 		return r, ErrNotFound
 	case resp.StatusCode == http.StatusUnauthorized:
 		return r, ErrUnauthorized
+	case resp.StatusCode == http.StatusForbidden:
+		return r, ErrForbidden
 	case resp.StatusCode >= 300:
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return r, fmt.Errorf("github: GET %s: %d %s", redactURL(url), resp.StatusCode, strings.TrimSpace(string(body)))
+		return r, fmt.Errorf("github: %s %s: %d %s", method, redactURL(url), resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
 		return r, fmt.Errorf("github: decode %s: %w", redactURL(url), err)

@@ -8,7 +8,9 @@ import { THEME_COOKIE, parseTheme } from "@nayanjaiswal1/kit/theme/theme";
 import { ThemeSwitcher } from "@nayanjaiswal1/kit/theme/theme-switcher";
 import { Button } from "@nayanjaiswal1/kit/ui/button";
 import type { User } from "@/lib/types";
+import { getWorkspaces } from "@/lib/workspace";
 import { signOut } from "./actions";
+import { WorkspaceSwitcher } from "./workspace-switcher";
 
 function SignOutButton() {
   return (
@@ -21,7 +23,7 @@ function SignOutButton() {
 }
 
 export default async function AppLayout({ children }: { children: React.ReactNode }) {
-  const [me, store] = await Promise.all([apiGet<User>("/api/me"), cookies()]);
+  const [me, workspaces, store] = await Promise.all([apiGet<User>("/api/me"), getWorkspaces(), cookies()]);
   const theme = parseTheme(store.get(THEME_COOKIE)?.value);
 
   return (
@@ -35,6 +37,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
         <Link href="/projects" aria-label="shiplog, projects" className="px-3 hover:no-underline">
           <Logo />
         </Link>
+        <WorkspaceSwitcher items={workspaces.items} invites={workspaces.invites.length} />
         <NavLinks layout="sidebar" />
         <div className="mt-auto flex flex-col gap-4 px-1">
           <ThemeSwitcher initial={theme} />
@@ -58,6 +61,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
           <Link href="/projects" aria-label="shiplog, projects" className="hover:no-underline">
             <Logo />
           </Link>
+          <WorkspaceSwitcher items={workspaces.items} invites={workspaces.invites.length} compact />
           <div className="ml-auto flex items-center gap-1">
             <ThemeSwitcher initial={theme} />
             <SignOutButton />
