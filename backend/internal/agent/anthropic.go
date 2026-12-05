@@ -20,6 +20,38 @@ func (p *AnthropicProvider) Name() string { return "anthropic:" + p.Model }
 
 func (p *AnthropicProvider) New() Conversation { return &anthropicConv{p: p} }
 
+func (p *AnthropicProvider) Complete(ctx context.Context, system, prompt string) (string, error) {
+	stream := p.Client.Messages.NewStreaming(ctx, anthropic.MessageNewParams{
+		Model:        anthropic.Model(p.Model),
+		MaxTokens:    32000,
+		System:       []anthropic.TextBlockParam{{Text: system}},
+		Messages:     []anthropic.MessageParam{anthropic.NewUserMessage(anthropic.NewTextBlock(prompt))},
+		OutputConfig: anthropic.OutputConfigParam{Effort: p.Effort},
+	})
+	var msg anthropic.Message
+	for stream.Next() {
+		if err := msg.Accumulate(stream.Current()); err != nil {
+			return "", fmt.Errorf("read model stream: %w", err)
+		}
+	}
+	if err := stream.Err(); err != nil {
+		return "", fmt.Errorf("model call failed: %w", err)
+	}
+	switch msg.StopReason {
+	case anthropic.StopReasonRefusal:
+		return "", ErrRefused
+	case anthropic.StopReasonMaxTokens, anthropic.StopReasonModelContextWindowExceeded:
+		return "", ErrTooLong
+	}
+	var text []string
+	for _, b := range msg.Content {
+		if b.Type == "text" {
+			text = append(text, b.Text)
+		}
+	}
+	return strings.TrimSpace(strings.Join(text, "")), nil
+}
+
 type anthropicConv struct {
 	p        *AnthropicProvider
 	messages []anthropic.MessageParam

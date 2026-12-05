@@ -121,6 +121,22 @@ func (s *Syncer) repoJob(ctx context.Context, j jobs.Job) error {
 	return err
 }
 
+// Syncing reports whether a sync that may still change repo (owner/name) of
+// project projectID is queued or running: a whole-project sync, or a
+// webhook refresh of the repo.
+func (s *Syncer) Syncing(ctx context.Context, projectID, repo string) (bool, error) {
+	var busy bool
+	err := s.pool.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM sync_runs WHERE project_id = $1 AND status = 'running')
+		     OR EXISTS (SELECT 1 FROM jobs WHERE kind = $2 AND status IN ('queued', 'running')
+		                AND split_part(key, '/', 2) || '/' || split_part(key, '/', 3) = lower($3))`,
+		projectID, KindRepo, repo).Scan(&busy)
+	if err != nil {
+		return false, fmt.Errorf("ghsync: syncing %s: %w", repo, err)
+	}
+	return busy, nil
+}
+
 // SyncRepo refreshes one resource of repo r of project p with the
 // workspace's App installation, re-derives the repo's links when PRs or tags
 // changed, and records the outcome on the repo for the UI.

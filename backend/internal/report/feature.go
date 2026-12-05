@@ -17,7 +17,7 @@ const maxFeaturePRs = 50
 
 // Change loads one PR with its files, links and the rule behind each.
 func (rp *Reports) Change(ctx context.Context, p projects.Project, repoName string, number int) (*core.PR, error) {
-	repo, err := findRepo(p, repoName)
+	repo, err := FindRepo(p, repoName)
 	if err != nil {
 		return nil, err
 	}

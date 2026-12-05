@@ -47,6 +47,7 @@ type ChangeRef struct {
 	Number      int      `json:"number"`
 	Title       string   `json:"title"`
 	URL         string   `json:"url"`
+	Author      string   `json:"author"`
 	Type        string   `json:"type"`
 	Scope       string   `json:"scope"`
 	Breaking    bool     `json:"breaking"`
@@ -167,7 +168,7 @@ func allRemoved(files []File) bool {
 // Ref builds the result entry for a PR.
 func Ref(pr *PR, category string) ChangeRef {
 	ref := ChangeRef{
-		Repo: pr.Repo, Number: pr.Number, Title: pr.Title, URL: pr.URL,
+		Repo: pr.Repo, Number: pr.Number, Title: pr.Title, URL: pr.URL, Author: pr.Author,
 		Type: pr.Class.Type, Scope: pr.Class.Scope, Breaking: pr.Class.Breaking, Category: category, TypeRule: pr.Class.Rule,
 		Feature: pr.Feature.Target, FeatureRule: pr.Feature.Rule, Release: pr.Release.Target, ReleaseRule: pr.Release.Rule,
 		Issues: []int{}, Tests: []string{}, Docs: []string{},

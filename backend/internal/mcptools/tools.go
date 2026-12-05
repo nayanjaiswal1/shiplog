@@ -11,6 +11,7 @@ import (
 	"github.com/nayanjaiswal1/kit/mcp"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/manifest"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/projects"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/releasenotes"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/report"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/users"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/workspaces"
@@ -18,12 +19,12 @@ import (
 
 // Instructions tells the model how the tools fit together.
 const Instructions = `shiplog answers "what shipped, and is it tested and documented?" from synced GitHub history.
-Start with list_projects. compare_releases(project, from, to) groups the PRs released in (from, to] by feature into new/changed/fixed/removed/other and lists gaps; every classification and link carries the rule that produced it, so quote the rule when a result looks surprising. get_change explains one PR; feature_status summarises one feature. Data is as fresh as the project's last sync.`
+Start with list_projects. compare_releases(project, from, to) groups the PRs released in (from, to] by feature into new/changed/fixed/removed/other and lists gaps; every classification and link carries the rule that produced it, so quote the rule when a result looks surprising. get_change explains one PR; feature_status summarises one feature; release_notes writes a tag's engineering release notes (saved in shiplog, not published). Data is as fresh as the project's last sync.`
 
 // Tools builds the tool list. Each token reads the workspace it was created
 // in, and sees only the projects its owner can read on GitHub.
-func Tools(ps *projects.Store, rp *report.Reports, ws *workspaces.Service) []mcp.Tool {
-	t := &tools{projects: ps, reports: rp, workspaces: ws}
+func Tools(ps *projects.Store, rp *report.Reports, ws *workspaces.Service, notes *releasenotes.Service) []mcp.Tool {
+	t := &tools{projects: ps, reports: rp, workspaces: ws, notes: notes}
 	str := func(desc string) map[string]any { return map[string]any{"type": "string", "description": desc} }
 	project := str("Project slug from list_projects.")
 	from := str("Older version tag, e.g. v0.3.0 (exclusive).")
@@ -66,6 +67,17 @@ func Tools(ps *projects.Store, rp *report.Reports, ws *workspaces.Service) []mcp
 			InputSchema: obj(map[string]any{"project": project, "from": from, "to": to}, "project", "from", "to"),
 			Call:        t.findGaps,
 		},
+		{
+			Name: "release_notes",
+			Description: "Engineering release notes for one version tag of one repo, compared with the previous version tag: PRs by category with links and authors, gaps, contributors. " +
+				"Regenerates them from the synced facts and saves them in the project's history (shown on the project's release notes page); it does not publish to GitHub.",
+			InputSchema: obj(map[string]any{
+				"project": project,
+				"tag":     str("Version tag, e.g. v0.4.0."),
+				"repo":    str("owner/name; optional when the project has one repo."),
+			}, "project", "tag"),
+			Call: t.releaseNotes,
+		},
 	}
 }
 
@@ -73,6 +85,7 @@ type tools struct {
 	projects   *projects.Store
 	reports    *report.Reports
 	workspaces *workspaces.Service
+	notes      *releasenotes.Service
 }
 
 // scope resolves an MCP subject to its user and workspace and refreshes the
@@ -206,4 +219,32 @@ func (t *tools) featureStatus(ctx context.Context, subject string, raw json.RawM
 	}
 	st, err := t.reports.Feature(ctx, p, a.Feature)
 	return st, toolErr(err)
+}
+
+func (t *tools) releaseNotes(ctx context.Context, subject string, raw json.RawMessage) (any, error) {
+	var a struct {
+		Project string `json:"project"`
+		Tag     string `json:"tag"`
+		Repo    string `json:"repo"`
+	}
+	if err := decode(raw, &a); err != nil {
+		return nil, err
+	}
+	p, err := t.project(ctx, subject, a.Project)
+	if err != nil {
+		return nil, err
+	}
+	repo, err := report.FindRepo(p, a.Repo)
+	if err != nil {
+		return nil, toolErr(err)
+	}
+	uid, _ := users.MCPSubject(subject)
+	n, err := t.notes.Generate(ctx, p, repo, a.Tag, uid)
+	if err != nil {
+		return nil, toolErr(err)
+	}
+	return map[string]any{
+		"repo": repo.FullName, "tag": n.Tag, "prev_tag": n.PrevTag, "markdown": n.Body,
+		"published_at": n.PublishedAt, "release_url": n.ReleaseURL,
+	}, nil
 }

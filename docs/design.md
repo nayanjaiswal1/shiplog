@@ -125,7 +125,7 @@ Read tools:
 - `release_readiness(project, version)`
 
 Write tools (output goes to GitHub):
-- `publish_release_notes(tag, body)` → GitHub Release
+- `release_notes(project, tag, repo?)` → deterministic notes, stored per tag; publishing to the GitHub Release is done from the UI or on tag
 - `open_docs_pr(files)` → PR for human approval
 - `save_test_cases(feature, cases)` → `testcases/**.md` via PR
 - `create_test_run(release)` → test items
@@ -198,6 +198,9 @@ Dashboard shows the second account, no re-login
 10. Release readiness: go / no-go summary
 11. Case library: edit cases (saved as PR), "generate from PR"
 12. Change detail: PR summary, file classes, CI
+13. Release notes: per tag; generate, AI polish, publish to the GitHub Release (never over a hand-written one unless allowed), history
+
+Release notes on tag: a tag that a sync finds for the first time (not on the repo's first sync) queues a `release_notes` job in the same transaction. The job waits for running syncs, renders the notes from the compare with the previous semver tag (same facts give the same bytes), and publishes them when the project opted in. shiplog marks its releases with `<!-- shiplog:release-notes -->`; a release without the marker is a person's.
 
 AI text in the UI: written via MCP and saved to GitHub, the UI displays it. Optional bring-your-own API key enables "Generate" buttons in the UI.
 

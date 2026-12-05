@@ -14,6 +14,7 @@ import (
 	"github.com/nayanjaiswal1/shiplog/backend/internal/core"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/github"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/projects"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/releasenotes"
 )
 
 const (
@@ -265,16 +266,20 @@ func (s *Syncer) syncTags(ctx context.Context, gh *github.Client, repoID, base s
 		return fmt.Errorf("load tags: %w", err)
 	}
 
+	// A tag new since an earlier sync gets release notes; the tags of a
+	// repo's first sync are history.
+	synced := len(stored) > 0
 	for i, name := range names {
 		prev := ""
 		if i > 0 {
 			prev = names[i-1]
 		}
 		sha := shaByName[name]
-		if old, ok := stored[name]; ok && old.sha == sha && old.prev == prev {
+		old, known := stored[name]
+		if known && old.sha == sha && old.prev == prev {
 			continue
 		}
-		if err := s.storeTag(ctx, gh, repoID, base, name, sha, prev); err != nil {
+		if err := s.storeTag(ctx, gh, repoID, base, name, sha, prev, synced && !known); err != nil {
 			return err
 		}
 		st.Tags++
@@ -285,7 +290,7 @@ func (s *Syncer) syncTags(ctx context.Context, gh *github.Client, repoID, base s
 	return s.saveCursor(ctx, repoID, "tags", cursor{etag: firstETag})
 }
 
-func (s *Syncer) storeTag(ctx context.Context, gh *github.Client, repoID, base, name, sha, prev string) error {
+func (s *Syncer) storeTag(ctx context.Context, gh *github.Client, repoID, base, name, sha, prev string, notes bool) error {
 	var c github.Commit
 	if _, err := gh.Get(ctx, base+"/commits/"+sha, "", &c); err != nil {
 		return fmt.Errorf("commit of %s: %w", name, err)
@@ -330,6 +335,9 @@ func (s *Syncer) storeTag(ctx context.Context, gh *github.Client, repoID, base, 
 		}
 		if _, err := tx.CopyFrom(ctx, pgx.Identifier{"tag_commits"}, []string{"repo_id", "tag", "sha", "message"}, pgx.CopyFromRows(rows)); err != nil {
 			return fmt.Errorf("store commits of %s: %w", name, err)
+		}
+		if notes {
+			return releasenotes.Enqueue(ctx, tx, repoID, name)
 		}
 		return nil
 	})

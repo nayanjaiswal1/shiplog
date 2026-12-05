@@ -4,6 +4,7 @@
 package github
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -26,6 +27,10 @@ var ErrUnauthorized = errors.New("github: token rejected")
 // ErrForbidden is returned for a 403 that is not a rate limit (missing
 // permission or scope).
 var ErrForbidden = errors.New("github: forbidden")
+
+// ErrInvalid is returned for 422 (the request broke a validation rule, such
+// as creating a release for a tag that already has one).
+var ErrInvalid = errors.New("github: validation failed")
 
 // maxRateWait bounds how long one request waits for a rate-limit reset.
 const maxRateWait = 20 * time.Minute
@@ -54,24 +59,42 @@ type Response struct {
 // When etag is set and the resource is unchanged, it returns NotModified and
 // leaves out untouched (a 304 costs no rate limit).
 func (c *Client) Get(ctx context.Context, path, etag string, out any) (Response, error) {
-	return c.do(ctx, http.MethodGet, path, etag, out)
+	return c.do(ctx, http.MethodGet, path, etag, nil, out)
 }
 
 // Post sends an empty POST to path and decodes the reply into out.
 func (c *Client) Post(ctx context.Context, path string, out any) error {
-	_, err := c.do(ctx, http.MethodPost, path, "", out)
+	_, err := c.do(ctx, http.MethodPost, path, "", nil, out)
 	return err
 }
 
-func (c *Client) do(ctx context.Context, method, path, etag string, out any) (Response, error) {
+// Send sends in as the JSON body of a POST or PATCH to path and decodes the
+// reply into out.
+func (c *Client) Send(ctx context.Context, method, path string, in, out any) error {
+	body, err := json.Marshal(in)
+	if err != nil {
+		return fmt.Errorf("github: encode %s body: %w", method, err)
+	}
+	_, err = c.do(ctx, method, path, "", body, out)
+	return err
+}
+
+func (c *Client) do(ctx context.Context, method, path, etag string, body []byte, out any) (Response, error) {
 	url := path
 	if strings.HasPrefix(path, "/") {
 		url = c.base + path
 	}
 	for attempt := 0; ; attempt++ {
-		req, err := http.NewRequestWithContext(ctx, method, url, nil)
+		var rd io.Reader
+		if body != nil {
+			rd = bytes.NewReader(body)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, url, rd)
 		if err != nil {
 			return Response{}, fmt.Errorf("github: build request: %w", err)
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
 		}
 		req.Header.Set("Accept", "application/vnd.github+json")
 		req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
@@ -118,6 +141,9 @@ func decode(resp *http.Response, method, url string, out any) (Response, error) 
 		return r, ErrUnauthorized
 	case resp.StatusCode == http.StatusForbidden:
 		return r, ErrForbidden
+	case resp.StatusCode == http.StatusUnprocessableEntity:
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return r, fmt.Errorf("%w: %s %s: %s", ErrInvalid, method, redactURL(url), strings.TrimSpace(string(body)))
 	case resp.StatusCode >= 300:
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return r, fmt.Errorf("github: %s %s: %d %s", method, redactURL(url), resp.StatusCode, strings.TrimSpace(string(body)))

@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { ArrowLeft, FlaskConical, GitCompareArrows, GitMerge, Radio, Tag } from "lucide-react";
+import { ArrowLeft, FileText, FlaskConical, GitCompareArrows, GitMerge, Radio, Tag } from "lucide-react";
 import { apiGet } from "@nayanjaiswal1/kit/api/server";
 import { Button } from "@nayanjaiswal1/kit/ui/button";
 import { Card } from "@nayanjaiswal1/kit/ui/card";
@@ -30,6 +30,7 @@ export default async function ProjectPage({ params }: Params) {
   const [latest, previous] = versions;
   const compareHref = (from: string, to: string) =>
     `/projects/${project.slug}/compare?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`;
+  const notesHref = (tag: string) => `/projects/${project.slug}/notes?tag=${encodeURIComponent(tag)}`;
 
   return (
     <>
@@ -38,6 +39,14 @@ export default async function ProjectPage({ params }: Params) {
         Projects
       </Link>
       <PageHeader title={project.name} description={<p className="font-mono text-sm text-muted-foreground">{project.slug}</p>}>
+        {latest ? (
+          <Button variant="outline" asChild>
+            <Link href={notesHref(latest.name)} className="hover:no-underline">
+              <FileText aria-hidden />
+              Release notes
+            </Link>
+          </Button>
+        ) : null}
         <Button variant="outline" asChild>
           <Link href={`/projects/${project.slug}/tests`} className="hover:no-underline">
             <FlaskConical aria-hidden />
@@ -108,14 +117,24 @@ export default async function ProjectPage({ params }: Params) {
                         </span>
                       </div>
                       {older ? (
-                        <Link
-                          href={compareHref(older.name, v.name)}
-                          className="ml-auto inline-flex min-h-11 items-center gap-1.5 text-sm lg:min-h-0"
-                          aria-label={`Compare ${older.name} to ${v.name}`}
-                        >
-                          <GitCompareArrows aria-hidden className="size-4" />
-                          vs {older.name}
-                        </Link>
+                        <span className="ml-auto flex items-center gap-4">
+                          <Link
+                            href={notesHref(v.name)}
+                            className="inline-flex min-h-11 items-center gap-1.5 text-sm lg:min-h-0"
+                            aria-label={`Release notes of ${v.name}`}
+                          >
+                            <FileText aria-hidden className="size-4" />
+                            Notes
+                          </Link>
+                          <Link
+                            href={compareHref(older.name, v.name)}
+                            className="inline-flex min-h-11 items-center gap-1.5 text-sm lg:min-h-0"
+                            aria-label={`Compare ${older.name} to ${v.name}`}
+                          >
+                            <GitCompareArrows aria-hidden className="size-4" />
+                            vs {older.name}
+                          </Link>
+                        </span>
                       ) : (
                         <span className="ml-auto text-sm text-muted-foreground">First version</span>
                       )}

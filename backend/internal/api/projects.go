@@ -16,6 +16,7 @@ import (
 	"github.com/nayanjaiswal1/shiplog/backend/internal/manifest"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/projects"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/qa"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/releasenotes"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/report"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/users"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/workspaces"
@@ -29,6 +30,7 @@ type Handler struct {
 	Reports    *report.Reports
 	Users      *users.Service
 	QA         *qa.Service
+	Notes      *releasenotes.Service
 }
 
 // Routes mounts the handlers; the caller wraps them in auth, CSRF and
@@ -45,6 +47,7 @@ func (h *Handler) Routes(r chi.Router) {
 		r.Post("/sync", h.sync)
 		r.Get("/compare", h.compare)
 		r.Route("/qa", h.qaRoutes)
+		r.Route("/release-notes", h.notesRoutes)
 	})
 }
 
