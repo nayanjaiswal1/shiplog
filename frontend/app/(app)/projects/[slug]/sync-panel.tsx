@@ -2,7 +2,7 @@
 
 import { RefreshCw } from "lucide-react";
 import { useRouter } from "next/navigation";
-import { useEffect, useTransition } from "react";
+import { type ReactNode, useEffect, useTransition } from "react";
 import { toast } from "sonner";
 import { Button } from "@nayanjaiswal1/kit/ui/button";
 import { Card } from "@nayanjaiswal1/kit/ui/card";
@@ -25,7 +25,18 @@ const STATS = [
 const POLL_MS = 3000;
 const timeFmt = new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "short" });
 
-export function SyncPanel({ slug, run, hasRepos }: { slug: string; run: SyncRun | null; hasRepos: boolean }) {
+export function SyncPanel({
+  slug,
+  run,
+  hasRepos,
+  children,
+}: {
+  slug: string;
+  run: SyncRun | null;
+  hasRepos: boolean;
+  /** Live-updates status, rendered on the server. */
+  children?: ReactNode;
+}) {
   const router = useRouter();
   const [pending, start] = useTransition();
   const running = run?.status === "running";
@@ -82,6 +93,7 @@ export function SyncPanel({ slug, run, hasRepos }: { slug: string; run: SyncRun 
           {running ? "Syncing…" : "Sync now"}
         </Button>
         {!hasRepos ? <p className="text-xs text-muted-foreground">Add a repo first.</p> : null}
+        {children}
       </div>
     </Card>
   );

@@ -45,6 +45,10 @@ type Repo struct {
 	FullName      string     `json:"full_name"`
 	DefaultBranch string     `json:"default_branch"`
 	SyncedAt      *time.Time `json:"synced_at"`
+	// Webhook-driven sync (workspaces linked to the GitHub App).
+	EventAt      *time.Time `json:"event_at"`
+	LiveSyncedAt *time.Time `json:"live_synced_at"`
+	LiveError    string     `json:"live_error"`
 }
 
 // SyncRun is one sync of a project.
@@ -66,6 +70,9 @@ type Project struct {
 	Settings    manifest.Settings `json:"settings"`
 	Repos       []Repo            `json:"repos"`
 	LastSync    *SyncRun          `json:"last_sync"`
+	// Live means GitHub webhooks reach this project: its workspace is linked
+	// to a GitHub App installation that is not suspended.
+	Live bool `json:"live"`
 }
 
 // Summary is a list row.
@@ -116,29 +123,47 @@ func (s *Store) List(ctx context.Context, workspaceID, userID, after string) ([]
 
 // Get loads a project by slug for a member who may see it.
 func (s *Store) Get(ctx context.Context, workspaceID, userID, slug string) (Project, error) {
-	var p Project
-	var settings []byte
+	var id string
 	err := s.pool.QueryRow(ctx,
-		`SELECT p.id::text, p.workspace_id::text, p.slug, p.name, p.settings FROM projects p
-		 WHERE `+visible+` AND p.slug = $3`, workspaceID, userID, slug,
-	).Scan(&p.ID, &p.WorkspaceID, &p.Slug, &p.Name, &settings)
+		`SELECT p.id::text FROM projects p WHERE `+visible+` AND p.slug = $3`, workspaceID, userID, slug,
+	).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Project{}, ErrNotFound
 	}
 	if err != nil {
 		return Project{}, fmt.Errorf("projects: get: %w", err)
 	}
+	return s.ByID(ctx, id)
+}
+
+// ByID loads a project without a membership check, for background workers
+// acting on a project they were queued for. Request paths use Get.
+func (s *Store) ByID(ctx context.Context, id string) (Project, error) {
+	var p Project
+	var settings []byte
+	err := s.pool.QueryRow(ctx,
+		`SELECT p.id::text, p.workspace_id::text, p.slug, p.name, p.settings,
+		        w.github_installation_id IS NOT NULL AND w.github_suspended_at IS NULL
+		 FROM projects p JOIN workspaces w ON w.id = p.workspace_id WHERE p.id = $1`, id,
+	).Scan(&p.ID, &p.WorkspaceID, &p.Slug, &p.Name, &settings, &p.Live)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Project{}, ErrNotFound
+	}
+	if err != nil {
+		return Project{}, fmt.Errorf("projects: load: %w", err)
+	}
 	if err := json.Unmarshal(settings, &p.Settings); err != nil {
 		return Project{}, fmt.Errorf("projects: decode settings: %w", err)
 	}
 	rows, err := s.pool.Query(ctx,
-		`SELECT id::text, full_name, default_branch, synced_at FROM repos WHERE project_id = $1 ORDER BY full_name`, p.ID)
+		`SELECT id::text, full_name, default_branch, synced_at, event_at, live_synced_at, live_error
+		 FROM repos WHERE project_id = $1 ORDER BY full_name`, p.ID)
 	if err != nil {
 		return Project{}, fmt.Errorf("projects: repos: %w", err)
 	}
 	p.Repos, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (Repo, error) {
 		var x Repo
-		return x, r.Scan(&x.ID, &x.FullName, &x.DefaultBranch, &x.SyncedAt)
+		return x, r.Scan(&x.ID, &x.FullName, &x.DefaultBranch, &x.SyncedAt, &x.EventAt, &x.LiveSyncedAt, &x.LiveError)
 	})
 	if err != nil {
 		return Project{}, fmt.Errorf("projects: scan repos: %w", err)

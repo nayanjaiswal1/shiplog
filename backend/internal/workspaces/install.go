@@ -19,6 +19,9 @@ var (
 	ErrNotInstallAdmin = errors.New("workspaces: not an admin of the installation account")
 	// ErrNeedOrgScope means the user's GitHub token cannot read org memberships.
 	ErrNeedOrgScope = errors.New("workspaces: token lacks read:org")
+	// ErrNoInstallation means background work found no usable App
+	// installation on the workspace (unlinked or suspended).
+	ErrNoInstallation = errors.New("workspaces: no usable github app installation")
 )
 
 // LinkInstallation connects GitHub App installation id to a workspace after
@@ -132,10 +135,11 @@ func (s *Service) link(ctx context.Context, userID string, in github.Installatio
 	return id, err
 }
 
-// InstallationEvent applies an `installation` webhook: a deleted installation
-// is unlinked (the workspace and its data stay and sync falls back to member
-// tokens); suspend and unsuspend toggle its use.
-func (s *Service) InstallationEvent(ctx context.Context, action string, installationID int64) error {
+// InstallationEvent applies an `installation` webhook inside the caller's
+// transaction: a deleted installation is unlinked (the workspace and its data
+// stay and sync falls back to member tokens); suspend and unsuspend toggle
+// its use.
+func (s *Service) InstallationEvent(ctx context.Context, tx pgx.Tx, action string, installationID int64) error {
 	var q string
 	switch action {
 	case "deleted":
@@ -150,8 +154,18 @@ func (s *Service) InstallationEvent(ctx context.Context, action string, installa
 	if s.app != nil {
 		s.app.Forget(installationID)
 	}
-	if _, err := s.pool.Exec(ctx, q, installationID); err != nil {
+	if _, err := tx.Exec(ctx, q, installationID); err != nil {
 		return fmt.Errorf("workspaces: installation %s: %w", action, err)
+	}
+	return nil
+}
+
+// InvalidateAccess makes every user's mirrored permission on repo (owner/name)
+// stale, so it is checked with GitHub again on the next read. Called for
+// `member` and `repository` webhooks; the last known answer holds until then.
+func (s *Service) InvalidateAccess(ctx context.Context, tx pgx.Tx, repo string) error {
+	if _, err := tx.Exec(ctx, `UPDATE repo_access SET checked_at = '-infinity' WHERE full_name = lower($1)`, repo); err != nil {
+		return fmt.Errorf("workspaces: invalidate access: %w", err)
 	}
 	return nil
 }

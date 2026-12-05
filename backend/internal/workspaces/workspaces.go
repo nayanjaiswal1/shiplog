@@ -106,6 +106,8 @@ func FromContext(ctx context.Context) Current {
 
 // GitHub returns the client a workspace reads GitHub with: its App
 // installation's token when linked and not suspended, else userID's token.
+// Background work passes userID "" and fails with ErrNoInstallation when the
+// workspace has no usable installation.
 func (s *Service) GitHub(ctx context.Context, workspaceID, userID string) (*github.Client, error) {
 	if s.app != nil {
 		inst, err := s.installation(ctx, workspaceID)
@@ -115,6 +117,9 @@ func (s *Service) GitHub(ctx context.Context, workspaceID, userID string) (*gith
 		if inst != 0 {
 			return s.app.Client(ctx, inst)
 		}
+	}
+	if userID == "" {
+		return nil, ErrNoInstallation
 	}
 	return s.users.GitHub(ctx, userID)
 }
@@ -137,9 +142,9 @@ func (s *Service) installation(ctx context.Context, workspaceID string) (int64, 
 // accessTTL is how long a mirrored repo permission is trusted before it is
 // checked with GitHub again.
 //
-// ponytail: polled per user on read, at most accessBatch repos per request.
-// GitHub member/repository webhooks (#27) can invalidate rows instead once
-// they are received.
+// ponytail: polled per user on read, at most accessBatch repos per request;
+// `member` and `repository` webhooks make a repo's rows stale at once
+// (InvalidateAccess). Org membership changes still wait for the TTL.
 const (
 	accessTTL   = 15 * time.Minute
 	accessBatch = 100

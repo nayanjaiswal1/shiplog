@@ -37,6 +37,9 @@ How the design got to its current shape, in order. Dates: 2026-12-03.
 12. **"GitHub App install = workspace; repo permissions mirrored; tenant isolation in the database." (#30)**
     → Workspaces with owner/admin/member roles; personal workspace per user holds the existing data. The App install creates or links a team workspace; members are invited by GitHub username. Visibility follows each member's GitHub read access per repo. Isolation by foreign keys and membership-scoped SQL instead of RLS (see design.md §7).
 
+13. **"Live updates: webhooks, workers, Postgres." (#27)**
+    → One Postgres job queue (SKIP LOCKED, leases, backoff, dead state) runs every sync, manual, reconcile and webhook-driven, in the server's own workers. Webhooks are verified, deduplicated by delivery id, stored, and turned into coalesced per-repo refreshes that reuse the incremental sync. The agent replay queue keeps its own table: its rows are the test-run history and its claims are gated by browser slots shared with live sessions. The queue stays in shiplog until MindForge needs one.
+
 ## Decisions taken
 
 - Separate product, MindForge as first user
