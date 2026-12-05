@@ -2,11 +2,15 @@ package ghsync_test
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +24,7 @@ import (
 	"github.com/nayanjaiswal1/shiplog/backend/internal/core"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/ghsync"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/github"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/jobs"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/manifest"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/projects"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/report"
@@ -167,7 +172,7 @@ func TestSyncThenCompare(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	syncer := ghsync.New(pool, ws)
+	syncer := ghsync.New(pool, ws, store)
 	st, err := syncer.Run(ctx, p, uid)
 	if err != nil {
 		t.Fatal(err)
@@ -256,10 +261,82 @@ func TestSyncThenCompare(t *testing.T) {
 		t.Fatal(err)
 	}
 	dbtest.Exec(t, pool, `UPDATE workspaces SET github_installation_id = 9 WHERE id = $1`, cur.ID)
-	if _, err := ghsync.New(pool, workspaces.New(pool, us, app)).Run(ctx, p, uid); err != nil {
+	liveWS := workspaces.New(pool, us, app)
+	syncer = ghsync.New(pool, liveWS, store)
+	if _, err := syncer.Run(ctx, p, uid); err != nil {
 		t.Fatal(err)
 	}
 	if instCalls.Load() == 0 {
 		t.Fatal("sync did not use the installation token")
+	}
+
+	// Live updates: a signed webhook for a merged PR records the delivery and
+	// queues one refresh of the repo's PRs; a redelivery is ignored. Workers
+	// run it with the installation's token.
+	hook := &ghsync.Webhook{Pool: pool, Secret: "s3cret", WS: liveWS}
+	body := `{"action":"closed","installation":{"id":9},"repository":{"full_name":"Acme/App"},"pull_request":{"merged":true}}`
+	mac := hmac.New(sha256.New, []byte("s3cret"))
+	mac.Write([]byte(body))
+	deliver := func(sig string) int {
+		req := httptest.NewRequest(http.MethodPost, "/api/github/webhook", strings.NewReader(body))
+		req.Header.Set("X-GitHub-Event", "pull_request")
+		req.Header.Set("X-GitHub-Delivery", "d-1")
+		req.Header.Set("X-Hub-Signature-256", sig)
+		w := httptest.NewRecorder()
+		hook.ServeHTTP(w, req)
+		return w.Code
+	}
+	if code := deliver("sha256=00"); code != http.StatusUnauthorized {
+		t.Fatalf("bad signature: %d", code)
+	}
+	for range 2 {
+		if code := deliver("sha256=" + hex.EncodeToString(mac.Sum(nil))); code != http.StatusAccepted {
+			t.Fatalf("delivery: %d", code)
+		}
+	}
+	var deliveries, queued int
+	if err := pool.QueryRow(ctx,
+		`SELECT (SELECT count(*) FROM github_deliveries), (SELECT count(*) FROM jobs WHERE kind = $1 AND key = '9/acme/app/pulls')`,
+		ghsync.KindRepo).Scan(&deliveries, &queued); err != nil || deliveries != 1 || queued != 1 {
+		t.Fatalf("deliveries = %d, queued = %d, %v", deliveries, queued, err)
+	}
+	q := jobs.New(pool, 2)
+	syncer.Register(q)
+	drain := func() {
+		qctx, stop := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() { q.Run(qctx); close(done) }()
+		defer func() { stop(); <-done }()
+		for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+			var left int
+			if err := pool.QueryRow(ctx, `SELECT count(*) FROM jobs`).Scan(&left); err != nil || left == 0 {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("jobs did not finish")
+			}
+		}
+	}
+	before = instCalls.Load()
+	drain()
+	var live bool
+	if err := pool.QueryRow(ctx,
+		`SELECT event_at IS NOT NULL AND live_synced_at IS NOT NULL AND live_error = '' FROM repos WHERE id = $1`, p.Repos[0].ID,
+	).Scan(&live); err != nil || !live || instCalls.Load() == before {
+		t.Fatalf("webhook sync: live = %v, %v", live, err)
+	}
+
+	// A manual sync is a queued job too: one at a time per project.
+	runID, err := syncer.Start(ctx, p, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := syncer.Start(ctx, p, uid); !errors.Is(err, ghsync.ErrRunning) {
+		t.Fatalf("second Start: %v", err)
+	}
+	drain()
+	var status string
+	if err := pool.QueryRow(ctx, `SELECT status FROM sync_runs WHERE id = $1`, runID).Scan(&status); err != nil || status != "succeeded" {
+		t.Fatalf("queued sync: %q, %v", status, err)
 	}
 }

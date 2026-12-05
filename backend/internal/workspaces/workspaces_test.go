@@ -16,6 +16,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/nayanjaiswal1/kit/db"
 	"github.com/nayanjaiswal1/kit/db/dbtest"
 	"github.com/nayanjaiswal1/kit/mcp"
@@ -211,7 +212,7 @@ func TestTeamWorkspaceMirrorsGitHubAccess(t *testing.T) {
 	}
 
 	// An uninstalled App unlinks the workspace and keeps its projects.
-	if err := ws.InstallationEvent(ctx, "deleted", 5); err != nil {
+	if err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error { return ws.InstallationEvent(ctx, tx, "deleted", 5) }); err != nil {
 		t.Fatal(err)
 	}
 	if s, err := ws.Get(ctx, alice, team); err != nil || s.Installed || len(visible(alice)) != 2 {

@@ -49,6 +49,10 @@ type Config struct {
 	AgentAllowHosts []string
 	AgentWorker     bool
 	ChromePath      string
+	// Sync job workers in this process (0: none, run workers elsewhere) and
+	// how stale an App-linked project may get before a full sync is queued.
+	SyncWorkers    int
+	ReconcileEvery time.Duration
 	// BrowserURL is the headless Chrome DevTools address for AI test runs; empty turns them off.
 	BrowserURL string
 }
@@ -87,6 +91,8 @@ func Load() (*Config, error) {
 		AgentMaxTokens:         r.Int("SHIPLOG_AGENT_MAX_TOKENS", 3_000_000),
 		AgentAllowHosts:        splitList(r.String("SHIPLOG_AGENT_ALLOW_HOSTS", "")),
 		AgentWorker:            r.String("SHIPLOG_AGENT_WORKER", "1") != "0",
+		SyncWorkers:            r.Int("SHIPLOG_SYNC_WORKERS", 4),
+		ReconcileEvery:         r.Duration("SHIPLOG_RECONCILE_EVERY", 6*time.Hour),
 		ChromePath:             r.String("SHIPLOG_CHROME_PATH", ""),
 	}
 	switch c.AgentProvider {
@@ -122,6 +128,9 @@ func Load() (*Config, error) {
 	}
 	if c.AgentSlots < 1 || c.AgentSlots > 256 || c.AgentPerUser < 1 || c.AgentMaxTokens < 10_000 {
 		r.Fail("SHIPLOG_AGENT_SLOTS (1-256), SHIPLOG_AGENT_SESSIONS_PER_USER (>=1) and SHIPLOG_AGENT_MAX_TOKENS (>=10000) are out of range")
+	}
+	if c.SyncWorkers < 0 || c.SyncWorkers > 64 || c.ReconcileEvery < 10*time.Minute {
+		r.Fail("SHIPLOG_SYNC_WORKERS must be 0-64 and SHIPLOG_RECONCILE_EVERY at least 10m")
 	}
 	if (c.GitHubClientID == "") != (c.GitHubClientSecret == "") {
 		r.Fail("SHIPLOG_GITHUB_CLIENT_ID and SHIPLOG_GITHUB_CLIENT_SECRET must be set together")

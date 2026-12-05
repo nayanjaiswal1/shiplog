@@ -34,8 +34,23 @@ type derived struct {
 	breaking                                                         bool
 }
 
+// relinkRepo relinks one repo in a transaction holding a lock on it, so a
+// webhook sync and a project sync of the same repo relink one at a time.
 func (s *Syncer) relinkRepo(ctx context.Context, rules *core.Rules, r projects.Repo) (int, error) {
-	rows, err := s.pool.Query(ctx,
+	var changed int
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, r.ID); err != nil {
+			return fmt.Errorf("lock repo: %w", err)
+		}
+		var err error
+		changed, err = relinkTx(ctx, tx, rules, r)
+		return err
+	})
+	return changed, err
+}
+
+func relinkTx(ctx context.Context, tx pgx.Tx, rules *core.Rules, r projects.Repo) (int, error) {
+	rows, err := tx.Query(ctx,
 		`SELECT number, title, body, labels, merge_sha, merged_at,
 		        type, scope, breaking, type_rule, feature, feature_rule, release_tag, release_rule
 		 FROM pull_requests WHERE repo_id = $1`, r.ID)
@@ -60,7 +75,7 @@ func (s *Syncer) relinkRepo(ctx context.Context, rules *core.Rules, r projects.R
 		return 0, fmt.Errorf("load prs: %w", err)
 	}
 
-	rows, err = s.pool.Query(ctx, `SELECT pr_number, path, status FROM pr_files WHERE repo_id = $1`, r.ID)
+	rows, err = tx.Query(ctx, `SELECT pr_number, path, status FROM pr_files WHERE repo_id = $1`, r.ID)
 	if err != nil {
 		return 0, fmt.Errorf("load files: %w", err)
 	}
@@ -80,7 +95,7 @@ func (s *Syncer) relinkRepo(ctx context.Context, rules *core.Rules, r projects.R
 		return 0, fmt.Errorf("load files: %w", err)
 	}
 
-	tags, err := LoadTagRanges(ctx, s.pool, r.ID)
+	tags, err := LoadTagRanges(ctx, tx, r.ID)
 	if err != nil {
 		return 0, err
 	}
@@ -95,38 +110,35 @@ func (s *Syncer) relinkRepo(ctx context.Context, rules *core.Rules, r projects.R
 	core.LinkReleases(list, tags)
 
 	changed := 0
-	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		batch := &pgx.Batch{}
-		for _, pr := range list {
-			after := derived{pr.Class.Type, pr.Class.Scope, pr.Class.Rule, pr.Feature.Target, pr.Feature.Rule,
-				pr.Release.Target, pr.Release.Rule, pr.Class.Breaking}
-			if after == before[pr.Number] {
-				continue
-			}
-			changed++
-			batch.Queue(`UPDATE pull_requests SET type = $3, scope = $4, breaking = $5, type_rule = $6,
-				feature = $7, feature_rule = $8, release_tag = $9, release_rule = $10
-				WHERE repo_id = $1 AND number = $2`,
-				r.ID, pr.Number, after.typ, after.scope, after.breaking, after.typeRule,
-				after.feature, after.featureRule, after.release, after.releaseRule)
+	batch := &pgx.Batch{}
+	for _, pr := range list {
+		after := derived{pr.Class.Type, pr.Class.Scope, pr.Class.Rule, pr.Feature.Target, pr.Feature.Rule,
+			pr.Release.Target, pr.Release.Rule, pr.Class.Breaking}
+		if after == before[pr.Number] {
+			continue
 		}
-		batch.Queue(`DELETE FROM pr_issues WHERE repo_id = $1`, r.ID)
-		if err := tx.SendBatch(ctx, batch).Close(); err != nil {
-			return fmt.Errorf("write links: %w", err)
+		changed++
+		batch.Queue(`UPDATE pull_requests SET type = $3, scope = $4, breaking = $5, type_rule = $6,
+			feature = $7, feature_rule = $8, release_tag = $9, release_rule = $10
+			WHERE repo_id = $1 AND number = $2`,
+			r.ID, pr.Number, after.typ, after.scope, after.breaking, after.typeRule,
+			after.feature, after.featureRule, after.release, after.releaseRule)
+	}
+	batch.Queue(`DELETE FROM pr_issues WHERE repo_id = $1`, r.ID)
+	if err := tx.SendBatch(ctx, batch).Close(); err != nil {
+		return 0, fmt.Errorf("write links: %w", err)
+	}
+	var issueRows [][]any
+	for _, pr := range list {
+		for _, is := range pr.Issues {
+			issueRows = append(issueRows, []any{r.ID, pr.Number, is.Number, is.Rule})
 		}
-		var issueRows [][]any
-		for _, pr := range list {
-			for _, is := range pr.Issues {
-				issueRows = append(issueRows, []any{r.ID, pr.Number, is.Number, is.Rule})
-			}
-		}
-		if _, err := tx.CopyFrom(ctx, pgx.Identifier{"pr_issues"},
-			[]string{"repo_id", "pr_number", "issue_number", "rule"}, pgx.CopyFromRows(issueRows)); err != nil {
-			return fmt.Errorf("write issue links: %w", err)
-		}
-		return nil
-	})
-	return changed, err
+	}
+	if _, err := tx.CopyFrom(ctx, pgx.Identifier{"pr_issues"},
+		[]string{"repo_id", "pr_number", "issue_number", "rule"}, pgx.CopyFromRows(issueRows)); err != nil {
+		return 0, fmt.Errorf("write issue links: %w", err)
+	}
+	return changed, nil
 }
 
 // LoadTagRanges loads a repo's version tags with their commit ranges.

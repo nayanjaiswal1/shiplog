@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"sync"
 	"time"
 
 	"github.com/anthropics/anthropic-sdk-go/v2"
@@ -28,6 +29,7 @@ import (
 	"github.com/nayanjaiswal1/shiplog/backend/internal/config"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/ghsync"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/github"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/jobs"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/mcptools"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/projects"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/qa"
@@ -50,10 +52,13 @@ type app struct {
 	wsAPI    *workspaces.Handler
 	projects *api.Handler
 	syncer   *ghsync.Syncer
+	queue    *jobs.Queue
+	webhook  *ghsync.Webhook
 	qa       *qa.Service
 	mcp      *mcp.Server
 	agent    *agent.Handler
-	stop     context.CancelFunc // ends background agent work
+	stop     context.CancelFunc // ends background work
+	bg       sync.WaitGroup
 }
 
 func newApp(ctx context.Context) (*app, error) {
@@ -97,20 +102,18 @@ func newApp(ctx context.Context) (*app, error) {
 		}
 	}
 	ws := workspaces.New(pool, us, ghApp)
-	syncer := ghsync.New(pool, ws)
-	if err := syncer.FailInterrupted(ctx); err != nil {
-		pool.Close()
-		return nil, err
-	}
+	store := projects.NewStore(pool)
+	syncer := ghsync.New(pool, ws, store)
+	queue := jobs.New(pool, cfg.SyncWorkers)
+	syncer.Register(queue)
 	tester := qa.New(pool, us, vault, cfg.BrowserURL)
 	if err := tester.FailInterrupted(ctx); err != nil {
 		pool.Close()
 		return nil, err
 	}
-	store := projects.NewStore(pool)
 	reports := report.New(pool)
 	a := &app{
-		cfg: cfg, pool: pool, sessions: sessions, users: us, ws: ws, syncer: syncer, qa: tester,
+		cfg: cfg, pool: pool, sessions: sessions, users: us, ws: ws, syncer: syncer, queue: queue, qa: tester,
 		projects: &api.Handler{Projects: store, Workspaces: ws, Sync: syncer, Reports: reports, Users: us, QA: tester},
 		wsAPI:    &workspaces.Handler{S: ws},
 		mcp: &mcp.Server{
@@ -120,7 +123,8 @@ func newApp(ctx context.Context) (*app, error) {
 		},
 	}
 	if cfg.AppEnabled() {
-		a.wsAPI.App = workspaces.AppInfo{WebURL: cfg.GitHubWebURL(), Slug: cfg.GitHubAppSlug, WebhookSecret: cfg.GitHubAppWebhookSecret}
+		a.wsAPI.App = workspaces.AppInfo{WebURL: cfg.GitHubWebURL(), Slug: cfg.GitHubAppSlug}
+		a.webhook = &ghsync.Webhook{Pool: pool, Secret: cfg.GitHubAppWebhookSecret, WS: ws}
 	}
 	a.agent = newAgent(cfg, pool, us)
 	if cfg.OAuthEnabled() {
@@ -183,70 +187,80 @@ func newAgent(cfg *config.Config, pool *pgxpool.Pool, us *users.Service) *agent.
 	}
 }
 
-// start runs the agent's idle reaper and, if enabled, its replay worker.
+// start runs the agent's idle reaper and, if enabled, its replay worker,
+// the sync job workers and the reconcile loop.
 func (a *app) start(ctx context.Context) {
 	ctx, a.stop = context.WithCancel(ctx)
 	go a.agent.M.Reap(ctx)
 	if a.cfg.AgentWorker {
 		go a.agent.M.Work(ctx, a.agent.Store)
 	}
+	if a.cfg.SyncWorkers > 0 {
+		a.bg.Go(func() { a.queue.Run(ctx) })
+	}
+	a.bg.Go(func() { a.syncer.Maintain(ctx, a.cfg.ReconcileEvery) })
 }
 
+// close stops background work; running sync jobs go back to the queue.
 func (a *app) close() {
 	if a.stop != nil {
 		a.stop()
 	}
+	a.bg.Wait()
 	a.agent.M.Shutdown()
-	a.syncer.Shutdown()
 	a.qa.Shutdown()
 	a.pool.Close()
 }
 
 func (a *app) routes() http.Handler {
 	r := chi.NewRouter()
-	r.Use(chimw.Recoverer, middleware.SecureHeaders, middleware.MaxBody(1<<20), middleware.RequireJSON)
+	r.Use(chimw.Recoverer, middleware.SecureHeaders)
+	if a.webhook != nil {
+		// Outside the 1 MiB JSON-API limit: GitHub payloads reach 25 MiB.
+		r.With(middleware.MaxBody(ghsync.MaxWebhookBody)).Post("/api/github/webhook", a.webhook.ServeHTTP)
+	}
+	r.Group(func(r chi.Router) {
+		r.Use(middleware.MaxBody(1<<20), middleware.RequireJSON)
 
-	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		if err := a.pool.Ping(r.Context()); err != nil {
-			httputil.WriteError(w, http.StatusServiceUnavailable, "database unavailable")
-			return
-		}
-		httputil.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok", "version": version})
-	})
-	r.Handle("/mcp", a.mcp)
-
-	r.Route("/api", func(r chi.Router) {
-		if a.cfg.AppEnabled() {
-			r.Post("/github/webhook", a.wsAPI.HandleWebhook)
-		}
-		r.Route("/auth", func(r chi.Router) {
-			r.Get("/methods", users.HandleMethods(a.cfg.OAuthEnabled(), a.cfg.DevLoginEnabled()))
-			if a.oauth != nil {
-				r.Get("/github", a.oauth.HandleRedirect)
-				r.Get("/github/callback", a.oauth.HandleCallback)
-				r.Post("/exchange", a.oauth.HandleExchange)
+		r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
+			if err := a.pool.Ping(r.Context()); err != nil {
+				httputil.WriteError(w, http.StatusServiceUnavailable, "database unavailable")
+				return
 			}
-			if a.cfg.DevLoginEnabled() {
-				r.Post("/dev-login", a.users.HandleDevLogin(a.sessions))
-			}
-			r.With(a.sessions.RequireCSRF).Post("/refresh", a.sessions.HandleRefresh)
-			r.With(a.sessions.RequireCSRF).Post("/logout", a.sessions.HandleLogout)
+			httputil.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok", "version": version})
 		})
-		r.Group(func(r chi.Router) {
-			r.Use(a.sessions.RequireAuth, a.sessions.RequireCSRF, a.ws.Middleware)
-			r.Get("/me", a.users.HandleMe)
-			a.wsAPI.Routes(r)
-			r.Route("/projects", a.projects.Routes)
-			r.Route("/agent", a.agent.Routes)
-			r.Route("/settings/anthropic-key", func(r chi.Router) {
-				r.Get("/", a.users.HandleGetAnthropicKey)
-				r.Post("/", a.users.HandleSetAnthropicKey)
-				r.Delete("/", a.users.HandleDeleteAnthropicKey)
+		r.Handle("/mcp", a.mcp)
+
+		r.Route("/api", func(r chi.Router) {
+			r.Route("/auth", func(r chi.Router) {
+				r.Get("/methods", users.HandleMethods(a.cfg.OAuthEnabled(), a.cfg.DevLoginEnabled()))
+				if a.oauth != nil {
+					r.Get("/github", a.oauth.HandleRedirect)
+					r.Get("/github/callback", a.oauth.HandleCallback)
+					r.Post("/exchange", a.oauth.HandleExchange)
+				}
+				if a.cfg.DevLoginEnabled() {
+					r.Post("/dev-login", a.users.HandleDevLogin(a.sessions))
+				}
+				r.With(a.sessions.RequireCSRF).Post("/refresh", a.sessions.HandleRefresh)
+				r.With(a.sessions.RequireCSRF).Post("/logout", a.sessions.HandleLogout)
 			})
-			r.Route("/mcp-tokens", func(r chi.Router) {
-				r.Get("/", a.users.HandleListMCPTokens(activeWorkspace))
-				r.Post("/", a.users.HandleCreateMCPToken(activeWorkspace))
-				r.Delete("/{id}", a.users.HandleRevokeMCPToken)
+			r.Group(func(r chi.Router) {
+				r.Use(a.sessions.RequireAuth, a.sessions.RequireCSRF, a.ws.Middleware)
+				r.Get("/me", a.users.HandleMe)
+				a.wsAPI.Routes(r)
+				r.Route("/projects", a.projects.Routes)
+				r.Route("/agent", a.agent.Routes)
+				r.Route("/settings/anthropic-key", func(r chi.Router) {
+					r.Get("/", a.users.HandleGetAnthropicKey)
+					r.Post("/", a.users.HandleSetAnthropicKey)
+					r.Delete("/", a.users.HandleDeleteAnthropicKey)
+				})
+				r.Route("/mcp-tokens", func(r chi.Router) {
+					r.Get("/", a.users.HandleListMCPTokens(activeWorkspace))
+					r.Post("/", a.users.HandleCreateMCPToken(activeWorkspace))
+					r.Delete("/{id}", a.users.HandleRevokeMCPToken)
+				})
 			})
 		})
 	})

@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { ArrowLeft, FlaskConical, GitCompareArrows, GitMerge, Tag } from "lucide-react";
+import { ArrowLeft, FlaskConical, GitCompareArrows, GitMerge, Radio, Tag } from "lucide-react";
 import { apiGet } from "@nayanjaiswal1/kit/api/server";
 import { Button } from "@nayanjaiswal1/kit/ui/button";
 import { Card } from "@nayanjaiswal1/kit/ui/card";
@@ -129,7 +129,9 @@ export default async function ProjectPage({ params }: Params) {
         </Card>
 
         <div className="flex flex-col gap-6">
-          <SyncPanel slug={project.slug} run={project.last_sync} hasRepos={project.repos.length > 0} />
+          <SyncPanel slug={project.slug} run={project.last_sync} hasRepos={project.repos.length > 0}>
+            {project.repos.length ? <LiveStatus project={project} /> : null}
+          </SyncPanel>
           <Card as="section" aria-labelledby="repos">
             <div className="card-header">
               <h2 id="repos">Repos</h2>
@@ -169,5 +171,39 @@ export default async function ProjectPage({ params }: Params) {
         </div>
       </div>
     </>
+  );
+}
+
+/** Whether GitHub webhooks keep the project current, when the last one came, and the last refresh error. */
+function LiveStatus({ project }: { project: ProjectDetail["project"] }) {
+  if (!project.live) {
+    return (
+      <p className="border-t border-border pt-3 text-xs text-muted-foreground">
+        Live updates need the GitHub App on this workspace.{" "}
+        <Link href="/workspace" className="underline underline-offset-2">
+          Workspace settings
+        </Link>
+      </p>
+    );
+  }
+  const lastEvent = project.repos.reduce<string | null>(
+    (latest, r) => (r.event_at && (!latest || r.event_at > latest) ? r.event_at : latest),
+    null,
+  );
+  const failed = project.repos.filter((r) => r.live_error);
+  return (
+    <div className="flex flex-col gap-2 border-t border-border pt-3">
+      <p className="flex items-center gap-2 text-xs text-muted-foreground">
+        <Radio aria-hidden className="size-4 shrink-0 text-success" />
+        <span>
+          Live: {lastEvent ? <>last GitHub event <RelativeTime iso={lastEvent} /></> : "waiting for the first GitHub event"}
+        </span>
+      </p>
+      {failed.map((r) => (
+        <p key={r.id} className="alert-error min-w-0 break-words">
+          <span className="font-mono">{r.full_name}</span>: {r.live_error}
+        </p>
+      ))}
+    </div>
   );
 }

@@ -1,6 +1,8 @@
 // Package ghsync copies a project's GitHub facts (merged PRs with files,
 // version tags with their commit ranges, issues, CI runs at tags) into
-// Postgres, incrementally, then re-derives classifications and links.
+// Postgres, incrementally, then re-derives classifications and links. Syncs
+// run as queued jobs: whole projects (by hand, or the reconcile loop) and
+// single repos (GitHub App webhooks).
 package ghsync
 
 import (
@@ -9,13 +11,15 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"sync"
+	"strconv"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/nayanjaiswal1/kit/db"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/github"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/jobs"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/projects"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/workspaces"
 )
@@ -23,70 +27,113 @@ import (
 // ErrRunning means the project already has a sync in progress.
 var ErrRunning = errors.New("ghsync: a sync is already running")
 
-// runTimeout bounds one sync, rate-limit waits included.
-const runTimeout = 2 * time.Hour
+const (
+	// KindProject is the job that runs one sync_runs row: a whole project.
+	KindProject = "ghsync.project"
+	// runTimeout bounds one project sync, rate-limit waits included.
+	runTimeout = 2 * time.Hour
+	// projectAttempts: transient failures (rate limits, GitHub 5xx) retry
+	// with backoff; the run stays "running" meanwhile.
+	projectAttempts = 3
+)
 
-// Syncer runs syncs in the background of this process.
-//
-// ponytail: in-process goroutines; a restart fails the running sync (see
-// FailInterrupted) and the user re-runs it. A queue + workers (#27) replace
-// this when syncs must survive restarts or run on several replicas.
+// Syncer copies GitHub facts into Postgres. Syncs run as jobs (package
+// jobs) on the workers of any shiplog process, so they survive restarts.
 type Syncer struct {
-	pool   *pgxpool.Pool
-	ws     *workspaces.Service
-	base   context.Context
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	pool     *pgxpool.Pool
+	ws       *workspaces.Service
+	projects *projects.Store
 }
 
-// New returns a Syncer. Call Shutdown to stop running syncs.
-func New(pool *pgxpool.Pool, ws *workspaces.Service) *Syncer {
-	ctx, cancel := context.WithCancel(context.Background())
-	return &Syncer{pool: pool, ws: ws, base: ctx, cancel: cancel}
+// New returns a Syncer. Register its job handlers with Register.
+func New(pool *pgxpool.Pool, ws *workspaces.Service, store *projects.Store) *Syncer {
+	return &Syncer{pool: pool, ws: ws, projects: store}
 }
 
-// FailInterrupted marks syncs left "running" by a previous process as failed.
-func (s *Syncer) FailInterrupted(ctx context.Context) error {
-	_, err := s.pool.Exec(ctx,
-		`UPDATE sync_runs SET status = 'failed', error = 'Interrupted by a server restart. Run the sync again.', finished_at = now()
-		 WHERE status = 'running'`)
-	if err != nil {
-		return fmt.Errorf("ghsync: fail interrupted: %w", err)
-	}
-	return nil
+// Register adds the Syncer's job handlers to q.
+func (s *Syncer) Register(q *jobs.Queue) {
+	q.Handle(KindProject, s.projectJob)
+	q.Handle(KindRepo, s.repoJob)
 }
 
-// Shutdown cancels running syncs and waits for them to record their state.
-func (s *Syncer) Shutdown() {
-	s.cancel()
-	s.wg.Wait()
-}
-
-// Start begins a sync of p started by userID. It reads GitHub as the
+// Start queues a sync of p started by userID. It reads GitHub as the
 // workspace's App installation when linked, else with userID's token.
 func (s *Syncer) Start(ctx context.Context, p projects.Project, userID string) (int64, error) {
 	var runID int64
-	err := s.pool.QueryRow(ctx,
-		`INSERT INTO sync_runs (project_id, started_by, status) VALUES ($1, $2, 'running') RETURNING id`,
-		p.ID, userID).Scan(&runID)
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx,
+			`INSERT INTO sync_runs (project_id, started_by, status) VALUES ($1, $2, 'running') RETURNING id`,
+			p.ID, userID).Scan(&runID); err != nil {
+			return err
+		}
+		return enqueueRun(ctx, tx, runID)
+	})
 	if db.IsUniqueViolation(err) {
 		return 0, ErrRunning
 	}
 	if err != nil {
 		return 0, fmt.Errorf("ghsync: start: %w", err)
 	}
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
-		ctx, cancel := context.WithTimeout(s.base, runTimeout)
-		defer cancel()
-		stats, err := s.run(ctx, p, userID)
-		s.finish(runID, stats, err)
-	}()
 	return runID, nil
 }
 
-// Run syncs p synchronously (used by tests and the CLI).
+func enqueueRun(ctx context.Context, tx pgx.Tx, runID int64) error {
+	return jobs.Enqueue(ctx, tx, KindProject, strconv.FormatInt(runID, 10), runJob{RunID: runID}, projectAttempts)
+}
+
+type runJob struct {
+	RunID int64 `json:"run_id"`
+}
+
+// projectJob runs a queued sync_runs row. A run already finished is skipped,
+// so a job claimed twice is harmless.
+func (s *Syncer) projectJob(ctx context.Context, j jobs.Job) error {
+	var in runJob
+	if err := json.Unmarshal(j.Payload, &in); err != nil {
+		return jobs.Permanent(fmt.Errorf("decode payload: %w", err))
+	}
+	var projectID, status string
+	var userID *string
+	err := s.pool.QueryRow(ctx,
+		`SELECT project_id::text, started_by::text, status FROM sync_runs WHERE id = $1`, in.RunID,
+	).Scan(&projectID, &userID, &status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil // the project was deleted with its runs
+	}
+	if err != nil {
+		return fmt.Errorf("ghsync: load run %d: %w", in.RunID, err)
+	}
+	if status != "running" {
+		return nil // already finished, or failed by Reconcile
+	}
+	p, err := s.projects.ByID(ctx, projectID)
+	if errors.Is(err, projects.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	uid := ""
+	if userID != nil {
+		uid = *userID
+	}
+	rctx, cancel := context.WithTimeout(ctx, runTimeout)
+	defer cancel()
+	stats, runErr := s.run(rctx, p, uid)
+	if runErr != nil && ctx.Err() != nil {
+		return runErr // shutdown: the job goes back to the queue, the run stays "running"
+	}
+	if runErr != nil && !permanent(runErr) && !j.Final() {
+		return runErr
+	}
+	s.finish(in.RunID, stats, runErr)
+	if runErr != nil {
+		return jobs.Permanent(runErr)
+	}
+	return nil
+}
+
+// Run syncs p synchronously (used by tests).
 func (s *Syncer) Run(ctx context.Context, p projects.Project, userID string) (Stats, error) {
 	return s.run(ctx, p, userID)
 }
@@ -132,6 +179,12 @@ func (s *Syncer) finish(runID int64, st Stats, runErr error) {
 	}
 }
 
+// permanent reports errors that retrying will not fix.
+func permanent(err error) bool {
+	return errors.Is(err, github.ErrUnauthorized) || errors.Is(err, github.ErrForbidden) ||
+		errors.Is(err, github.ErrNotFound) || errors.Is(err, workspaces.ErrNoInstallation)
+}
+
 // userMessage turns a sync error into text safe to show in the UI.
 func userMessage(err error) string {
 	switch {
@@ -141,8 +194,10 @@ func userMessage(err error) string {
 		return "GitHub denied access to a repo; check the GitHub App's permissions: " + err.Error()
 	case errors.Is(err, github.ErrNotFound):
 		return "A repo was not found, or your GitHub account cannot read it: " + err.Error()
+	case errors.Is(err, workspaces.ErrNoInstallation):
+		return "The workspace's GitHub App installation is missing or suspended. Run the sync yourself, or reinstall the App."
 	case errors.Is(err, context.Canceled):
-		return "The sync was stopped by a server shutdown. Run it again."
+		return "The sync was stopped. Run it again."
 	case errors.Is(err, context.DeadlineExceeded):
 		return "The sync took too long and was stopped. Run it again; it continues where it left off."
 	}

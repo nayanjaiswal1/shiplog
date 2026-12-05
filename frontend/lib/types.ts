@@ -82,6 +82,10 @@ interface Repo {
   full_name: string;
   default_branch: string;
   synced_at: string | null;
+  /** Webhook-driven sync: last event received, last refresh, its error ("" when it worked). */
+  event_at: string | null;
+  live_synced_at: string | null;
+  live_error: string;
 }
 
 export interface SyncRun {
@@ -99,6 +103,8 @@ interface Project {
   name: string;
   repos: Repo[];
   last_sync: SyncRun | null;
+  /** GitHub App webhooks reach this project (its workspace is linked and not suspended). */
+  live: boolean;
 }
 
 interface Version {

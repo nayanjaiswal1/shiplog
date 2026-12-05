@@ -1,9 +1,6 @@
 package workspaces
 
 import (
-	"encoding/json"
-	"io"
-	"log/slog"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -20,9 +17,8 @@ import (
 
 // AppInfo is how the UI reaches the GitHub App; zero when none is configured.
 type AppInfo struct {
-	WebURL        string // https://github.com, or a GitHub Enterprise origin
-	Slug          string
-	WebhookSecret string
+	WebURL string // https://github.com, or a GitHub Enterprise origin
+	Slug   string
 }
 
 // Handler serves the workspace endpoints.
@@ -304,39 +300,4 @@ func (h *Handler) removeMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]bool{"removed": true})
-}
-
-// HandleWebhook receives GitHub App webhooks. It applies `installation`
-// events; other events are acknowledged and dropped until webhook-driven
-// sync (#27) consumes them here.
-func (h *Handler) HandleWebhook(w http.ResponseWriter, r *http.Request) {
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		httputil.WriteError(w, http.StatusBadRequest, "Could not read the body.")
-		return
-	}
-	if !github.ValidWebhook(h.App.WebhookSecret, body, r.Header.Get("X-Hub-Signature-256")) {
-		httputil.WriteError(w, http.StatusUnauthorized, "Bad signature.")
-		return
-	}
-	if r.Header.Get("X-GitHub-Event") != "installation" {
-		w.WriteHeader(http.StatusAccepted)
-		return
-	}
-	var ev struct {
-		Action       string `json:"action"`
-		Installation struct {
-			ID int64 `json:"id"`
-		} `json:"installation"`
-	}
-	if err := json.Unmarshal(body, &ev); err != nil || ev.Installation.ID <= 0 {
-		httputil.WriteError(w, http.StatusBadRequest, "Malformed installation event.")
-		return
-	}
-	if err := h.S.InstallationEvent(r.Context(), ev.Action, ev.Installation.ID); err != nil {
-		slog.Error("workspaces: webhook", "action", ev.Action, "error", err)
-		httputil.WriteError(w, http.StatusInternalServerError, "Could not apply the event.")
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
 }
