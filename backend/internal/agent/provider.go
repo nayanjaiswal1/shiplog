@@ -13,6 +13,9 @@ import (
 type Provider interface {
 	Name() string // "anthropic:claude-opus-5-5", for logs and the UI
 	New() Conversation
+	// Complete answers one prompt without tools, for text work such as
+	// polishing release notes.
+	Complete(ctx context.Context, system, prompt string) (string, error)
 }
 
 // Conversation is one session's message history with a provider.

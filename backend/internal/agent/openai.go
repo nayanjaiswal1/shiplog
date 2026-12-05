@@ -61,59 +61,84 @@ func (c *openaiConv) AddUser(text string) {
 	c.msgs = append(c.msgs, oaMsg{Role: "user", Content: text})
 }
 
-func (c *openaiConv) Next(ctx context.Context) (Reply, error) {
-	c.trimImages()
-	body, err := json.Marshal(map[string]any{"model": c.p.Model, "messages": c.msgs, "tools": c.tools, "parallel_tool_calls": true})
+// oaChoice is the first choice of a chat completion.
+type oaChoice struct {
+	Message struct {
+		Content   *string  `json:"content"`
+		Refusal   *string  `json:"refusal"`
+		ToolCalls []oaCall `json:"tool_calls"`
+	} `json:"message"`
+	FinishReason string `json:"finish_reason"`
+}
+
+// chat posts one chat completion request and returns its first choice and
+// the tokens it used. A refusal or a cut-off reply is an error.
+func (p *OpenAIProvider) chat(ctx context.Context, req map[string]any) (oaChoice, int64, error) {
+	req["model"] = p.Model
+	body, err := json.Marshal(req)
 	if err != nil {
-		return Reply{}, err
+		return oaChoice{}, 0, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(c.p.BaseURL, "/")+"/chat/completions", bytes.NewReader(body))
+	hr, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(p.BaseURL, "/")+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
-		return Reply{}, err
+		return oaChoice{}, 0, err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	if c.p.APIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+c.p.APIKey)
+	hr.Header.Set("Content-Type", "application/json")
+	if p.APIKey != "" {
+		hr.Header.Set("Authorization", "Bearer "+p.APIKey)
 	}
-	hc := c.p.HTTP
+	hc := p.HTTP
 	if hc == nil {
 		hc = &http.Client{Timeout: 5 * time.Minute}
 	}
-	res, err := hc.Do(req)
+	res, err := hc.Do(hr)
 	if err != nil {
-		return Reply{}, fmt.Errorf("model call failed: %w", err)
+		return oaChoice{}, 0, fmt.Errorf("model call failed: %w", err)
 	}
 	defer res.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(res.Body, 8<<20))
 	if err != nil {
-		return Reply{}, fmt.Errorf("read model reply: %w", err)
+		return oaChoice{}, 0, fmt.Errorf("read model reply: %w", err)
 	}
 	if res.StatusCode != http.StatusOK {
-		return Reply{}, fmt.Errorf("model call failed: HTTP %d: %s", res.StatusCode, clean(string(raw), 300))
+		return oaChoice{}, 0, fmt.Errorf("model call failed: HTTP %d: %s", res.StatusCode, clean(string(raw), 300))
 	}
 	var out struct {
-		Choices []struct {
-			Message struct {
-				Content   *string  `json:"content"`
-				Refusal   *string  `json:"refusal"`
-				ToolCalls []oaCall `json:"tool_calls"`
-			} `json:"message"`
-			FinishReason string `json:"finish_reason"`
-		} `json:"choices"`
-		Usage struct {
+		Choices []oaChoice `json:"choices"`
+		Usage   struct {
 			TotalTokens int64 `json:"total_tokens"`
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil || len(out.Choices) == 0 {
-		return Reply{}, fmt.Errorf("model reply is not a chat completion: %s", clean(string(raw), 300))
+		return oaChoice{}, 0, fmt.Errorf("model reply is not a chat completion: %s", clean(string(raw), 300))
 	}
 	ch := out.Choices[0]
-	r := Reply{Tokens: out.Usage.TotalTokens}
 	switch {
 	case ch.Message.Refusal != nil && *ch.Message.Refusal != "", ch.FinishReason == "content_filter":
-		return r, ErrRefused
+		return ch, out.Usage.TotalTokens, ErrRefused
 	case ch.FinishReason == "length":
-		return r, ErrTooLong
+		return ch, out.Usage.TotalTokens, ErrTooLong
+	}
+	return ch, out.Usage.TotalTokens, nil
+}
+
+func (p *OpenAIProvider) Complete(ctx context.Context, system, prompt string) (string, error) {
+	ch, _, err := p.chat(ctx, map[string]any{"messages": []oaMsg{{Role: "system", Content: system}, {Role: "user", Content: prompt}}})
+	if err != nil {
+		return "", err
+	}
+	if ch.Message.Content == nil {
+		return "", nil
+	}
+	return strings.TrimSpace(*ch.Message.Content), nil
+}
+
+func (c *openaiConv) Next(ctx context.Context) (Reply, error) {
+	c.trimImages()
+	ch, tokens, err := c.p.chat(ctx, map[string]any{"messages": c.msgs, "tools": c.tools, "parallel_tool_calls": true})
+	r := Reply{Tokens: tokens}
+	if err != nil {
+		return r, err
 	}
 	m := oaMsg{Role: "assistant", ToolCalls: ch.Message.ToolCalls}
 	if ch.Message.Content != nil {

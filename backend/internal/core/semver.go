@@ -87,3 +87,32 @@ func SortVersions(names []string) []string {
 	slices.SortFunc(out, CompareVersions)
 	return out
 }
+
+// IsPrerelease reports whether a version tag has a pre-release part (v1.2.0-rc.1).
+func IsPrerelease(name string) bool {
+	m := semverRE.FindStringSubmatch(name)
+	return m != nil && m[4] != ""
+}
+
+// PreviousVersion picks the tag that release notes for tag compare against:
+// the newest older version tag, skipping pre-releases when tag is a release
+// so v1.3.0 also covers its release candidates. With no older release it
+// falls back to the oldest older tag, so a first release after a run of
+// pre-releases still lists them all. "" when tag is the first version.
+func PreviousVersion(names []string, tag string) string {
+	older := SortVersions(slices.DeleteFunc(slices.Clone(names), func(n string) bool {
+		return !IsVersionTag(n) || CompareVersions(n, tag) >= 0
+	}))
+	if len(older) == 0 {
+		return ""
+	}
+	if !IsPrerelease(tag) {
+		for i := len(older) - 1; i >= 0; i-- {
+			if !IsPrerelease(older[i]) {
+				return older[i]
+			}
+		}
+		return older[0]
+	}
+	return older[len(older)-1]
+}

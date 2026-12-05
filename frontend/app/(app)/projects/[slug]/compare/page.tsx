@@ -6,6 +6,7 @@ import { Button } from "@nayanjaiswal1/kit/ui/button";
 import { EmptyState } from "@nayanjaiswal1/kit/ui/empty-state";
 import { PageHeader } from "@nayanjaiswal1/kit/ui/page-header";
 import { SegmentedTabs } from "@nayanjaiswal1/kit/ui/segmented-tabs";
+import { SelectField } from "@/components/select-field";
 import { CATEGORIES, CATEGORY_ORDER } from "@/lib/categories";
 import type { CompareResult, ProjectDetail } from "@/lib/types";
 import { ChangeRow } from "./change-row";
@@ -33,6 +34,7 @@ export default async function ComparePage({ params, searchParams }: Props) {
       : null;
   const data = result?.data;
   const multiRepo = project.repos.length > 1;
+  const versionOptions = versions.map((v) => ({ value: v.name, label: v.name }));
 
   return (
     <>
@@ -62,9 +64,9 @@ export default async function ComparePage({ params, searchParams }: Props) {
         <div className="flex flex-col gap-6">
           {/* A plain GET form: works without JavaScript and keeps the comparison in the URL. */}
           <form method="get" aria-label="Choose versions" className="card-base flex flex-wrap items-end gap-3 p-4">
-            <VersionSelect name="from" label="From" value={pickFrom} versions={versions.map((v) => v.name)} />
+            <SelectField name="from" label="From" value={pickFrom} options={versionOptions} />
             <ArrowRight aria-hidden className="mb-3.5 hidden size-4 text-muted-foreground sm:block" />
-            <VersionSelect name="to" label="To" value={pickTo} versions={versions.map((v) => v.name)} />
+            <SelectField name="to" label="To" value={pickTo} options={versionOptions} />
             <Button type="submit" className="w-full sm:w-auto">
               Compare
             </Button>
@@ -182,27 +184,5 @@ function TabLabel({ text, count }: { text: string; count: number }) {
       {text}
       <span className="rounded-pill bg-muted px-1.5 text-xs tabular-nums text-muted-foreground">{count}</span>
     </>
-  );
-}
-
-function VersionSelect({ name, label, value, versions }: { name: string; label: string; value: string; versions: string[] }) {
-  return (
-    <div className="flex min-w-36 flex-1 flex-col gap-1.5 sm:flex-none">
-      <label htmlFor={name} className="text-sm font-medium">
-        {label}
-      </label>
-      <select
-        id={name}
-        name={name}
-        defaultValue={value}
-        className="h-11 rounded-md border border-input bg-background px-3 font-mono text-sm shadow-card lg:h-10"
-      >
-        {versions.map((v) => (
-          <option key={v} value={v}>
-            {v}
-          </option>
-        ))}
-      </select>
-    </div>
   );
 }

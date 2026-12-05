@@ -180,7 +180,8 @@ func repoIDs(p projects.Project) []string {
 }
 
 // findRepo matches "owner/name" case-insensitively; with one repo it may be "".
-func findRepo(p projects.Project, name string) (projects.Repo, error) {
+// FindRepo picks repo owner/name of p, or its only repo when name is "".
+func FindRepo(p projects.Project, name string) (projects.Repo, error) {
 	if name == "" && len(p.Repos) == 1 {
 		return p.Repos[0], nil
 	}

@@ -37,8 +37,14 @@ var day = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 
 func at(d int) string { return day.AddDate(0, 0, d).Format(time.RFC3339) }
 
+// fakeOpts extend fakeGitHub.
+type fakeOpts struct {
+	v3     *atomic.Bool             // when true, v0.3.0 (day 8, no PRs) is tagged too
+	routes func(mux *http.ServeMux) // extra endpoints
+}
+
 // fakeGitHub serves one repo, acme/app: v0.1.0 on day 2 and v0.2.0 on day 6.
-func fakeGitHub(t *testing.T, calls, instCalls *atomic.Int32) *httptest.Server {
+func fakeGitHub(t *testing.T, calls, instCalls *atomic.Int32, opts fakeOpts) *httptest.Server {
 	pr := func(n int, title, body string, merged int, sha string) map[string]any {
 		m := map[string]any{"number": n, "title": title, "body": body, "user": map[string]any{"login": "dev"},
 			"labels": []any{}, "merge_commit_sha": sha, "html_url": fmt.Sprintf("https://github.com/acme/app/pull/%d", n),
@@ -86,16 +92,24 @@ func fakeGitHub(t *testing.T, calls, instCalls *atomic.Int32) *httptest.Server {
 		write(w, files[r.PathValue("n")])
 	})
 	mux.HandleFunc("GET /repos/acme/app/tags", func(w http.ResponseWriter, r *http.Request) {
-		write(w, []any{
+		tags := []any{
 			map[string]any{"name": "v0.2.0", "commit": map[string]any{"sha": "t2"}},
 			map[string]any{"name": "v0.1.0", "commit": map[string]any{"sha": "t1"}},
 			map[string]any{"name": "nightly", "commit": map[string]any{"sha": "zz"}},
-		})
+		}
+		if opts.v3 != nil && opts.v3.Load() {
+			tags = append([]any{map[string]any{"name": "v0.3.0", "commit": map[string]any{"sha": "t3"}}}, tags...)
+		}
+		write(w, tags)
 	})
 	mux.HandleFunc("GET /repos/acme/app/commits/{sha}", func(w http.ResponseWriter, r *http.Request) {
-		write(w, commit(r.PathValue("sha"), "release", map[string]int{"t1": 2, "t2": 6}[r.PathValue("sha")]))
+		write(w, commit(r.PathValue("sha"), "release", map[string]int{"t1": 2, "t2": 6, "t3": 8}[r.PathValue("sha")]))
 	})
 	mux.HandleFunc("GET /repos/acme/app/compare/{spec}", func(w http.ResponseWriter, r *http.Request) {
+		if r.PathValue("spec") == "v0.2.0...v0.3.0" {
+			write(w, map[string]any{"total_commits": 1, "commits": []any{commit("c7", "docs: typo", 7)}})
+			return
+		}
 		if r.PathValue("spec") != "v0.1.0...v0.2.0" {
 			http.NotFound(w, r)
 			return
@@ -123,6 +137,9 @@ func fakeGitHub(t *testing.T, calls, instCalls *atomic.Int32) *httptest.Server {
 			"id": 7, "name": "CI", "head_sha": "t2", "status": "completed", "conclusion": "failure",
 			"html_url": "https://github.com/acme/app/actions/runs/7", "created_at": at(6)}}})
 	})
+	if opts.routes != nil {
+		opts.routes(mux)
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		switch auth := r.Header.Get("Authorization"); {
@@ -145,7 +162,7 @@ func TestSyncThenCompare(t *testing.T) {
 	ctx := context.Background()
 	pool := dbtest.New(t, migrations.FS)
 	var calls, instCalls atomic.Int32
-	gh := fakeGitHub(t, &calls, &instCalls)
+	gh := fakeGitHub(t, &calls, &instCalls, fakeOpts{})
 	vault, err := secrets.New(strings.Repeat("k", 32), "")
 	if err != nil {
 		t.Fatal(err)

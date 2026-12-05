@@ -52,7 +52,7 @@ Create a token under **MCP access**, then for Claude Code:
 claude mcp add --transport http shiplog http://localhost:3000/mcp --header "Authorization: Bearer <token>"
 ```
 
-Tools: `list_projects`, `compare_releases`, `get_change`, `feature_status`, `find_gaps`. Prompts: `release-notes`, `what-changed`, `retest-plan`, `feature-doc`, `test-cases-from-pr`.
+Tools: `list_projects`, `compare_releases`, `get_change`, `feature_status`, `find_gaps`, `release_notes`. Prompts: `release-notes`, `what-changed`, `retest-plan`, `feature-doc`, `test-cases-from-pr`.
 
 ### Layout
 

@@ -3,7 +3,7 @@
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { apiAction, authPost, type ActionResult } from "@nayanjaiswal1/kit/api/server";
-import type { AnthropicKeyStatus } from "@/lib/types";
+import type { AnthropicKeyStatus, ReleaseNote, ReleaseNoteSettings } from "@/lib/types";
 
 const SLUG = /^[a-z0-9][a-z0-9-]{0,62}$/;
 
@@ -70,6 +70,39 @@ export async function saveAnthropicKey(apiKey: string): Promise<ActionResult<Ant
 export async function deleteAnthropicKey(): Promise<ActionResult<AnthropicKeyStatus>> {
   const res = await apiAction<AnthropicKeyStatus>("DELETE", "/api/settings/anthropic-key");
   if (res.ok) revalidatePath("/settings/ai");
+  return res;
+}
+
+// Release notes. Each action returns the notes version to show next.
+const notesPage = (slug: string) => `/projects/${slug}/notes`;
+
+function notePath(slug: string, id: number): string {
+  if (!Number.isSafeInteger(id) || id <= 0) throw new Error("invalid notes id");
+  return `${projectPath(slug)}/release-notes/${id}`;
+}
+
+export async function generateReleaseNotes(slug: string, input: { repo_id: string; tag: string }): Promise<ActionResult<ReleaseNote>> {
+  const res = await apiAction<ReleaseNote>("POST", `${projectPath(slug)}/release-notes`, input);
+  if (res.ok) revalidatePath(notesPage(slug));
+  return res;
+}
+
+export async function polishReleaseNotes(slug: string, id: number): Promise<ActionResult<ReleaseNote>> {
+  const res = await apiAction<ReleaseNote>("POST", `${notePath(slug, id)}/polish`);
+  if (res.ok) revalidatePath(notesPage(slug));
+  return res;
+}
+
+export async function publishReleaseNotes(slug: string, id: number): Promise<ActionResult<ReleaseNote>> {
+  const res = await apiAction<ReleaseNote>("POST", `${notePath(slug, id)}/publish`);
+  // A refused publish records its reason on the notes: show it either way.
+  revalidatePath(notesPage(slug));
+  return res;
+}
+
+export async function saveReleaseNoteSettings(slug: string, input: ReleaseNoteSettings): Promise<ActionResult<ReleaseNoteSettings>> {
+  const res = await apiAction<ReleaseNoteSettings>("POST", `${projectPath(slug)}/release-notes/settings`, input);
+  if (res.ok) revalidatePath(notesPage(slug));
   return res;
 }
 

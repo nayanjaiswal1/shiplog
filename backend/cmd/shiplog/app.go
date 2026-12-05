@@ -39,6 +39,7 @@ import (
 	"github.com/nayanjaiswal1/shiplog/backend/internal/projects"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/qa"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/ratelimit"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/releasenotes"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/report"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/store/migrations"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/users"
@@ -120,14 +121,19 @@ func newApp(ctx context.Context) (*app, error) {
 	syncer.Register(queue)
 	tester := qa.New(pool, us, vault, cfg.BrowserURL)
 	reports := report.New(pool)
+	notes := releasenotes.New(releasenotes.Config{
+		Pool: pool, Workspaces: ws, Projects: store, Reports: reports, WebURL: cfg.GitHubWebURL(),
+		Provider: aiProvider(cfg, us), Syncing: syncer.Syncing,
+	})
+	notes.Register(queue)
 	mcpAuth := mcpauth.New(pool, cfg.PublicURL)
 	a := &app{
 		cfg: cfg, pool: pool, sessions: sessions, users: us, ws: ws, syncer: syncer, queue: queue, qa: tester, mcpAuth: mcpAuth,
-		projects: &api.Handler{Projects: store, Workspaces: ws, Sync: syncer, Reports: reports, Users: us, QA: tester},
+		projects: &api.Handler{Projects: store, Workspaces: ws, Sync: syncer, Reports: reports, Users: us, QA: tester, Notes: notes},
 		wsAPI:    &workspaces.Handler{S: ws},
 		mcp: &mcp.Server{
 			Name: "shiplog", Version: version, Instructions: mcptools.Instructions,
-			Tools: mcptools.Tools(store, reports, ws), Prompts: mcptools.Prompts(),
+			Tools: mcptools.Tools(store, reports, ws, notes), Prompts: mcptools.Prompts(),
 			// OAuth access tokens (remote clients) or personal tokens; both
 			// resolve to "<user id>/<workspace id>".
 			Authenticate: func(ctx context.Context, token string) (string, error) {
@@ -161,24 +167,58 @@ func newApp(ctx context.Context) (*app, error) {
 	return a, nil
 }
 
+// serverProvider is the AI provider configured for the whole server, nil
+// without credentials.
+func serverProvider(cfg *config.Config) agent.Provider {
+	if !cfg.AgentEnabled() {
+		return nil
+	}
+	switch cfg.AgentProvider {
+	case "anthropic":
+		opts := []option.RequestOption{option.WithAPIKey(cfg.AgentAPIKey)}
+		if cfg.AgentBaseURL != "" {
+			opts = append(opts, option.WithBaseURL(cfg.AgentBaseURL))
+		}
+		return &agent.AnthropicProvider{
+			Client: anthropic.NewClient(opts...), Model: cfg.AgentModel, Effort: anthropic.OutputConfigEffort(cfg.AgentEffort),
+		}
+	case "openai":
+		return &agent.OpenAIProvider{BaseURL: cfg.AgentBaseURL, APIKey: cfg.AgentAPIKey, Model: cfg.AgentModel}
+	}
+	return nil
+}
+
+// userProvider returns a user's own Anthropic model (Settings → AI
+// testing), nil, nil when they saved no key.
+func userProvider(cfg *config.Config, us *users.Service) func(ctx context.Context, userID string) (agent.Provider, error) {
+	return func(ctx context.Context, userID string) (agent.Provider, error) {
+		key, err := us.AnthropicKey(ctx, userID)
+		if errors.Is(err, users.ErrNoAnthropicKey) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		return &agent.AnthropicProvider{Client: anthropic.NewClient(option.WithAPIKey(key)), Model: cfg.AgentModel, Effort: anthropic.OutputConfigEffort(cfg.AgentEffort)}, nil
+	}
+}
+
+// aiProvider is the model AI text features use for a user: the server's
+// (Anthropic or any OpenAI-compatible API), else the user's own key.
+func aiProvider(cfg *config.Config, us *users.Service) func(ctx context.Context, userID string) (agent.Provider, error) {
+	server, own := serverProvider(cfg), userProvider(cfg, us)
+	return func(ctx context.Context, userID string) (agent.Provider, error) {
+		if server != nil {
+			return server, nil
+		}
+		return own(ctx, userID)
+	}
+}
+
 // newAgent builds the browser agent on the configured AI provider. Without
 // credentials live sessions are off, but saved tests still replay.
 func newAgent(cfg *config.Config, pool *pgxpool.Pool, us *users.Service) *agent.Handler {
-	m := agent.Model{Limits: agent.Limits{MaxTurns: 60, RunTime: 15 * time.Minute, MaxTokens: int64(cfg.AgentMaxTokens)}}
-	if cfg.AgentEnabled() {
-		switch cfg.AgentProvider {
-		case "anthropic":
-			opts := []option.RequestOption{option.WithAPIKey(cfg.AgentAPIKey)}
-			if cfg.AgentBaseURL != "" {
-				opts = append(opts, option.WithBaseURL(cfg.AgentBaseURL))
-			}
-			m.Provider = &agent.AnthropicProvider{
-				Client: anthropic.NewClient(opts...), Model: cfg.AgentModel, Effort: anthropic.OutputConfigEffort(cfg.AgentEffort),
-			}
-		case "openai":
-			m.Provider = &agent.OpenAIProvider{BaseURL: cfg.AgentBaseURL, APIKey: cfg.AgentAPIKey, Model: cfg.AgentModel}
-		}
-	}
+	m := agent.Model{Limits: agent.Limits{MaxTurns: 60, RunTime: 15 * time.Minute, MaxTokens: int64(cfg.AgentMaxTokens)}, Provider: serverProvider(cfg)}
 	var deny []string
 	if u, err := url.Parse(cfg.PublicURL); err == nil {
 		deny = append(deny, u.Host, u.Hostname())
@@ -188,16 +228,7 @@ func newAgent(cfg *config.Config, pool *pgxpool.Pool, us *users.Service) *agent.
 			ChromePath: cfg.ChromePath, NoSandbox: cfg.ChromeNoSandbox, AllowHosts: cfg.AgentAllowHosts, DenyHosts: deny,
 			Slots: cfg.AgentSlots, PerUser: cfg.AgentPerUser, Idle: 10 * time.Minute, Glide: 450 * time.Millisecond, Model: m,
 			// No server key: each user's own Anthropic key (Settings → AI testing).
-			UserProvider: func(ctx context.Context, userID string) (agent.Provider, error) {
-				key, err := us.AnthropicKey(ctx, userID)
-				if errors.Is(err, users.ErrNoAnthropicKey) {
-					return nil, nil
-				}
-				if err != nil {
-					return nil, err
-				}
-				return &agent.AnthropicProvider{Client: anthropic.NewClient(option.WithAPIKey(key)), Model: cfg.AgentModel, Effort: anthropic.OutputConfigEffort(cfg.AgentEffort)}, nil
-			},
+			UserProvider: userProvider(cfg, us),
 		}),
 		Store: agent.NewStore(pool),
 	}

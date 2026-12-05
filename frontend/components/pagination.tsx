@@ -2,7 +2,7 @@ import Link from "next/link";
 import { ChevronRight, ChevronsLeft } from "lucide-react";
 import { Button } from "@nayanjaiswal1/kit/ui/button";
 
-/** Cursor pagination: forward with the API's next_cursor, back to the first page. */
+/** Cursor pagination: forward with the API's next_cursor, back to the first page. basePath may carry a query. */
 export function Pagination({ basePath, cursor, next }: { basePath: string; cursor?: string; next: string }) {
   if (!cursor && !next) return null;
   return (
@@ -19,7 +19,7 @@ export function Pagination({ basePath, cursor, next }: { basePath: string; curso
       )}
       {next ? (
         <Button asChild variant="outline" size="sm">
-          <Link href={`${basePath}?cursor=${encodeURIComponent(next)}`} className="hover:no-underline">
+          <Link href={`${basePath}${basePath.includes("?") ? "&" : "?"}cursor=${encodeURIComponent(next)}`} className="hover:no-underline">
             Next page
             <ChevronRight aria-hidden />
           </Link>
