@@ -3,6 +3,22 @@ import type { NextConfig } from "next";
 
 const backendUrl = process.env.BACKEND_URL;
 
+// ponytail: inline scripts are allowed because Next's hydration scripts need
+// them; a per-request nonce needs kit's authProxy to forward request headers
+// on its public paths too. Everything else is same-origin only.
+const csp = [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-inline'",
+  "style-src 'self' 'unsafe-inline'",
+  // data: carries the agent's live view frames; avatars come from GitHub.
+  "img-src 'self' data: blob: https://avatars.githubusercontent.com",
+  "font-src 'self'",
+  "connect-src 'self'",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "frame-ancestors 'none'",
+].join("; ");
+
 const nextConfig: NextConfig = {
   turbopack: { root: fileURLToPath(new URL(".", import.meta.url)) },
   output: "standalone",
@@ -22,6 +38,14 @@ const nextConfig: NextConfig = {
           { key: "X-Content-Type-Options", value: "nosniff" },
           { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
           { key: "Permissions-Policy", value: "camera=(), microphone=(), geolocation=()" },
+          // Dev needs eval and the HMR socket, so the policy is production-only.
+          // Browsers ignore HSTS over plain http, so a local build is unaffected.
+          ...(process.env.NODE_ENV === "production"
+            ? [
+                { key: "Content-Security-Policy", value: csp },
+                { key: "Strict-Transport-Security", value: "max-age=63072000; includeSubDomains" },
+              ]
+            : []),
         ],
       },
     ];

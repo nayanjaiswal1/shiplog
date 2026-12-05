@@ -1,0 +1,88 @@
+# In-cluster Postgres for the box.
+apiVersion: v1
+kind: Service
+metadata: { name: postgres }
+spec:
+  clusterIP: None
+  selector: { app: postgres }
+  ports: [{ port: 5432 }]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: postgres }
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector: { matchLabels: { app: postgres } }
+  template:
+    metadata: { labels: { app: postgres } }
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:17-alpine
+          env:
+            - { name: POSTGRES_USER, value: shiplog }
+            - { name: POSTGRES_DB, value: shiplog }
+            - name: POSTGRES_PASSWORD
+              valueFrom: { secretKeyRef: { name: shiplog-secrets, key: POSTGRES_PASSWORD } }
+            - { name: PGDATA, value: /var/lib/postgresql/data/pgdata }
+          ports: [{ containerPort: 5432 }]
+          readinessProbe:
+            exec: { command: ["pg_isready", "-U", "shiplog"] }
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { memory: 512Mi }
+          volumeMounts: [{ name: data, mountPath: /var/lib/postgresql/data }]
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: local-path
+        resources: { requests: { storage: 5Gi } }
+---
+# Nightly pg_dump at 03:30 (fms runs at 03:00), keeps the newest 7 dumps.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: postgres-backups }
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path
+  resources: { requests: { storage: 5Gi } }
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: { name: postgres-backup }
+spec:
+  schedule: "30 3 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: backup
+              image: postgres:17-alpine
+              env:
+                - { name: PGHOST, value: postgres }
+                - { name: PGUSER, value: shiplog }
+                - { name: PGDATABASE, value: shiplog }
+                - name: PGPASSWORD
+                  valueFrom: { secretKeyRef: { name: shiplog-secrets, key: POSTGRES_PASSWORD } }
+              command:
+                - sh
+                - -ec
+                - |
+                  f=/backup/shiplog-$(date +%Y%m%d-%H%M%S).dump
+                  pg_dump -Fc --no-owner --no-acl -f "$f.tmp" && mv "$f.tmp" "$f"
+                  ls -1t /backup/shiplog-*.dump | tail -n +8 | xargs -r rm -f
+                  ls -lh /backup
+              volumeMounts: [{ name: backup, mountPath: /backup }]
+          volumes:
+            - name: backup
+              persistentVolumeClaim: { claimName: postgres-backups }
+

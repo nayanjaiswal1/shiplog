@@ -1,0 +1,55 @@
+# Headless Chrome for AI test runs. The API drives it over the DevTools port; each test gets its own browser context.
+apiVersion: v1
+kind: Service
+metadata:
+  name: chrome
+spec:
+  selector: { app: chrome }
+  ports: [{ port: 9222 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: chrome
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: chrome } }
+  template:
+    metadata: { labels: { app: chrome } }
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: chrome
+          # ponytail: floating tag; pin a version if a Chrome update ever breaks runs.
+          image: chromedp/headless-shell:latest
+          ports: [{ containerPort: 9222 }]
+          readinessProbe:
+            tcpSocket: { port: 9222 }
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { memory: 1536Mi }
+          volumeMounts: [{ name: shm, mountPath: /dev/shm }]
+      volumes:
+        - name: shm
+          emptyDir: { medium: Memory, sizeLimit: 256Mi }
+---
+# The browser opens whatever URL a test or a chat names, so it must not reach the cluster or the private network:
+# only the API may talk to it, and it may talk only to DNS and the public internet.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: chrome
+spec:
+  podSelector: { matchLabels: { app: chrome } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from: [{ podSelector: { matchLabels: { app: backend } } }]
+      ports: [{ port: 9222 }]
+  egress:
+    - to: [{ namespaceSelector: {}, podSelector: { matchLabels: { k8s-app: kube-dns } } }]
+      ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16, 127.0.0.0/8]

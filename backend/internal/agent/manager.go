@@ -14,6 +14,9 @@ import (
 // Config sizes and secures the agent.
 type Config struct {
 	ChromePath string
+	// NoSandbox starts Chrome without its sandbox, for containers that block
+	// user namespaces; the egress proxy remains the network boundary.
+	NoSandbox  bool
 	AllowHosts []string // test targets on private networks, e.g. "localhost:3999"
 	DenyHosts  []string // never reachable: shiplog itself
 	Slots      int      // browser contexts this process runs at once (live + replay)
@@ -73,7 +76,7 @@ func (m *Manager) chrome() (*Browser, *Egress, error) {
 		m.egress = eg
 	}
 	if m.browser == nil || m.browser.ctx.Err() != nil {
-		b, err := NewBrowser(m.cfg.ChromePath, m.egress.Addr())
+		b, err := NewBrowser(m.cfg.ChromePath, m.egress.Addr(), m.cfg.NoSandbox)
 		if err != nil {
 			slog.Error("agent: start chrome", "error", err)
 			return nil, nil, errors.New("the browser could not start on this server")

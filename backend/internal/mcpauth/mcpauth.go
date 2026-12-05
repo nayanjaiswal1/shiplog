@@ -42,7 +42,7 @@ const (
 	// MaxGrants bounds connected apps per user (the list is unpaginated).
 	MaxGrants = 50
 	// maxRegistrationsPerHour caps open client registration across the server.
-	// ponytail: one global cap; per-IP limits when real traffic needs them.
+	// The API also limits registrations per client IP (cmd/shiplog).
 	maxRegistrationsPerHour = 500
 
 	maxRedirectURIs = 10

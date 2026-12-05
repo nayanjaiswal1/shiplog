@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/anthropics/anthropic-sdk-go/v2"
@@ -35,6 +38,7 @@ import (
 	"github.com/nayanjaiswal1/shiplog/backend/internal/mcptools"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/projects"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/qa"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/ratelimit"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/report"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/store/migrations"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/users"
@@ -62,12 +66,17 @@ type app struct {
 	agent    *agent.Handler
 	stop     context.CancelFunc // ends background work
 	bg       sync.WaitGroup
+	draining atomic.Bool // SIGTERM received: /readyz fails so traffic moves away
 }
 
 func newApp(ctx context.Context) (*app, error) {
 	cfg, err := config.Load()
 	if err != nil {
 		return nil, fmt.Errorf("config: %w", err)
+	}
+	if !cfg.Dev {
+		// One JSON object per line for the log collector; text stays for local dev.
+		slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
 	}
 	pool, err := db.Connect(ctx, cfg.DatabaseURL)
 	if err != nil {
@@ -110,10 +119,6 @@ func newApp(ctx context.Context) (*app, error) {
 	queue := jobs.New(pool, cfg.SyncWorkers)
 	syncer.Register(queue)
 	tester := qa.New(pool, us, vault, cfg.BrowserURL)
-	if err := tester.FailInterrupted(ctx); err != nil {
-		pool.Close()
-		return nil, err
-	}
 	reports := report.New(pool)
 	mcpAuth := mcpauth.New(pool, cfg.PublicURL)
 	a := &app{
@@ -180,7 +185,7 @@ func newAgent(cfg *config.Config, pool *pgxpool.Pool, us *users.Service) *agent.
 	}
 	return &agent.Handler{
 		M: agent.NewManager(agent.Config{
-			ChromePath: cfg.ChromePath, AllowHosts: cfg.AgentAllowHosts, DenyHosts: deny,
+			ChromePath: cfg.ChromePath, NoSandbox: cfg.ChromeNoSandbox, AllowHosts: cfg.AgentAllowHosts, DenyHosts: deny,
 			Slots: cfg.AgentSlots, PerUser: cfg.AgentPerUser, Idle: 10 * time.Minute, Glide: 450 * time.Millisecond, Model: m,
 			// No server key: each user's own Anthropic key (Settings → AI testing).
 			UserProvider: func(ctx context.Context, userID string) (agent.Provider, error) {
@@ -223,37 +228,104 @@ func (a *app) close() {
 	a.pool.Close()
 }
 
+// Per client IP limits on the unauthenticated endpoints. Remote MCP clients
+// (claude.ai, ChatGPT) register and refresh for all their users from a few
+// egress IPs, so the OAuth limits stop one abuser, not a busy client.
+var (
+	signInLimit   = ratelimit.New(30, time.Minute)   // GitHub sign-in redirect and callback, dev login
+	registerLimit = ratelimit.New(100, time.Hour)    // dynamic client registration, under mcpauth's global hourly cap
+	tokenLimit    = ratelimit.New(600, time.Minute)  // OAuth token and revoke
+	webhookLimit  = ratelimit.New(3000, time.Minute) // GitHub's delivery IPs; signatures are checked after
+)
+
+// healthRoutes serves only the probes, for the worker process.
+func (a *app) healthRoutes() http.Handler {
+	r := chi.NewRouter()
+	a.health(r)
+	return r
+}
+
+// health adds the probes: /livez answers while the process runs, /readyz
+// while it can serve (database reachable, not shutting down).
+func (a *app) health(r chi.Router) {
+	r.Get("/livez", func(w http.ResponseWriter, _ *http.Request) {
+		httputil.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok", "version": version})
+	})
+	r.Get("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		if a.draining.Load() {
+			httputil.WriteError(w, http.StatusServiceUnavailable, "shutting down")
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if err := a.pool.Ping(ctx); err != nil {
+			httputil.WriteError(w, http.StatusServiceUnavailable, "database unavailable")
+			return
+		}
+		httputil.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok", "version": version})
+	})
+}
+
+// accessLog writes one structured line per request (probes excluded).
+func accessLog(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/livez" || r.URL.Path == "/readyz" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		start := time.Now()
+		ww := chimw.NewWrapResponseWriter(w, r.ProtoMajor)
+		next.ServeHTTP(ww, r)
+		slog.Info("http", "method", r.Method, "path", r.URL.Path, "status", ww.Status(), "bytes", ww.BytesWritten(),
+			"ms", time.Since(start).Milliseconds(), "ip", middleware.ClientIP(r), "request_id", chimw.GetReqID(r.Context()))
+	})
+}
+
 func (a *app) routes() http.Handler {
 	r := chi.NewRouter()
-	r.Use(chimw.Recoverer, middleware.SecureHeaders)
+	// config.Load checked the CIDRs, so RealIP cannot fail here.
+	realIP, _ := middleware.RealIP(a.cfg.TrustedProxies)
+	r.Use(middleware.RequestID, realIP, accessLog, chimw.Recoverer, middleware.SecureHeaders)
+	a.health(r)
 	if a.webhook != nil {
 		// Outside the 1 MiB JSON-API limit: GitHub payloads reach 25 MiB.
-		r.With(middleware.MaxBody(ghsync.MaxWebhookBody)).Post("/api/github/webhook", a.webhook.ServeHTTP)
+		r.With(webhookLimit.Middleware, middleware.MaxBody(ghsync.MaxWebhookBody)).Post("/api/github/webhook", a.webhook.ServeHTTP)
 	}
 	// OAuth for remote MCP clients: token requests are form-encoded, so outside RequireJSON.
-	a.mcpAuth.Routes(r)
+	r.Group(func(r chi.Router) {
+		r.Use(func(next http.Handler) http.Handler {
+			register, token := registerLimit.Middleware(next), tokenLimit.Middleware(next)
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/oauth/register":
+					register.ServeHTTP(w, r)
+				case "/oauth/token", "/oauth/revoke":
+					token.ServeHTTP(w, r)
+				default:
+					next.ServeHTTP(w, r)
+				}
+			})
+		})
+		a.mcpAuth.Routes(r)
+	})
 	r.Group(func(r chi.Router) {
 		r.Use(middleware.MaxBody(1<<20), middleware.RequireJSON)
 
-		r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
-			if err := a.pool.Ping(r.Context()); err != nil {
-				httputil.WriteError(w, http.StatusServiceUnavailable, "database unavailable")
-				return
-			}
-			httputil.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok", "version": version})
-		})
 		r.Handle("/mcp", a.mcpAuth.Challenge(a.mcp))
 
 		r.Route("/api", func(r chi.Router) {
 			r.Route("/auth", func(r chi.Router) {
 				r.Get("/methods", users.HandleMethods(a.cfg.OAuthEnabled(), a.cfg.DevLoginEnabled()))
+				signIn := r.With(signInLimit.Middleware)
 				if a.oauth != nil {
-					r.Get("/github", a.oauth.HandleRedirect)
-					r.Get("/github/callback", a.oauth.HandleCallback)
+					signIn.Get("/github", a.oauth.HandleRedirect)
+					signIn.Get("/github/callback", a.oauth.HandleCallback)
+					// Called by the Next server, not the browser, so no client IP to
+					// limit; the token is single-use and bound to the browser's nonce.
 					r.Post("/exchange", a.oauth.HandleExchange)
 				}
 				if a.cfg.DevLoginEnabled() {
-					r.Post("/dev-login", a.users.HandleDevLogin(a.sessions))
+					signIn.Post("/dev-login", a.users.HandleDevLogin(a.sessions))
 				}
 				r.With(a.sessions.RequireCSRF).Post("/refresh", a.sessions.HandleRefresh)
 				r.With(a.sessions.RequireCSRF).Post("/logout", a.sessions.HandleLogout)

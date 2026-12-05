@@ -35,7 +35,7 @@ type Browser struct {
 
 // NewBrowser starts headless Chrome with all traffic through the egress proxy.
 // execPath may be empty to use the Chrome found on PATH.
-func NewBrowser(execPath, proxyAddr string) (*Browser, error) {
+func NewBrowser(execPath, proxyAddr string, noSandbox bool) (*Browser, error) {
 	opts := append([]chromedp.ExecAllocatorOption{}, chromedp.DefaultExecAllocatorOptions[:]...)
 	opts = append(opts,
 		chromedp.ProxyServer("http://"+proxyAddr),
@@ -50,6 +50,9 @@ func NewBrowser(execPath, proxyAddr string) (*Browser, error) {
 	)
 	if execPath != "" {
 		opts = append(opts, chromedp.ExecPath(execPath))
+	}
+	if noSandbox {
+		opts = append(opts, chromedp.NoSandbox)
 	}
 	allocCtx, allocCancel := chromedp.NewExecAllocator(context.Background(), opts...)
 	ctx, cancel := chromedp.NewContext(allocCtx)

@@ -1,0 +1,21 @@
+# shiplog on any Kubernetes cluster: API, workers, web app, the test browser and an Ingress.
+# Bring your own Postgres and create the shiplog-secrets Secret first (docs/hosting.md).
+# Copy this into an overlay that sets the domain (ConfigMap + Ingress host) and pins the image tags.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: shiplog
+resources:
+  - namespace.yaml
+  - config.yaml
+  - backend.yaml
+  - worker.yaml
+  - frontend.yaml
+  - chrome.yaml
+  - ingress.yaml
+images:
+  - name: shiplog-backend
+    newName: ghcr.io/nayanjaiswal1/shiplog-backend
+    newTag: main
+  - name: shiplog-frontend
+    newName: ghcr.io/nayanjaiswal1/shiplog-frontend
+    newTag: main
