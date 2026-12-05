@@ -34,6 +34,9 @@ How the design got to its current shape, in order. Dates: 2026-12-03.
 11. **"Reuse the MindForge code for auth and setup."**
     → Stack changed from a TypeScript npm package to Go (chi, pgx, SQL migrations) + Next.js + Postgres, copied and trimmed from MindForge. Postgres from the start instead of a local cache. The MCP server is in Go and served by the same binary. Generic parts go in `backend/pkg` and `frontend/shared` so they can later become a library shared with MindForge.
 
+12. **"GitHub App install = workspace; repo permissions mirrored; tenant isolation in the database." (#30)**
+    → Workspaces with owner/admin/member roles; personal workspace per user holds the existing data. The App install creates or links a team workspace; members are invited by GitHub username. Visibility follows each member's GitHub read access per repo. Isolation by foreign keys and membership-scoped SQL instead of RLS (see design.md §7).
+
 ## Decisions taken
 
 - Separate product, MindForge as first user

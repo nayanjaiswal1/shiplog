@@ -30,18 +30,19 @@ type MCPToken struct {
 	LastUsedAt *time.Time `json:"last_used_at"`
 }
 
-// CreateMCPToken mints a bearer token for the MCP endpoint; only its hash is kept.
-func (s *Service) CreateMCPToken(ctx context.Context, userID, name string) (string, MCPToken, error) {
+// CreateMCPToken mints a bearer token that reads one workspace over MCP;
+// only its hash is kept.
+func (s *Service) CreateMCPToken(ctx context.Context, userID, workspaceID, name string) (string, MCPToken, error) {
 	raw := MCPTokenPrefix + authtoken.RandomHex(32)
 	t := MCPToken{Name: name}
 	// The count check and insert are one statement so concurrent creates
 	// cannot overshoot the cap.
 	err := s.pool.QueryRow(ctx,
-		`INSERT INTO mcp_tokens (user_id, name, token_hash)
-		 SELECT $1, $2, $3
+		`INSERT INTO mcp_tokens (user_id, workspace_id, name, token_hash)
+		 SELECT $1, $5, $2, $3
 		 WHERE (SELECT count(*) FROM mcp_tokens WHERE user_id = $1 AND revoked_at IS NULL) < $4
 		 RETURNING id::text, created_at`,
-		userID, name, authtoken.Hash(raw), MaxMCPTokens,
+		userID, name, authtoken.Hash(raw), MaxMCPTokens, workspaceID,
 	).Scan(&t.ID, &t.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", MCPToken{}, ErrTooManyTokens
@@ -52,11 +53,12 @@ func (s *Service) CreateMCPToken(ctx context.Context, userID, name string) (stri
 	return raw, t, nil
 }
 
-// ListMCPTokens returns the user's live tokens, newest first.
-func (s *Service) ListMCPTokens(ctx context.Context, userID string) ([]MCPToken, error) {
+// ListMCPTokens returns the user's live tokens for one workspace, newest first.
+func (s *Service) ListMCPTokens(ctx context.Context, userID, workspaceID string) ([]MCPToken, error) {
 	rows, err := s.pool.Query(ctx,
 		`SELECT id::text, name, created_at, last_used_at FROM mcp_tokens
-		 WHERE user_id = $1 AND revoked_at IS NULL ORDER BY created_at DESC LIMIT $2`, userID, MaxMCPTokens)
+		 WHERE user_id = $1 AND workspace_id = $2 AND revoked_at IS NULL ORDER BY created_at DESC LIMIT $3`,
+		userID, workspaceID, MaxMCPTokens)
 	if err != nil {
 		return nil, fmt.Errorf("users: list mcp tokens: %w", err)
 	}
@@ -80,21 +82,30 @@ func (s *Service) RevokeMCPToken(ctx context.Context, userID, id string) (bool, 
 	return tag.RowsAffected() == 1, nil
 }
 
-// AuthenticateMCP maps a bearer token to its user (mcp.Server.Authenticate).
+// MCPSubject splits the subject AuthenticateMCP returns into the user and
+// the workspace the token reads.
+func MCPSubject(subject string) (userID, workspaceID string) {
+	userID, workspaceID, _ = strings.Cut(subject, "/")
+	return userID, workspaceID
+}
+
+// AuthenticateMCP maps a bearer token to "<user id>/<workspace id>"
+// (mcp.Server.Authenticate); see MCPSubject. A token stops working when its
+// owner leaves the workspace (the row is deleted with the membership).
 func (s *Service) AuthenticateMCP(ctx context.Context, raw string) (string, error) {
 	if !strings.HasPrefix(raw, MCPTokenPrefix) || len(raw) > 128 {
 		return "", mcp.ErrInvalidToken
 	}
-	var userID string
+	var subject string
 	err := s.pool.QueryRow(ctx,
 		`UPDATE mcp_tokens SET last_used_at = now()
 		 WHERE token_hash = $1 AND revoked_at IS NULL
-		 RETURNING user_id::text`, authtoken.Hash(raw)).Scan(&userID)
+		 RETURNING user_id::text || '/' || workspace_id::text`, authtoken.Hash(raw)).Scan(&subject)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", mcp.ErrInvalidToken
 	}
 	if err != nil {
 		return "", fmt.Errorf("users: authenticate mcp: %w", err)
 	}
-	return userID, nil
+	return subject, nil
 }

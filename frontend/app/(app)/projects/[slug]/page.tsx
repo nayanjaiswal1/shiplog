@@ -8,6 +8,7 @@ import { EmptyState } from "@nayanjaiswal1/kit/ui/empty-state";
 import { PageHeader } from "@nayanjaiswal1/kit/ui/page-header";
 import { RelativeTime } from "@/components/relative-time";
 import type { ProjectDetail } from "@/lib/types";
+import { activeWorkspace, canManage } from "@/lib/workspace";
 import { AddRepoForm } from "./add-repo-form";
 import { RemoveRepoButton } from "./remove-repo-button";
 import { SyncPanel } from "./sync-panel";
@@ -24,7 +25,8 @@ const dateFmt = new Intl.DateTimeFormat("en", { day: "numeric", month: "short", 
 
 export default async function ProjectPage({ params }: Params) {
   const { slug } = await params;
-  const { project, versions, unreleased } = await apiGet<ProjectDetail>(`/api/projects/${encodeURIComponent(slug)}`);
+  const [{ project, versions, unreleased }, ws] = await Promise.all([apiGet<ProjectDetail>(`/api/projects/${encodeURIComponent(slug)}`), activeWorkspace()]);
+  const manage = canManage(ws);
   const [latest, previous] = versions;
   const compareHref = (from: string, to: string) =>
     `/projects/${project.slug}/compare?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`;
@@ -62,7 +64,9 @@ export default async function ProjectPage({ params }: Params) {
             <EmptyState icon={<Tag />} title={project.repos.length ? "No version tags yet" : "Add a repo to start"}>
               {project.repos.length
                 ? "shiplog reads semver tags such as v1.2.0. Sync after you tag a release."
-                : "Add the repos that ship with this project, then sync their history."}
+                : manage
+                  ? "Add the repos that ship with this project, then sync their history."
+                  : "An owner or admin of this workspace adds its repos."}
             </EmptyState>
           ) : (
             <div className="px-4 py-3">
@@ -151,14 +155,16 @@ export default async function ProjectPage({ params }: Params) {
                         )}
                       </span>
                     </div>
-                    <RemoveRepoButton slug={project.slug} repoId={r.id} name={r.full_name} />
+                    {manage ? <RemoveRepoButton slug={project.slug} repoId={r.id} name={r.full_name} /> : null}
                   </li>
                 ))}
               </ul>
             ) : null}
-            <div className="border-t border-border p-4">
-              <AddRepoForm slug={project.slug} />
-            </div>
+            {manage ? (
+              <div className="border-t border-border p-4">
+                <AddRepoForm slug={project.slug} />
+              </div>
+            ) : null}
           </Card>
         </div>
       </div>

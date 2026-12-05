@@ -12,15 +12,18 @@ import (
 	"github.com/nayanjaiswal1/shiplog/backend/internal/manifest"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/projects"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/report"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/users"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/workspaces"
 )
 
 // Instructions tells the model how the tools fit together.
 const Instructions = `shiplog answers "what shipped, and is it tested and documented?" from synced GitHub history.
 Start with list_projects. compare_releases(project, from, to) groups the PRs released in (from, to] by feature into new/changed/fixed/removed/other and lists gaps; every classification and link carries the rule that produced it, so quote the rule when a result looks surprising. get_change explains one PR; feature_status summarises one feature. Data is as fresh as the project's last sync.`
 
-// Tools builds the tool list.
-func Tools(ps *projects.Store, rp *report.Reports) []mcp.Tool {
-	t := &tools{projects: ps, reports: rp}
+// Tools builds the tool list. Each token reads the workspace it was created
+// in, and sees only the projects its owner can read on GitHub.
+func Tools(ps *projects.Store, rp *report.Reports, ws *workspaces.Service) []mcp.Tool {
+	t := &tools{projects: ps, reports: rp, workspaces: ws}
 	str := func(desc string) map[string]any { return map[string]any{"type": "string", "description": desc} }
 	project := str("Project slug from list_projects.")
 	from := str("Older version tag, e.g. v0.3.0 (exclusive).")
@@ -31,7 +34,7 @@ func Tools(ps *projects.Store, rp *report.Reports) []mcp.Tool {
 	return []mcp.Tool{
 		{
 			Name:        "list_projects",
-			Description: "List your shiplog projects with their repos and last sync time. Paginated: pass next_cursor back as cursor.",
+			Description: "List the shiplog projects of this token's workspace that you can read on GitHub, with their repos and last sync time. Paginated: pass next_cursor back as cursor.",
 			InputSchema: obj(map[string]any{"cursor": str("next_cursor from the previous page.")}),
 			Call:        t.listProjects,
 		},
@@ -67,8 +70,17 @@ func Tools(ps *projects.Store, rp *report.Reports) []mcp.Tool {
 }
 
 type tools struct {
-	projects *projects.Store
-	reports  *report.Reports
+	projects   *projects.Store
+	reports    *report.Reports
+	workspaces *workspaces.Service
+}
+
+// scope resolves an MCP subject to its user and workspace and refreshes the
+// user's mirrored GitHub access.
+func (t *tools) scope(ctx context.Context, subject string) (userID, workspaceID string) {
+	userID, workspaceID = users.MCPSubject(subject)
+	t.workspaces.RefreshAccess(ctx, workspaceID, userID)
+	return userID, workspaceID
 }
 
 func decode(raw json.RawMessage, dst any) error {
@@ -83,11 +95,12 @@ func decode(raw json.RawMessage, dst any) error {
 	return nil
 }
 
-func (t *tools) project(ctx context.Context, uid, slug string) (projects.Project, error) {
+func (t *tools) project(ctx context.Context, subject, slug string) (projects.Project, error) {
 	if !manifest.ValidSlug(slug) {
 		return projects.Project{}, mcp.Errorf("project must be a slug from list_projects")
 	}
-	p, err := t.projects.Get(ctx, uid, slug)
+	uid, ws := t.scope(ctx, subject)
+	p, err := t.projects.Get(ctx, ws, uid, slug)
 	if errors.Is(err, projects.ErrNotFound) {
 		return p, mcp.Errorf(fmt.Sprintf("no project %q; call list_projects", slug))
 	}
@@ -102,7 +115,7 @@ func toolErr(err error) error {
 	return err
 }
 
-func (t *tools) listProjects(ctx context.Context, uid string, raw json.RawMessage) (any, error) {
+func (t *tools) listProjects(ctx context.Context, subject string, raw json.RawMessage) (any, error) {
 	var a struct {
 		Cursor string `json:"cursor"`
 	}
@@ -112,7 +125,8 @@ func (t *tools) listProjects(ctx context.Context, uid string, raw json.RawMessag
 	if a.Cursor != "" && !manifest.ValidSlug(a.Cursor) {
 		return nil, mcp.Errorf("invalid cursor")
 	}
-	items, next, err := t.projects.List(ctx, uid, a.Cursor)
+	uid, ws := t.scope(ctx, subject)
+	items, next, err := t.projects.List(ctx, ws, uid, a.Cursor)
 	if err != nil {
 		return nil, err
 	}
@@ -125,12 +139,12 @@ type rangeArgs struct {
 	To      string `json:"to"`
 }
 
-func (t *tools) compare(ctx context.Context, uid string, raw json.RawMessage) (any, error) {
+func (t *tools) compare(ctx context.Context, subject string, raw json.RawMessage) (any, error) {
 	var a rangeArgs
 	if err := decode(raw, &a); err != nil {
 		return nil, err
 	}
-	p, err := t.project(ctx, uid, a.Project)
+	p, err := t.project(ctx, subject, a.Project)
 	if err != nil {
 		return nil, err
 	}
@@ -138,12 +152,12 @@ func (t *tools) compare(ctx context.Context, uid string, raw json.RawMessage) (a
 	return res, toolErr(err)
 }
 
-func (t *tools) findGaps(ctx context.Context, uid string, raw json.RawMessage) (any, error) {
+func (t *tools) findGaps(ctx context.Context, subject string, raw json.RawMessage) (any, error) {
 	var a rangeArgs
 	if err := decode(raw, &a); err != nil {
 		return nil, err
 	}
-	p, err := t.project(ctx, uid, a.Project)
+	p, err := t.project(ctx, subject, a.Project)
 	if err != nil {
 		return nil, err
 	}
@@ -154,7 +168,7 @@ func (t *tools) findGaps(ctx context.Context, uid string, raw json.RawMessage) (
 	return map[string]any{"project": res.Project, "from": res.From, "to": res.To, "gaps": res.Gaps, "summary": res.Summary}, nil
 }
 
-func (t *tools) getChange(ctx context.Context, uid string, raw json.RawMessage) (any, error) {
+func (t *tools) getChange(ctx context.Context, subject string, raw json.RawMessage) (any, error) {
 	var a struct {
 		Project string `json:"project"`
 		Repo    string `json:"repo"`
@@ -166,7 +180,7 @@ func (t *tools) getChange(ctx context.Context, uid string, raw json.RawMessage) 
 	if a.Number < 1 {
 		return nil, mcp.Errorf("number must be a PR number")
 	}
-	p, err := t.project(ctx, uid, a.Project)
+	p, err := t.project(ctx, subject, a.Project)
 	if err != nil {
 		return nil, err
 	}
@@ -174,7 +188,7 @@ func (t *tools) getChange(ctx context.Context, uid string, raw json.RawMessage) 
 	return pr, toolErr(err)
 }
 
-func (t *tools) featureStatus(ctx context.Context, uid string, raw json.RawMessage) (any, error) {
+func (t *tools) featureStatus(ctx context.Context, subject string, raw json.RawMessage) (any, error) {
 	var a struct {
 		Project string `json:"project"`
 		Feature string `json:"feature"`
@@ -182,7 +196,7 @@ func (t *tools) featureStatus(ctx context.Context, uid string, raw json.RawMessa
 	if err := decode(raw, &a); err != nil {
 		return nil, err
 	}
-	p, err := t.project(ctx, uid, a.Project)
+	p, err := t.project(ctx, subject, a.Project)
 	if err != nil {
 		return nil, err
 	}

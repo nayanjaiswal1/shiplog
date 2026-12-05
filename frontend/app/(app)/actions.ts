@@ -101,6 +101,69 @@ export async function deleteTestCase(slug: string, caseId: string): Promise<Acti
   return res;
 }
 
+// Workspaces. A switch changes what every page shows, so revalidate the layout.
+function workspacePath(id: string): string {
+  if (!UUID.test(id)) throw new Error("invalid workspace id");
+  return `/api/workspaces/${id}`;
+}
+
+export async function switchWorkspace(id: string): Promise<ActionResult> {
+  const res = await apiAction("POST", `${workspacePath(id)}/switch`);
+  if (res.ok) revalidatePath("/", "layout");
+  return res;
+}
+
+export async function createWorkspace(name: string): Promise<ActionResult> {
+  const res = await apiAction("POST", "/api/workspaces", { name });
+  if (!res.ok) return res;
+  revalidatePath("/", "layout");
+  redirect("/workspace");
+}
+
+export async function acceptInvite(id: string): Promise<ActionResult> {
+  const res = await apiAction("POST", `${workspacePath(id)}/accept`);
+  if (res.ok) revalidatePath("/", "layout");
+  return res;
+}
+
+export async function declineInvite(id: string): Promise<ActionResult> {
+  const res = await apiAction("DELETE", `${workspacePath(id)}/invite`);
+  if (res.ok) revalidatePath("/", "layout");
+  return res;
+}
+
+export async function inviteMember(input: { login: string; role: "member" | "admin" }): Promise<ActionResult> {
+  const res = await apiAction("POST", "/api/workspace/invites", input);
+  if (res.ok) revalidatePath("/workspace");
+  return res;
+}
+
+export async function revokeInvite(githubId: number): Promise<ActionResult> {
+  if (!Number.isSafeInteger(githubId) || githubId <= 0) throw new Error("invalid github id");
+  const res = await apiAction("DELETE", `/api/workspace/invites/${githubId}`);
+  if (res.ok) revalidatePath("/workspace");
+  return res;
+}
+
+function memberPath(userId: string): string {
+  if (!UUID.test(userId)) throw new Error("invalid user id");
+  return `/api/workspace/members/${userId}`;
+}
+
+export async function setMemberRole(userId: string, role: "owner" | "admin" | "member"): Promise<ActionResult> {
+  const res = await apiAction("POST", memberPath(userId), { role });
+  if (res.ok) revalidatePath("/", "layout");
+  return res;
+}
+
+export async function removeMember(userId: string, leaving: boolean): Promise<ActionResult> {
+  const res = await apiAction("DELETE", memberPath(userId));
+  if (!res.ok) return res;
+  revalidatePath("/", "layout");
+  if (leaving) redirect("/projects");
+  return res;
+}
+
 export async function signOut(): Promise<void> {
   await authPost("/api/auth/logout");
   redirect("/login");

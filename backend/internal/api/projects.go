@@ -2,7 +2,6 @@
 package api
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -14,24 +13,27 @@ import (
 	"github.com/nayanjaiswal1/kit/auth"
 	"github.com/nayanjaiswal1/kit/httputil"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/ghsync"
-	"github.com/nayanjaiswal1/shiplog/backend/internal/github"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/manifest"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/projects"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/qa"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/report"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/users"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/workspaces"
 )
 
 // Handler serves the project endpoints.
 type Handler struct {
-	Projects *projects.Store
-	Sync     *ghsync.Syncer
-	Reports  *report.Reports
-	Users    *users.Service
-	QA       *qa.Service
+	Projects   *projects.Store
+	Workspaces *workspaces.Service
+	Sync       *ghsync.Syncer
+	Reports    *report.Reports
+	Users      *users.Service
+	QA         *qa.Service
 }
 
-// Routes mounts the handlers; the caller wraps them in auth and CSRF.
+// Routes mounts the handlers; the caller wraps them in auth, CSRF and
+// workspaces.Middleware. Members read and sync the projects they can see;
+// owners and admins change projects and repos.
 func (h *Handler) Routes(r chi.Router) {
 	r.Get("/", h.list)
 	r.Post("/", h.create)
@@ -51,7 +53,17 @@ func serverError(w http.ResponseWriter, what string, err error) {
 	httputil.WriteError(w, http.StatusInternalServerError, "Something went wrong. Try again.")
 }
 
-// project loads the {slug} project for the caller, writing 404 if absent.
+// canManage writes 403 unless the caller may change projects.
+func canManage(w http.ResponseWriter, r *http.Request) bool {
+	if workspaces.FromContext(r.Context()).CanManage() {
+		return true
+	}
+	httputil.WriteError(w, http.StatusForbidden, "Only workspace owners and admins can change projects.")
+	return false
+}
+
+// project loads the {slug} project for the caller, writing 404 if absent or
+// not visible to them.
 func (h *Handler) project(w http.ResponseWriter, r *http.Request) (projects.Project, string, bool) {
 	uid, _ := auth.UserID(r.Context())
 	slug := chi.URLParam(r, "slug")
@@ -59,7 +71,9 @@ func (h *Handler) project(w http.ResponseWriter, r *http.Request) (projects.Proj
 		httputil.WriteError(w, http.StatusNotFound, "Project not found.")
 		return projects.Project{}, uid, false
 	}
-	p, err := h.Projects.Get(r.Context(), uid, slug)
+	ws := workspaces.FromContext(r.Context())
+	h.Workspaces.RefreshAccess(r.Context(), ws.ID, uid)
+	p, err := h.Projects.Get(r.Context(), ws.ID, uid, slug)
 	if errors.Is(err, projects.ErrNotFound) {
 		httputil.WriteError(w, http.StatusNotFound, "Project not found.")
 		return p, uid, false
@@ -78,7 +92,9 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteError(w, http.StatusBadRequest, "Invalid cursor.")
 		return
 	}
-	items, next, err := h.Projects.List(r.Context(), uid, cursor)
+	ws := workspaces.FromContext(r.Context())
+	h.Workspaces.RefreshAccess(r.Context(), ws.ID, uid)
+	items, next, err := h.Projects.List(r.Context(), ws.ID, uid, cursor)
 	if err != nil {
 		serverError(w, "list projects", err)
 		return
@@ -99,29 +115,6 @@ func (h *Handler) get(w http.ResponseWriter, r *http.Request) {
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{"project": p, "versions": versions, "unreleased": unreleased})
 }
 
-// checkRepos confirms the caller's GitHub token can read every repo and
-// returns problems keyed by repo name.
-func (h *Handler) checkRepos(ctx context.Context, uid string, repos []string) (map[string]string, error) {
-	gh, err := h.Users.GitHub(ctx, uid)
-	if err != nil {
-		return nil, err
-	}
-	problems := map[string]string{}
-	for _, full := range repos {
-		owner, name, _ := strings.Cut(full, "/")
-		_, err := gh.Repository(ctx, owner, name)
-		switch {
-		case errors.Is(err, github.ErrNotFound):
-			problems[full] = "not found, or your GitHub account cannot read it"
-		case errors.Is(err, github.ErrUnauthorized):
-			problems[full] = "GitHub rejected your token; sign in again"
-		case err != nil:
-			return nil, fmt.Errorf("check %s: %w", full, err)
-		}
-	}
-	return problems, nil
-}
-
 type createRequest struct {
 	Slug  string   `json:"slug"`
 	Name  string   `json:"name"`
@@ -129,6 +122,9 @@ type createRequest struct {
 }
 
 func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
+	if !canManage(w, r) {
+		return
+	}
 	uid, _ := auth.UserID(r.Context())
 	var req createRequest
 	if !httputil.DecodeJSON(w, r, &req) {
@@ -156,7 +152,7 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteFieldErrors(w, http.StatusUnprocessableEntity, fields)
 		return
 	}
-	problems, err := h.checkRepos(r.Context(), uid, req.Repos)
+	problems, err := h.Workspaces.CheckRepos(r.Context(), workspaces.FromContext(r.Context()), uid, req.Repos)
 	if err != nil {
 		serverError(w, "check repos", err)
 		return
@@ -165,9 +161,9 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteFieldErrors(w, http.StatusUnprocessableEntity, map[string]string{"repos": repo + ": " + msg})
 		return
 	}
-	err = h.Projects.Save(r.Context(), uid, manifest.Project{Slug: req.Slug, Name: req.Name, Repos: req.Repos}, false)
+	err = h.Projects.Save(r.Context(), workspaces.FromContext(r.Context()).ID, manifest.Project{Slug: req.Slug, Name: req.Name, Repos: req.Repos}, false)
 	if errors.Is(err, projects.ErrExists) {
-		httputil.WriteFieldErrors(w, http.StatusConflict, map[string]string{"slug": "You already have a project with this slug."})
+		httputil.WriteFieldErrors(w, http.StatusConflict, map[string]string{"slug": "This workspace already has a project with this slug."})
 		return
 	}
 	if err != nil {
@@ -181,6 +177,9 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
 // file is the source of truth: each named project's repo set and settings
 // are replaced.
 func (h *Handler) importManifest(w http.ResponseWriter, r *http.Request) {
+	if !canManage(w, r) {
+		return
+	}
 	uid, _ := auth.UserID(r.Context())
 	var req struct {
 		YAML string `json:"yaml"`
@@ -197,7 +196,7 @@ func (h *Handler) importManifest(w http.ResponseWriter, r *http.Request) {
 	for _, p := range ps {
 		all = append(all, p.Repos...)
 	}
-	problems, err := h.checkRepos(r.Context(), uid, all)
+	problems, err := h.Workspaces.CheckRepos(r.Context(), workspaces.FromContext(r.Context()), uid, all)
 	if err != nil {
 		serverError(w, "check repos", err)
 		return
@@ -212,7 +211,7 @@ func (h *Handler) importManifest(w http.ResponseWriter, r *http.Request) {
 	}
 	slugs := make([]string, 0, len(ps))
 	for _, p := range ps {
-		if err := h.Projects.Save(r.Context(), uid, p, true); err != nil {
+		if err := h.Projects.Save(r.Context(), workspaces.FromContext(r.Context()).ID, p, true); err != nil {
 			serverError(w, "import project", err)
 			return
 		}
@@ -222,6 +221,9 @@ func (h *Handler) importManifest(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) addRepo(w http.ResponseWriter, r *http.Request) {
+	if !canManage(w, r) {
+		return
+	}
 	p, uid, ok := h.project(w, r)
 	if !ok {
 		return
@@ -237,7 +239,7 @@ func (h *Handler) addRepo(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteFieldErrors(w, http.StatusUnprocessableEntity, map[string]string{"repo": "Use owner/name, e.g. octocat/hello-world."})
 		return
 	}
-	problems, err := h.checkRepos(r.Context(), uid, []string{req.Repo})
+	problems, err := h.Workspaces.CheckRepos(r.Context(), workspaces.FromContext(r.Context()), uid, []string{req.Repo})
 	if err != nil {
 		serverError(w, "check repo", err)
 		return
@@ -259,6 +261,9 @@ func (h *Handler) addRepo(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) removeRepo(w http.ResponseWriter, r *http.Request) {
+	if !canManage(w, r) {
+		return
+	}
 	p, _, ok := h.project(w, r)
 	if !ok {
 		return

@@ -17,7 +17,7 @@ import (
 	"github.com/nayanjaiswal1/kit/db"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/github"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/projects"
-	"github.com/nayanjaiswal1/shiplog/backend/internal/users"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/workspaces"
 )
 
 // ErrRunning means the project already has a sync in progress.
@@ -33,16 +33,16 @@ const runTimeout = 2 * time.Hour
 // this when syncs must survive restarts or run on several replicas.
 type Syncer struct {
 	pool   *pgxpool.Pool
-	users  *users.Service
+	ws     *workspaces.Service
 	base   context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 }
 
 // New returns a Syncer. Call Shutdown to stop running syncs.
-func New(pool *pgxpool.Pool, us *users.Service) *Syncer {
+func New(pool *pgxpool.Pool, ws *workspaces.Service) *Syncer {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Syncer{pool: pool, users: us, base: ctx, cancel: cancel}
+	return &Syncer{pool: pool, ws: ws, base: ctx, cancel: cancel}
 }
 
 // FailInterrupted marks syncs left "running" by a previous process as failed.
@@ -62,7 +62,8 @@ func (s *Syncer) Shutdown() {
 	s.wg.Wait()
 }
 
-// Start begins a sync of p as userID (whose GitHub token is used).
+// Start begins a sync of p started by userID. It reads GitHub as the
+// workspace's App installation when linked, else with userID's token.
 func (s *Syncer) Start(ctx context.Context, p projects.Project, userID string) (int64, error) {
 	var runID int64
 	err := s.pool.QueryRow(ctx,
@@ -101,7 +102,7 @@ type Stats struct {
 
 func (s *Syncer) run(ctx context.Context, p projects.Project, userID string) (Stats, error) {
 	var st Stats
-	gh, err := s.users.GitHub(ctx, userID)
+	gh, err := s.ws.GitHub(ctx, p.WorkspaceID, userID)
 	if err != nil {
 		return st, err
 	}
@@ -136,6 +137,8 @@ func userMessage(err error) string {
 	switch {
 	case errors.Is(err, github.ErrUnauthorized):
 		return "GitHub rejected your token. Sign in again."
+	case errors.Is(err, github.ErrForbidden):
+		return "GitHub denied access to a repo; check the GitHub App's permissions: " + err.Error()
 	case errors.Is(err, github.ErrNotFound):
 		return "A repo was not found, or your GitHub account cannot read it: " + err.Error()
 	case errors.Is(err, context.Canceled):

@@ -27,12 +27,14 @@ import (
 	"github.com/nayanjaiswal1/shiplog/backend/internal/api"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/config"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/ghsync"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/github"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/mcptools"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/projects"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/qa"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/report"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/store/migrations"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/users"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/workspaces"
 )
 
 // version is set at build time with -ldflags "-X main.version=...".
@@ -44,6 +46,8 @@ type app struct {
 	sessions *auth.Sessions
 	oauth    *oauth.Flow
 	users    *users.Service
+	ws       *workspaces.Service
+	wsAPI    *workspaces.Handler
 	projects *api.Handler
 	syncer   *ghsync.Syncer
 	qa       *qa.Service
@@ -85,7 +89,15 @@ func newApp(ctx context.Context) (*app, error) {
 		return nil, fmt.Errorf("sessions: %w", err)
 	}
 	us := users.New(pool, vault, cfg.GitHubAPIURL)
-	syncer := ghsync.New(pool, us)
+	var ghApp *github.App
+	if cfg.AppEnabled() {
+		if ghApp, err = github.NewApp(cfg.GitHubAPIURL, cfg.GitHubAppID, []byte(cfg.GitHubAppPrivateKey)); err != nil {
+			pool.Close()
+			return nil, fmt.Errorf("SHIPLOG_GITHUB_APP_PRIVATE_KEY: %w", err)
+		}
+	}
+	ws := workspaces.New(pool, us, ghApp)
+	syncer := ghsync.New(pool, ws)
 	if err := syncer.FailInterrupted(ctx); err != nil {
 		pool.Close()
 		return nil, err
@@ -98,13 +110,17 @@ func newApp(ctx context.Context) (*app, error) {
 	store := projects.NewStore(pool)
 	reports := report.New(pool)
 	a := &app{
-		cfg: cfg, pool: pool, sessions: sessions, users: us, syncer: syncer, qa: tester,
-		projects: &api.Handler{Projects: store, Sync: syncer, Reports: reports, Users: us, QA: tester},
+		cfg: cfg, pool: pool, sessions: sessions, users: us, ws: ws, syncer: syncer, qa: tester,
+		projects: &api.Handler{Projects: store, Workspaces: ws, Sync: syncer, Reports: reports, Users: us, QA: tester},
+		wsAPI:    &workspaces.Handler{S: ws},
 		mcp: &mcp.Server{
 			Name: "shiplog", Version: version, Instructions: mcptools.Instructions,
-			Tools: mcptools.Tools(store, reports), Prompts: mcptools.Prompts(),
+			Tools: mcptools.Tools(store, reports, ws), Prompts: mcptools.Prompts(),
 			Authenticate: us.AuthenticateMCP,
 		},
+	}
+	if cfg.AppEnabled() {
+		a.wsAPI.App = workspaces.AppInfo{WebURL: cfg.GitHubWebURL(), Slug: cfg.GitHubAppSlug, WebhookSecret: cfg.GitHubAppWebhookSecret}
 	}
 	a.agent = newAgent(cfg, pool, us)
 	if cfg.OAuthEnabled() {
@@ -112,8 +128,9 @@ func newApp(ctx context.Context) (*app, error) {
 			Provider: "github",
 			OAuth2: &oauth2.Config{
 				ClientID: cfg.GitHubClientID, ClientSecret: cfg.GitHubClientSecret, Endpoint: ghoauth.Endpoint,
-				// repo: read private repos' PRs, tags, issues and runs. GitHub has no read-only repo scope.
-				Scopes:      []string{"repo", "read:user"},
+				// repo: read private repos' PRs, tags, issues and runs (GitHub has no read-only repo
+				// scope). read:org: confirm an installer administers the org the App is installed on.
+				Scopes:      []string{"repo", "read:user", "read:org"},
 				RedirectURL: cfg.PublicURL + "/api/auth/github/callback",
 			},
 			FrontendURL: cfg.PublicURL, SecureCookies: cfg.SecureCookies(), ExchangeTable: "oauth_exchanges",
@@ -199,6 +216,9 @@ func (a *app) routes() http.Handler {
 	r.Handle("/mcp", a.mcp)
 
 	r.Route("/api", func(r chi.Router) {
+		if a.cfg.AppEnabled() {
+			r.Post("/github/webhook", a.wsAPI.HandleWebhook)
+		}
 		r.Route("/auth", func(r chi.Router) {
 			r.Get("/methods", users.HandleMethods(a.cfg.OAuthEnabled(), a.cfg.DevLoginEnabled()))
 			if a.oauth != nil {
@@ -213,8 +233,9 @@ func (a *app) routes() http.Handler {
 			r.With(a.sessions.RequireCSRF).Post("/logout", a.sessions.HandleLogout)
 		})
 		r.Group(func(r chi.Router) {
-			r.Use(a.sessions.RequireAuth, a.sessions.RequireCSRF)
+			r.Use(a.sessions.RequireAuth, a.sessions.RequireCSRF, a.ws.Middleware)
 			r.Get("/me", a.users.HandleMe)
+			a.wsAPI.Routes(r)
 			r.Route("/projects", a.projects.Routes)
 			r.Route("/agent", a.agent.Routes)
 			r.Route("/settings/anthropic-key", func(r chi.Router) {
@@ -223,11 +244,13 @@ func (a *app) routes() http.Handler {
 				r.Delete("/", a.users.HandleDeleteAnthropicKey)
 			})
 			r.Route("/mcp-tokens", func(r chi.Router) {
-				r.Get("/", a.users.HandleListMCPTokens)
-				r.Post("/", a.users.HandleCreateMCPToken)
+				r.Get("/", a.users.HandleListMCPTokens(activeWorkspace))
+				r.Post("/", a.users.HandleCreateMCPToken(activeWorkspace))
 				r.Delete("/{id}", a.users.HandleRevokeMCPToken)
 			})
 		})
 	})
 	return r
 }
+
+func activeWorkspace(ctx context.Context) string { return workspaces.FromContext(ctx).ID }

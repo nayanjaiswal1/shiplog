@@ -4,6 +4,7 @@ package config
 import (
 	"net"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -23,9 +24,15 @@ type Config struct {
 	GitHubClientID        string
 	GitHubClientSecret    string
 	GitHubAPIURL          string
-	Dev                   bool
-	AccessTTL             time.Duration
-	RefreshTTL            time.Duration
+	// GitHub App: workspaces link installations and sync with installation
+	// tokens. All four are set together, or none (syncs use user tokens).
+	GitHubAppID            int64
+	GitHubAppSlug          string
+	GitHubAppPrivateKey    string
+	GitHubAppWebhookSecret string
+	Dev                    bool
+	AccessTTL              time.Duration
+	RefreshTTL             time.Duration
 
 	// Live browser agent. Any provider: "anthropic" (native browser tool) or
 	// "openai" (any OpenAI-compatible API: OpenAI, Gemini, Groq, DeepSeek,
@@ -61,21 +68,26 @@ func Load() (*Config, error) {
 		GitHubClientID:        r.String("SHIPLOG_GITHUB_CLIENT_ID", ""),
 		GitHubClientSecret:    r.String("SHIPLOG_GITHUB_CLIENT_SECRET", ""),
 		GitHubAPIURL:          strings.TrimRight(r.String("SHIPLOG_GITHUB_API_URL", "https://api.github.com"), "/"),
-		BrowserURL:            r.String("SHIPLOG_BROWSER_URL", ""),
-		Dev:                   r.Bool("SHIPLOG_DEV"),
-		AccessTTL:             r.Duration("SHIPLOG_ACCESS_TTL", 15*time.Minute),
-		RefreshTTL:            r.Duration("SHIPLOG_REFRESH_TTL", 30*24*time.Hour),
-		AgentProvider:         r.String("SHIPLOG_AGENT_PROVIDER", "anthropic"),
-		AgentAPIKey:           r.String("SHIPLOG_AGENT_API_KEY", ""),
-		AgentBaseURL:          strings.TrimRight(r.String("SHIPLOG_AGENT_BASE_URL", ""), "/"),
-		AgentModel:            r.String("SHIPLOG_AGENT_MODEL", ""),
-		AgentEffort:           r.String("SHIPLOG_AGENT_EFFORT", "medium"),
-		AgentSlots:            r.Int("SHIPLOG_AGENT_SLOTS", 4),
-		AgentPerUser:          r.Int("SHIPLOG_AGENT_SESSIONS_PER_USER", 1),
-		AgentMaxTokens:        r.Int("SHIPLOG_AGENT_MAX_TOKENS", 3_000_000),
-		AgentAllowHosts:       splitList(r.String("SHIPLOG_AGENT_ALLOW_HOSTS", "")),
-		AgentWorker:           r.String("SHIPLOG_AGENT_WORKER", "1") != "0",
-		ChromePath:            r.String("SHIPLOG_CHROME_PATH", ""),
+		GitHubAppID:           int64(r.Int("SHIPLOG_GITHUB_APP_ID", 0)),
+		GitHubAppSlug:         r.String("SHIPLOG_GITHUB_APP_SLUG", ""),
+		// Env files hold the PEM on one line with literal \n.
+		GitHubAppPrivateKey:    strings.ReplaceAll(r.String("SHIPLOG_GITHUB_APP_PRIVATE_KEY", ""), `\n`, "\n"),
+		GitHubAppWebhookSecret: r.String("SHIPLOG_GITHUB_APP_WEBHOOK_SECRET", ""),
+		BrowserURL:             r.String("SHIPLOG_BROWSER_URL", ""),
+		Dev:                    r.Bool("SHIPLOG_DEV"),
+		AccessTTL:              r.Duration("SHIPLOG_ACCESS_TTL", 15*time.Minute),
+		RefreshTTL:             r.Duration("SHIPLOG_REFRESH_TTL", 30*24*time.Hour),
+		AgentProvider:          r.String("SHIPLOG_AGENT_PROVIDER", "anthropic"),
+		AgentAPIKey:            r.String("SHIPLOG_AGENT_API_KEY", ""),
+		AgentBaseURL:           strings.TrimRight(r.String("SHIPLOG_AGENT_BASE_URL", ""), "/"),
+		AgentModel:             r.String("SHIPLOG_AGENT_MODEL", ""),
+		AgentEffort:            r.String("SHIPLOG_AGENT_EFFORT", "medium"),
+		AgentSlots:             r.Int("SHIPLOG_AGENT_SLOTS", 4),
+		AgentPerUser:           r.Int("SHIPLOG_AGENT_SESSIONS_PER_USER", 1),
+		AgentMaxTokens:         r.Int("SHIPLOG_AGENT_MAX_TOKENS", 3_000_000),
+		AgentAllowHosts:        splitList(r.String("SHIPLOG_AGENT_ALLOW_HOSTS", "")),
+		AgentWorker:            r.String("SHIPLOG_AGENT_WORKER", "1") != "0",
+		ChromePath:             r.String("SHIPLOG_CHROME_PATH", ""),
 	}
 	switch c.AgentProvider {
 	case "anthropic":
@@ -114,6 +126,12 @@ func Load() (*Config, error) {
 	if (c.GitHubClientID == "") != (c.GitHubClientSecret == "") {
 		r.Fail("SHIPLOG_GITHUB_CLIENT_ID and SHIPLOG_GITHUB_CLIENT_SECRET must be set together")
 	}
+	if set := []bool{c.GitHubAppID != 0, c.GitHubAppSlug != "", c.GitHubAppPrivateKey != "", c.GitHubAppWebhookSecret != ""}; set[0] != set[1] || set[0] != set[2] || set[0] != set[3] {
+		r.Fail("SHIPLOG_GITHUB_APP_ID, _SLUG, _PRIVATE_KEY and _WEBHOOK_SECRET must be set together")
+	}
+	if c.GitHubAppID < 0 || (c.GitHubAppSlug != "" && !appSlugRE.MatchString(c.GitHubAppSlug)) {
+		r.Fail("SHIPLOG_GITHUB_APP_ID must be positive and SHIPLOG_GITHUB_APP_SLUG the app's URL name")
+	}
 	if u, err := url.Parse(c.PublicURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		r.Fail("SHIPLOG_PUBLIC_URL must be an absolute http(s) URL")
 	}
@@ -121,6 +139,20 @@ func Load() (*Config, error) {
 		r.Fail("SHIPLOG_GITHUB_CLIENT_ID/SECRET are required unless SHIPLOG_DEV=1 (local dev login via gh)")
 	}
 	return c, r.Err()
+}
+
+var appSlugRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,99}$`)
+
+// AppEnabled reports whether the GitHub App is configured.
+func (c *Config) AppEnabled() bool { return c.GitHubAppID != 0 }
+
+// GitHubWebURL is the github.com origin matching GitHubAPIURL (GitHub
+// Enterprise Server serves the API under /api/v3).
+func (c *Config) GitHubWebURL() string {
+	if c.GitHubAPIURL == "https://api.github.com" {
+		return "https://github.com"
+	}
+	return strings.TrimSuffix(c.GitHubAPIURL, "/api/v3")
 }
 
 // AgentEnabled reports whether live agent sessions can run: a key is set, or

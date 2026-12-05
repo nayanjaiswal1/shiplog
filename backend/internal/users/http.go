@@ -78,20 +78,30 @@ func HandleMethods(github, dev bool) http.HandlerFunc {
 	}
 }
 
-// HandleListMCPTokens lists the caller's MCP tokens.
-func (s *Service) HandleListMCPTokens(w http.ResponseWriter, r *http.Request) {
-	id, _ := auth.UserID(r.Context())
-	tokens, err := s.ListMCPTokens(r.Context(), id)
-	if err != nil {
-		slog.Error("users: list mcp tokens", "error", err)
-		httputil.WriteError(w, http.StatusInternalServerError, "Could not load tokens.")
-		return
+// WorkspaceOf returns the caller's active workspace id from a request context.
+type WorkspaceOf func(context.Context) string
+
+// HandleListMCPTokens lists the caller's MCP tokens for the active workspace.
+func (s *Service) HandleListMCPTokens(workspace WorkspaceOf) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id, _ := auth.UserID(r.Context())
+		tokens, err := s.ListMCPTokens(r.Context(), id, workspace(r.Context()))
+		if err != nil {
+			slog.Error("users: list mcp tokens", "error", err)
+			httputil.WriteError(w, http.StatusInternalServerError, "Could not load tokens.")
+			return
+		}
+		httputil.WriteJSON(w, http.StatusOK, map[string]any{"items": tokens})
 	}
-	httputil.WriteJSON(w, http.StatusOK, map[string]any{"items": tokens})
 }
 
-// HandleCreateMCPToken mints a token and returns its raw value once.
-func (s *Service) HandleCreateMCPToken(w http.ResponseWriter, r *http.Request) {
+// HandleCreateMCPToken mints a token for the active workspace and returns its
+// raw value once.
+func (s *Service) HandleCreateMCPToken(workspace WorkspaceOf) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) { s.createMCPToken(w, r, workspace(r.Context())) }
+}
+
+func (s *Service) createMCPToken(w http.ResponseWriter, r *http.Request, workspaceID string) {
 	id, _ := auth.UserID(r.Context())
 	var req struct {
 		Name string `json:"name"`
@@ -104,7 +114,7 @@ func (s *Service) HandleCreateMCPToken(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteFieldErrors(w, http.StatusUnprocessableEntity, map[string]string{"name": "Name is required (max 60 characters)."})
 		return
 	}
-	raw, t, err := s.CreateMCPToken(r.Context(), id, req.Name)
+	raw, t, err := s.CreateMCPToken(r.Context(), id, workspaceID, req.Name)
 	if errors.Is(err, ErrTooManyTokens) {
 		httputil.WriteError(w, http.StatusConflict, "You have the maximum number of tokens. Revoke one first.")
 		return

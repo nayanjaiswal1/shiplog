@@ -7,6 +7,63 @@ export interface User {
   avatar_url: string;
 }
 
+export type WorkspaceRole = "owner" | "admin" | "member";
+
+/** GET /api/workspaces item (backend/internal/workspaces). */
+export interface WorkspaceSummary {
+  id: string;
+  name: string;
+  role: WorkspaceRole;
+  personal: boolean;
+  github_account: string;
+  installed: boolean;
+  suspended: boolean;
+  active: boolean;
+}
+
+export interface MyInvite {
+  workspace_id: string;
+  workspace_name: string;
+  role: Exclude<WorkspaceRole, "owner">;
+  invited_by: string;
+  expires_at: string;
+}
+
+export interface Workspaces {
+  items: WorkspaceSummary[];
+  invites: MyInvite[];
+  /** Installs the GitHub App on a new account; "" when the server has no App. */
+  install_url: string;
+}
+
+export interface Member {
+  user_id: string;
+  login: string;
+  name: string;
+  avatar_url: string;
+  role: WorkspaceRole;
+  joined_at: string;
+}
+
+export interface Invite {
+  github_id: number;
+  login: string;
+  role: Exclude<WorkspaceRole, "owner">;
+  created_at: string;
+  expires_at: string;
+}
+
+/** GET /api/workspace: the active workspace. */
+export interface WorkspaceDetail {
+  workspace: WorkspaceSummary;
+  members: Member[];
+  invites: Invite[];
+  can_manage: boolean;
+  /** Links the GitHub App to this workspace; "" when linked, not allowed or no App. */
+  install_url: string;
+  max_members: number;
+}
+
 export interface Page<T> {
   items: T[];
   next_cursor: string;
