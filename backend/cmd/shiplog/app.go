@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -30,6 +31,7 @@ import (
 	"github.com/nayanjaiswal1/shiplog/backend/internal/ghsync"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/github"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/jobs"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/mcpauth"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/mcptools"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/projects"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/qa"
@@ -56,6 +58,7 @@ type app struct {
 	webhook  *ghsync.Webhook
 	qa       *qa.Service
 	mcp      *mcp.Server
+	mcpAuth  *mcpauth.Service
 	agent    *agent.Handler
 	stop     context.CancelFunc // ends background work
 	bg       sync.WaitGroup
@@ -112,14 +115,22 @@ func newApp(ctx context.Context) (*app, error) {
 		return nil, err
 	}
 	reports := report.New(pool)
+	mcpAuth := mcpauth.New(pool, cfg.PublicURL)
 	a := &app{
-		cfg: cfg, pool: pool, sessions: sessions, users: us, ws: ws, syncer: syncer, queue: queue, qa: tester,
+		cfg: cfg, pool: pool, sessions: sessions, users: us, ws: ws, syncer: syncer, queue: queue, qa: tester, mcpAuth: mcpAuth,
 		projects: &api.Handler{Projects: store, Workspaces: ws, Sync: syncer, Reports: reports, Users: us, QA: tester},
 		wsAPI:    &workspaces.Handler{S: ws},
 		mcp: &mcp.Server{
 			Name: "shiplog", Version: version, Instructions: mcptools.Instructions,
 			Tools: mcptools.Tools(store, reports, ws), Prompts: mcptools.Prompts(),
-			Authenticate: us.AuthenticateMCP,
+			// OAuth access tokens (remote clients) or personal tokens; both
+			// resolve to "<user id>/<workspace id>".
+			Authenticate: func(ctx context.Context, token string) (string, error) {
+				if strings.HasPrefix(token, mcpauth.AccessPrefix) {
+					return mcpAuth.Authenticate(ctx, token)
+				}
+				return us.AuthenticateMCP(ctx, token)
+			},
 		},
 	}
 	if cfg.AppEnabled() {
@@ -219,6 +230,8 @@ func (a *app) routes() http.Handler {
 		// Outside the 1 MiB JSON-API limit: GitHub payloads reach 25 MiB.
 		r.With(middleware.MaxBody(ghsync.MaxWebhookBody)).Post("/api/github/webhook", a.webhook.ServeHTTP)
 	}
+	// OAuth for remote MCP clients: token requests are form-encoded, so outside RequireJSON.
+	a.mcpAuth.Routes(r)
 	r.Group(func(r chi.Router) {
 		r.Use(middleware.MaxBody(1<<20), middleware.RequireJSON)
 
@@ -229,7 +242,7 @@ func (a *app) routes() http.Handler {
 			}
 			httputil.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok", "version": version})
 		})
-		r.Handle("/mcp", a.mcp)
+		r.Handle("/mcp", a.mcpAuth.Challenge(a.mcp))
 
 		r.Route("/api", func(r chi.Router) {
 			r.Route("/auth", func(r chi.Router) {
@@ -256,6 +269,7 @@ func (a *app) routes() http.Handler {
 					r.Post("/", a.users.HandleSetAnthropicKey)
 					r.Delete("/", a.users.HandleDeleteAnthropicKey)
 				})
+				r.Route("/oauth", a.mcpAuth.UserRoutes)
 				r.Route("/mcp-tokens", func(r chi.Router) {
 					r.Get("/", a.users.HandleListMCPTokens(activeWorkspace))
 					r.Post("/", a.users.HandleCreateMCPToken(activeWorkspace))

@@ -188,6 +188,28 @@ export interface McpToken {
   last_used_at: string | null;
 }
 
+/** A remote MCP client the user approved for one workspace (backend/internal/mcpauth). */
+export interface OAuthGrant {
+  id: string;
+  client_name: string;
+  redirect_host: string;
+  workspace_id: string;
+  workspace_name: string;
+  created_at: string;
+  last_used_at: string | null;
+}
+
+/** The OAuth authorization request the consent screen approves (RFC 6749 §4.1.1). */
+export interface OAuthRequest {
+  client_id: string;
+  redirect_uri: string;
+  response_type: string;
+  code_challenge: string;
+  code_challenge_method: string;
+  state: string;
+  resource: string;
+}
+
 // Browser agent (backend/internal/agent).
 
 export type AgentState = "idle" | "working" | "takeover" | "stopped" | "error";

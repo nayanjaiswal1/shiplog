@@ -39,9 +39,9 @@ export default async function LoginPage({ searchParams }: { searchParams: Promis
         ) : null}
         {methods.data?.github ? (
           <Button asChild size="lg">
-            {/* A full navigation, not a page: the API sets the OAuth state cookie and redirects to GitHub. */}
-            {/* eslint-disable-next-line nextjs/no-html-link-for-pages -- /api/auth/github is an API redirect, not a Next page */}
-            <a href="/api/auth/github" className="hover:no-underline">
+            {/* A full navigation, not a page: /auth/github keeps `next`, the API sets the OAuth state cookie and redirects to GitHub. */}
+            {/* eslint-disable-next-line nextjs/no-html-link-for-pages -- /auth/github is a route handler redirect, not a Next page */}
+            <a href={next ? `/auth/github?next=${encodeURIComponent(next)}` : "/auth/github"} className="hover:no-underline">
               <GitHubMark />
               Continue with GitHub
             </a>

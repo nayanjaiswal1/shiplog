@@ -26,12 +26,15 @@ const nextConfig: NextConfig = {
       },
     ];
   },
-  // One origin for the browser: the API (and its cookies) and MCP live under this app.
+  // One origin for the browser: the API (and its cookies), MCP and its OAuth
+  // server live under this app. /oauth/authorize is the consent page here.
   async rewrites() {
     if (!backendUrl) return [];
     return [
       { source: "/api/:path*", destination: `${backendUrl}/api/:path*` },
       { source: "/mcp", destination: `${backendUrl}/mcp` },
+      { source: "/.well-known/:path*", destination: `${backendUrl}/.well-known/:path*` },
+      { source: "/oauth/:endpoint(token|register|revoke)", destination: `${backendUrl}/oauth/:endpoint` },
     ];
   },
 };
