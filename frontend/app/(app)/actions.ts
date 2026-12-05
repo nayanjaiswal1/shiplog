@@ -54,6 +54,13 @@ export async function revokeMcpToken(id: string): Promise<ActionResult> {
   return res;
 }
 
+export async function revokeOAuthGrant(id: string): Promise<ActionResult> {
+  if (!UUID.test(id)) return { error: "Connected app not found." };
+  const res = await apiAction("DELETE", `/api/oauth/grants/${id}`);
+  if (res.ok) revalidatePath("/settings/mcp");
+  return res;
+}
+
 export async function saveAnthropicKey(apiKey: string): Promise<ActionResult<AnthropicKeyStatus>> {
   const res = await apiAction<AnthropicKeyStatus>("POST", "/api/settings/anthropic-key", { api_key: apiKey });
   if (res.ok) revalidatePath("/settings/ai");

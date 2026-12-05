@@ -2,10 +2,11 @@
 
 import { useTransition } from "react";
 import { toast } from "sonner";
+import type { ActionResult } from "@nayanjaiswal1/kit/api/server";
 import { Button } from "@nayanjaiswal1/kit/ui/button";
-import { revokeMcpToken } from "../../actions";
 
-export function RevokeTokenButton({ id, name }: { id: string; name: string }) {
+/** Confirms, then runs a bound revoke action (an MCP token or a connected app). */
+export function RevokeButton({ name, confirm, revoke }: { name: string; confirm: string; revoke: () => Promise<ActionResult> }) {
   const [pending, start] = useTransition();
   return (
     <Button
@@ -13,11 +14,11 @@ export function RevokeTokenButton({ id, name }: { id: string; name: string }) {
       size="sm"
       disabled={pending}
       onClick={() => {
-        if (!window.confirm(`Revoke "${name}"? Clients using it stop working at once. This cannot be undone.`)) return;
+        if (!window.confirm(confirm)) return;
         start(async () => {
-          const res = await revokeMcpToken(id);
+          const res = await revoke();
           if (res.ok) toast.success(`Revoked ${name}`);
-          else toast.error(res.error ?? "Could not revoke the token.");
+          else toast.error(res.error ?? "Could not revoke access.");
         });
       }}
     >
