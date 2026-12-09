@@ -19,6 +19,8 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${VERSION}"
 # egress proxy is the boundary.
 FROM chromedp/headless-shell:latest
 COPY --from=build /shiplog /shiplog
+# headless-shell ships no CA bundle; without it every outbound HTTPS call (GitHub login, sync) fails.
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 ENV SHIPLOG_CHROME_PATH=/headless-shell/headless-shell SHIPLOG_CHROME_NO_SANDBOX=1 HOME=/tmp
 USER 65532:65532
 EXPOSE 8080
