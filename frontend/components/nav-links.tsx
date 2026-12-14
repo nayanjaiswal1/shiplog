@@ -2,11 +2,12 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { FolderGit2, PlugZap } from "lucide-react";
+import { FlaskConical, FolderGit2, PlugZap } from "lucide-react";
 import { cn } from "@/shared/lib/utils";
 
 const LINKS = [
   { href: "/projects", label: "Projects", icon: FolderGit2 },
+  { href: "/settings/ai", label: "AI testing", icon: FlaskConical },
   { href: "/settings/mcp", label: "MCP access", icon: PlugZap },
 ];
 

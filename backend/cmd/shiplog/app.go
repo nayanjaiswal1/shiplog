@@ -17,6 +17,7 @@ import (
 	"github.com/nayanjaiswal1/shiplog/backend/internal/ghsync"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/mcptools"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/projects"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/qa"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/report"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/store/migrations"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/users"
@@ -40,6 +41,7 @@ type app struct {
 	users    *users.Service
 	projects *api.Handler
 	syncer   *ghsync.Syncer
+	qa       *qa.Service
 	mcp      *mcp.Server
 }
 
@@ -76,11 +78,16 @@ func newApp(ctx context.Context) (*app, error) {
 		pool.Close()
 		return nil, err
 	}
+	tester := qa.New(pool, us, vault, cfg.BrowserURL)
+	if err := tester.FailInterrupted(ctx); err != nil {
+		pool.Close()
+		return nil, err
+	}
 	store := projects.NewStore(pool)
 	reports := report.New(pool)
 	a := &app{
-		cfg: cfg, pool: pool, sessions: sessions, users: us, syncer: syncer,
-		projects: &api.Handler{Projects: store, Sync: syncer, Reports: reports, Users: us},
+		cfg: cfg, pool: pool, sessions: sessions, users: us, syncer: syncer, qa: tester,
+		projects: &api.Handler{Projects: store, Sync: syncer, Reports: reports, Users: us, QA: tester},
 		mcp: &mcp.Server{
 			Name: "shiplog", Version: version, Instructions: mcptools.Instructions,
 			Tools: mcptools.Tools(store, reports), Prompts: mcptools.Prompts(),
@@ -106,6 +113,7 @@ func newApp(ctx context.Context) (*app, error) {
 
 func (a *app) close() {
 	a.syncer.Shutdown()
+	a.qa.Shutdown()
 	a.pool.Close()
 }
 
@@ -140,6 +148,11 @@ func (a *app) routes() http.Handler {
 			r.Use(a.sessions.RequireAuth, a.sessions.RequireCSRF)
 			r.Get("/me", a.users.HandleMe)
 			r.Route("/projects", a.projects.Routes)
+			r.Route("/settings/anthropic-key", func(r chi.Router) {
+				r.Get("/", a.users.HandleGetAnthropicKey)
+				r.Post("/", a.users.HandleSetAnthropicKey)
+				r.Delete("/", a.users.HandleDeleteAnthropicKey)
+			})
 			r.Route("/mcp-tokens", func(r chi.Router) {
 				r.Get("/", a.users.HandleListMCPTokens)
 				r.Post("/", a.users.HandleCreateMCPToken)

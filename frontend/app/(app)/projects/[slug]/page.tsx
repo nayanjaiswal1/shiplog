@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { ArrowLeft, GitCompareArrows, GitMerge, Tag } from "lucide-react";
+import { ArrowLeft, FlaskConical, GitCompareArrows, GitMerge, Tag } from "lucide-react";
 import { apiGet } from "@/shared/api/server";
 import { Button } from "@/shared/ui/button";
 import { Card } from "@/shared/ui/card";
@@ -36,6 +36,12 @@ export default async function ProjectPage({ params }: Params) {
         Projects
       </Link>
       <PageHeader title={project.name} description={<p className="font-mono text-sm text-muted-foreground">{project.slug}</p>}>
+        <Button variant="outline" asChild>
+          <Link href={`/projects/${project.slug}/tests`} className="hover:no-underline">
+            <FlaskConical aria-hidden />
+            Tests
+          </Link>
+        </Button>
         {latest && previous ? (
           <Button asChild>
             <Link href={compareHref(previous.name, latest.name)} className="hover:no-underline">

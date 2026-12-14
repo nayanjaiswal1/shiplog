@@ -23,9 +23,11 @@ type Config struct {
 	GitHubClientID        string
 	GitHubClientSecret    string
 	GitHubAPIURL          string
-	Dev                   bool
-	AccessTTL             time.Duration
-	RefreshTTL            time.Duration
+	// BrowserURL is the headless Chrome DevTools address for AI testing; empty turns it off.
+	BrowserURL string
+	Dev        bool
+	AccessTTL  time.Duration
+	RefreshTTL time.Duration
 }
 
 // Load reads and validates the environment, reporting every problem at once.
@@ -43,6 +45,7 @@ func Load() (*Config, error) {
 		GitHubClientID:        r.String("SHIPLOG_GITHUB_CLIENT_ID", ""),
 		GitHubClientSecret:    r.String("SHIPLOG_GITHUB_CLIENT_SECRET", ""),
 		GitHubAPIURL:          strings.TrimRight(r.String("SHIPLOG_GITHUB_API_URL", "https://api.github.com"), "/"),
+		BrowserURL:            r.String("SHIPLOG_BROWSER_URL", ""),
 		Dev:                   r.Bool("SHIPLOG_DEV"),
 		AccessTTL:             r.Duration("SHIPLOG_ACCESS_TTL", 15*time.Minute),
 		RefreshTTL:            r.Duration("SHIPLOG_REFRESH_TTL", 30*24*time.Hour),
