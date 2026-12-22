@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/config"
@@ -32,13 +33,23 @@ var (
 	errConfigTooBig   = fmt.Errorf("%s is larger than %d KiB", config.Path, MaxConfig>>10)
 	errCodeTooBig     = fmt.Errorf("the code archive is larger than %d MiB", MaxCode>>20)
 	errUnpackedTooBig = fmt.Errorf("the code archive unpacks to more than %d GiB", maxUnpacked>>30)
+	errCacheFull      = errors.New("the runner's code cache is full")
 )
 
 // cache keeps one gzip tar per task at <dir>/<task>.tar.gz. A file exists
 // only once it is complete: downloads go to a temp file that is renamed.
-type cache struct{ dir string }
+// A download starts only while MaxCode more fits in budget bytes, so the
+// cache never fills the data volume (an emptyDir over its sizeLimit gets
+// the runner pod evicted).
+type cache struct {
+	dir    string
+	budget int64
 
-func newCache(dataDir string) (*cache, error) {
+	mu       sync.Mutex
+	reserved int64 // MaxCode for each download in progress
+}
+
+func newCache(dataDir string, budget int64) (*cache, error) {
 	dir := filepath.Join(dataDir, "code")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("code cache: %w", err)
@@ -48,7 +59,7 @@ func newCache(dataDir string) (*cache, error) {
 	for _, t := range tmps {
 		_ = os.Remove(t)
 	}
-	return &cache{dir: dir}, nil
+	return &cache{dir: dir, budget: budget}, nil
 }
 
 // path is only called with ids validated as UUIDs.
@@ -61,6 +72,10 @@ func (c *cache) fetch(ctx context.Context, taskID string, open func(context.Cont
 	if _, err := os.Stat(dst); err == nil {
 		return dst, nil
 	}
+	if err := c.reserve(); err != nil {
+		return "", err
+	}
+	defer c.release()
 	body, err := open(ctx, taskID)
 	if err != nil {
 		return "", err
@@ -103,6 +118,36 @@ func (c *cache) fetch(ctx context.Context, taskID string, open func(context.Cont
 	}
 	ok = true
 	return dst, nil
+}
+
+// reserve claims room for one more archive: the complete archives on disk
+// plus MaxCode for each download in progress (its temp file included) must
+// stay within the budget.
+func (c *cache) reserve() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	es, err := os.ReadDir(c.dir)
+	if err != nil {
+		return fmt.Errorf("code cache: %w", err)
+	}
+	var used int64
+	for _, e := range es {
+		if fi, err := e.Info(); err == nil && strings.HasSuffix(e.Name(), ".tar.gz") {
+			used += fi.Size()
+		}
+	}
+	if used+c.reserved+MaxCode > c.budget {
+		return fmt.Errorf("%w (%d MiB of %d MiB in use); waiting for other previews to close",
+			errCacheFull, (used+c.reserved)>>20, c.budget>>20)
+	}
+	c.reserved += MaxCode
+	return nil
+}
+
+func (c *cache) release() {
+	c.mu.Lock()
+	c.reserved -= MaxCode
+	c.mu.Unlock()
 }
 
 func (c *cache) remove(taskID string) error {

@@ -93,8 +93,18 @@ func TestEnsureObjects(t *testing.T) {
 		t.Fatal(err)
 	}
 	hasLabels("namespace", ns.Labels)
-	if ns.Labels["pod-security.kubernetes.io/enforce"] != "restricted" {
-		t.Errorf("namespace pod security = %q", ns.Labels["pod-security.kubernetes.io/enforce"])
+	if ns.Labels["pod-security.kubernetes.io/enforce"] != "restricted" || ns.Labels["pod-security.kubernetes.io/enforce-version"] != "latest" {
+		t.Errorf("namespace pod security labels = %v", ns.Labels)
+	}
+
+	rb, err := c.RbacV1().RoleBindings(s.Namespace).Get(ctx, "shiplog-runner-task", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasLabels("role binding", rb.Labels)
+	if rb.RoleRef.Kind != "ClusterRole" || rb.RoleRef.Name != "shiplog-runner-task" || len(rb.Subjects) != 1 ||
+		rb.Subjects[0].Kind != "ServiceAccount" || rb.Subjects[0].Name != "shiplog-runner" || rb.Subjects[0].Namespace != "shiplog-runner" {
+		t.Errorf("role binding = %+v", rb)
 	}
 
 	rq, err := c.CoreV1().ResourceQuotas(s.Namespace).Get(ctx, "limits", metav1.GetOptions{})
@@ -304,6 +314,22 @@ func envOf(c corev1.Container) map[string]string {
 	return m
 }
 
+// A new RoleBinding authorizes a moment after it exists; Ensure waits for it.
+func TestEnsureWaitsForRoleBinding(t *testing.T) {
+	r, c := newTest(t)
+	refused := 0
+	c.PrependReactor("patch", "resourcequotas", func(k8stesting.Action) (bool, k8sruntime.Object, error) {
+		if refused < 2 {
+			refused++
+			return true, nil, apierrors.NewForbidden(corev1.Resource("resourcequotas"), "limits", nil)
+		}
+		return false, nil, nil
+	})
+	if err := r.Ensure(context.Background(), twoServices()); err != nil || refused != 2 {
+		t.Fatalf("Ensure = %v after %d refusals", err, refused)
+	}
+}
+
 func TestEnsureRejects(t *testing.T) {
 	r, _ := newTest(t)
 	for name, change := range map[string]func(*runtime.Spec){
@@ -467,6 +493,7 @@ func TestStatus(t *testing.T) {
 		LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Reason: "Error"}}}
 	pull := corev1.ContainerStatus{Name: "app", Image: "nope:1", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}}}
 	errPull := corev1.ContainerStatus{Name: "app", Image: "nope:2", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ErrImagePull"}}}
+	badName := corev1.ContainerStatus{Name: "app", Image: "Nope:3", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "InvalidImageName"}}}
 	oom := corev1.ContainerStatus{Name: "app", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
 		LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 137, Reason: "OOMKilled"}}}
 	initFail := corev1.ContainerStatus{Name: "wait-for-rules", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
@@ -484,6 +511,7 @@ func TestStatus(t *testing.T) {
 		pod("api-2", "api", corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{pull}}),
 		pod("api-3", "api", corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{errPull}}),
 		pod("api-4", "api", corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{oom}}),
+		pod("api-8", "api", corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{badName}}),
 		pod("api-5", "api", corev1.PodStatus{InitContainerStatuses: []corev1.ContainerStatus{initFail}}),
 		pod("api-6", "api", corev1.PodStatus{InitContainerStatuses: []corev1.ContainerStatus{codeFail}}),
 		pod("api-7", "api", corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionFalse,
@@ -498,8 +526,7 @@ func TestStatus(t *testing.T) {
 	}
 	want := []string{
 		"api: CrashLoopBackOff: exit 1",
-		"api: ErrImagePull: nope:2",
-		"api: ImagePullBackOff: nope:1",
+		"api: InvalidImageName: Nope:3",
 		"api: OOMKilled: out of memory",
 		"api: Unschedulable: 0/1 nodes are available: 1 Insufficient memory.",
 		"api: init code: exit 1: wget: server returned error: HTTP/1.1 404 Not Found",
@@ -507,6 +534,10 @@ func TestStatus(t *testing.T) {
 	}
 	if !slices.Equal(st.Problems, want) {
 		t.Errorf("problems:\n%s\nwant:\n%s", strings.Join(st.Problems, "\n"), strings.Join(want, "\n"))
+	}
+	// The kubelet retries a refused pull by itself: no reason to fail yet.
+	if w := []string{"api: ErrImagePull: nope:2", "api: ImagePullBackOff: nope:1"}; !slices.Equal(st.Waiting, w) {
+		t.Errorf("waiting = %v, want %v", st.Waiting, w)
 	}
 
 	terminating := managedNS(ns, testInstance, testTask)

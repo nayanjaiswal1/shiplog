@@ -93,6 +93,8 @@ type fakeAPI struct {
 	code    []byte
 	polls   []runnerapi.PollRequest
 	tasks   []runnerapi.Task
+	codeErr bool          // the code endpoint answers 500
+	gate    chan struct{} // when set, a code download waits for it
 }
 
 func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -123,6 +125,20 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
 	case strings.Replace(runnerapi.PathCode, "{id}", taskID, 1):
+		f.mu.Lock()
+		gate, codeErr := f.gate, f.codeErr
+		f.mu.Unlock()
+		if gate != nil {
+			select {
+			case <-gate:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		if codeErr {
+			http.Error(w, "down", http.StatusInternalServerError)
+			return
+		}
 		w.Header().Set("Content-Type", "application/gzip")
 		_, _ = w.Write(f.code)
 	default:
@@ -157,6 +173,7 @@ type fakeRuntime struct {
 	goneAt   int // Delete reports gone from this call on (1-based)
 	found    []runtime.Found
 	statuses int
+	isoErrs  []error // CheckIsolation answers these in turn, then nil
 }
 
 func (f *fakeRuntime) Ensure(_ context.Context, s runtime.Spec) error {
@@ -192,7 +209,16 @@ func (f *fakeRuntime) Address(ns, svc string, port int) string {
 	return svc + "." + ns + ".svc:" + strconv.Itoa(port)
 }
 
-func (f *fakeRuntime) CheckIsolation(context.Context) error { return nil }
+func (f *fakeRuntime) CheckIsolation(context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.isoErrs) == 0 {
+		return nil
+	}
+	err := f.isoErrs[0]
+	f.isoErrs = f.isoErrs[1:]
+	return err
+}
 
 func setup(t *testing.T, code []byte) (*Runner, *fakeAPI, *fakeRuntime) {
 	t.Helper()
@@ -210,12 +236,13 @@ func setup(t *testing.T, code []byte) (*Runner, *fakeAPI, *fakeRuntime) {
 		TaskMemoryMiB: 4096,
 		TaskCPUMilli:  4000,
 		DataDir:       t.TempDir(),
+		CodeCacheMiB:  2 * MaxCode >> 20,
 		CodeBase:      "http://shiplog-runner.shiplog-runner.svc:8081",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.startRecheck, r.deleteRecheck, r.retryAfter = 20*time.Millisecond, 20*time.Millisecond, 20*time.Millisecond
+	r.startRecheck, r.deleteRecheck, r.retryAfter, r.isolationRetry = 20*time.Millisecond, 20*time.Millisecond, 20*time.Millisecond, 20*time.Millisecond
 	r.rt, r.instance, r.checked = rt, inst, true
 	return r, api, rt
 }
@@ -413,7 +440,10 @@ func TestMissingTaskNeverTouched(t *testing.T) {
 
 	// Repair shows its namespace and another unknown one, deleting neither.
 	other := runtime.Namespace(inst, "11111111-2222-3333-4444-555555555555")
-	rt.found = []runtime.Found{{Namespace: runtime.Namespace(inst, taskID), TaskID: taskID}, {Namespace: other, TaskID: "11111111-2222-3333-4444-555555555555"}}
+	rt.found = []runtime.Found{{Namespace: runtime.Namespace(inst, taskID), TaskID: taskID}, {Namespace: other, TaskID: "11111111-2222-3333-4444-555555555555"},
+		// On their way out, not leaks: the isolation probe and a closed task.
+		{Namespace: "sl-" + inst + "-probe", TaskID: runtime.ProbeTask, Deleting: true},
+		{Namespace: runtime.Namespace(inst, "22222222-2222-3333-4444-555555555555"), TaskID: "22222222-2222-3333-4444-555555555555", Deleting: true}}
 	r.repair(ctx)
 	if len(rt.deletes) != 0 || len(r.unknown) != 2 {
 		t.Fatalf("deletes %v unknown %v", rt.deletes, r.unknown)
@@ -487,7 +517,7 @@ func TestReadConfig(t *testing.T) {
 }
 
 func TestFetchIsAtomic(t *testing.T) {
-	c, err := newCache(t.TempDir())
+	c, err := newCache(t.TempDir(), 2*MaxCode)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -545,5 +575,119 @@ func TestRun(t *testing.T) {
 	r.HealthHandler().ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/readyz", nil))
 	if res.Code != http.StatusOK {
 		t.Fatalf("readyz %d %s", res.Code, res.Body.String())
+	}
+}
+
+// An idle runner must send since >= 1 after its first poll: the API answers
+// since 0 at once, so it would poll in a tight loop.
+func TestIdleRunnerPollsWithSince(t *testing.T) {
+	r, api, _ := setup(t, nil)
+	r.rt, r.instance, r.checked = nil, "", false
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- r.Run(ctx) }()
+	eventually(t, "later polls", func() bool {
+		api.mu.Lock()
+		defer api.mu.Unlock()
+		return len(api.polls) > 2
+	})
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	for i, p := range api.polls[1:] {
+		if p.Since < 1 {
+			t.Fatalf("poll %d sent since %d", i+1, p.Since)
+		}
+	}
+}
+
+// A failed isolation check is repeated; once it passes the runner takes tasks.
+func TestIsolationRechecked(t *testing.T) {
+	r, api, rt := setup(t, nil)
+	r.rt, r.instance, r.checked = nil, "", false
+	rt.isoErrs = []error{errors.New("probe timed out"), errors.New("probe timed out")}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- r.Run(ctx) }()
+	eventually(t, "a poll asking for tasks", func() bool {
+		api.mu.Lock()
+		defer api.mu.Unlock()
+		return len(api.polls) > 0 && api.polls[len(api.polls)-1].MaxTasks == 5
+	})
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	if api.polls[1].MaxTasks != 0 {
+		t.Fatalf("took tasks before isolation passed: %+v", api.polls[1])
+	}
+}
+
+// A delete that lands while the code downloads stops the pass: nothing is
+// created and no progress is reported for the deleted task.
+func TestDeleteDuringDownload(t *testing.T) {
+	r, api, rt := setup(t, repo(t, goodYAML))
+	api.gate = make(chan struct{})
+	ctx := testCtx(t)
+	r.handle(ctx, runnerapi.PollResponse{Instance: inst, Tasks: []runnerapi.Task{pollTask(runnerapi.StateQueued, runnerapi.DesiredRunning, 1, hash(goodYAML))}})
+	eventually(t, "preparing", func() bool { s := api.states(); return len(s) == 1 })
+	feed(t, r, ctx, pollTask(runnerapi.StatePreparing, runnerapi.DesiredDeleted, 2, hash(goodYAML)))
+	close(api.gate)
+	idle(t, r)
+	if got := api.states(); !equal(got, []string{"preparing", "deleting", "closed"}) {
+		t.Fatalf("states %v", got)
+	}
+	if len(rt.ensured) != 0 {
+		t.Fatalf("ensured a deleted task %d times", len(rt.ensured))
+	}
+}
+
+// After a restart lost the cache, a running preview whose code cannot be
+// downloaded keeps retrying instead of failing.
+func TestRunningPreviewSurvivesDownloadErrors(t *testing.T) {
+	r, api, rt := setup(t, repo(t, goodYAML))
+	api.codeErr = true
+	rt.ready = true
+	ctx := testCtx(t)
+	r.handle(ctx, runnerapi.PollResponse{Instance: inst, Tasks: []runnerapi.Task{pollTask(runnerapi.StateReady, runnerapi.DesiredRunning, 3, hash(goodYAML))}})
+	eventually(t, "a detail", func() bool { s := api.states(); return len(s) > 0 })
+	if rep := api.last(); rep.State != "ready" || !strings.Contains(rep.Detail, "cannot download the code") {
+		t.Fatalf("report %+v", rep)
+	}
+	api.mu.Lock()
+	api.codeErr = false
+	api.mu.Unlock()
+	eventually(t, "route back", func() bool { _, ok := r.opt.Routes.Lookup(host); return ok })
+	for _, s := range api.states() {
+		if s == "failed" {
+			t.Fatalf("a running preview failed: %v", api.states())
+		}
+	}
+}
+
+func TestCacheBudget(t *testing.T) {
+	c, err := newCache(t.TempDir(), 2*MaxCode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := c.reserve(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c.reserve(); !errors.Is(err, errCacheFull) {
+		t.Fatalf("third download allowed: %v", err)
+	}
+	c.release()
+	if err := os.WriteFile(c.path(taskID), []byte("archive"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.reserve(); !errors.Is(err, errCacheFull) {
+		t.Fatalf("download allowed past a stored archive: %v", err)
 	}
 }

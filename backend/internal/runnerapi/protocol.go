@@ -7,7 +7,10 @@
 package runnerapi
 
 import (
+	"errors"
+	"net/url"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -143,3 +146,24 @@ var hostRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
 // ValidHost reports whether h is a valid preview host label.
 func ValidHost(h string) bool { return hostRe.MatchString(h) }
+
+// MaxPreviewURL bounds a preview URL template.
+const MaxPreviewURL = 500
+
+// ErrPreviewURL explains what a preview URL template must look like.
+var ErrPreviewURL = errors.New("preview_url must be an http(s) URL whose host starts with {host}., such as https://{host}.preview.example.com, " +
+	"with {host} nowhere else, no user info, query or fragment, and at most 500 characters")
+
+// CheckPreviewURL checks a runner's preview URL template. The proxy routes
+// by the first DNS label of the Host, so {host} must be exactly that label.
+func CheckPreviewURL(tmpl string) error {
+	if len(tmpl) > MaxPreviewURL || strings.Count(tmpl, "{host}") != 1 {
+		return ErrPreviewURL
+	}
+	u, err := url.Parse(strings.Replace(tmpl, "{host}", "host", 1))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
+		u.Opaque != "" || !strings.HasPrefix(u.Host, "host.") || len(u.Hostname()) <= len("host.") {
+		return ErrPreviewURL
+	}
+	return nil
+}

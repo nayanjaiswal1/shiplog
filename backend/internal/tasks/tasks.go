@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -41,7 +42,7 @@ var (
 	ErrNoProject = errors.New("tasks: no such project")
 	// ErrRepoNotInProject means the repo is not attached to the project.
 	ErrRepoNotInProject = errors.New("tasks: repo not in project")
-	// ErrNoRef means GitHub has no such branch, tag or commit.
+	// ErrNoRef means GitHub has no such branch or tag in the repo.
 	ErrNoRef = errors.New("tasks: no such ref")
 )
 
@@ -60,12 +61,20 @@ type Service struct {
 	vault    *secrets.Vault
 	ws       *workspaces.Service
 	projects *projects.Store
+
+	stopPolls chan struct{} // closed when the server shuts down
+	stopOnce  sync.Once
 }
 
 // New returns a Service. vault encrypts each task's preview key.
 func New(pool *pgxpool.Pool, vault *secrets.Vault, ws *workspaces.Service, store *projects.Store) *Service {
-	return &Service{pool: pool, vault: vault, ws: ws, projects: store}
+	return &Service{pool: pool, vault: vault, ws: ws, projects: store, stopPolls: make(chan struct{})}
 }
+
+// StopPolls answers every held runner poll at once and stops new ones from
+// waiting, so a shutdown is not held up by polls (up to PollWait) and they
+// end with a valid answer instead of a cut connection.
+func (s *Service) StopPolls() { s.stopOnce.Do(func() { close(s.stopPolls) }) }
 
 // ProjectRef names a task's project.
 type ProjectRef struct {
@@ -284,7 +293,7 @@ func (s *Service) Create(ctx context.Context, cur workspaces.Current, userID str
 	if err != nil {
 		return "", fmt.Errorf("tasks: github client: %w", err)
 	}
-	commit, err := gh.CommitSHA(ctx, repo, in.Ref)
+	commit, err := gh.RefCommit(ctx, repo, in.Ref)
 	if errors.Is(err, github.ErrNotFound) || errors.Is(err, github.ErrInvalid) {
 		return "", ErrNoRef
 	}
@@ -376,6 +385,21 @@ func truncate(s string, n int) string {
 	return string([]rune(s)[:n])
 }
 
+// lockGenerations makes generations commit in the order they are drawn: a
+// transaction that bumps generations takes this lock first (before any row
+// lock, so it cannot deadlock) and holds it to commit. A runner that has seen
+// generation N then never misses a change numbered below N that commits
+// later, so its held poll wakes for every change.
+//
+// ponytail: one lock for every workspace's deletes and approvals, which are
+// rare user actions; key it by workspace if they ever queue behind each other.
+func lockGenerations(ctx context.Context, tx pgx.Tx) error {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('shiplog.task_generation'))`); err != nil {
+		return fmt.Errorf("tasks: lock generations: %w", err)
+	}
+	return nil
+}
+
 // Delete asks for the task's preview to be removed. A task no runner ever
 // claimed is closed at once. Repeating it is harmless.
 func (s *Service) Delete(ctx context.Context, cur workspaces.Current, userID, id string) error {
@@ -384,6 +408,9 @@ func (s *Service) Delete(ctx context.Context, cur workspaces.Current, userID, id
 		return fmt.Errorf("tasks: begin: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	if err := lockGenerations(ctx, tx); err != nil {
+		return err
+	}
 	var createdBy *string
 	var desired, state string
 	err = tx.QueryRow(ctx,
@@ -419,21 +446,21 @@ func (s *Service) Delete(ctx context.Context, cur workspaces.Current, userID, id
 // Open returns a link that signs the caller in to a ready preview for
 // runnerapi.TicketTTL.
 func (s *Service) Open(ctx context.Context, cur workspaces.Current, userID, id string, now time.Time) (string, error) {
-	var state, host, keyEnc string
+	var state, desired, host, keyEnc string
 	var tmpl *string
 	err := s.pool.QueryRow(ctx,
-		`SELECT t.state, t.preview_host, t.preview_key_enc, r.preview_url FROM tasks t
+		`SELECT t.state, t.desired, t.preview_host, t.preview_key_enc, r.preview_url FROM tasks t
 		 LEFT JOIN projects p ON p.id = t.project_id
 		 LEFT JOIN runners r ON r.id = t.runner_id
 		 WHERE `+visibleTask+` AND t.id = $4`,
-		cur.ID, userID, cur.CanManage(), id).Scan(&state, &host, &keyEnc, &tmpl)
+		cur.ID, userID, cur.CanManage(), id).Scan(&state, &desired, &host, &keyEnc, &tmpl)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", ErrNotFound
 	}
 	if err != nil {
 		return "", fmt.Errorf("tasks: load for open: %w", err)
 	}
-	if state != runnerapi.StateReady || tmpl == nil || *tmpl == "" {
+	if state != runnerapi.StateReady || desired != runnerapi.DesiredRunning || tmpl == nil || *tmpl == "" {
 		return "", ErrNotReady
 	}
 	key, err := s.previewKey(keyEnc)
@@ -474,6 +501,9 @@ func (s *Service) Approve(ctx context.Context, cur workspaces.Current, userID, s
 		return fmt.Errorf("tasks: begin: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	if err := lockGenerations(ctx, tx); err != nil {
+		return err
+	}
 	var approvedBefore bool
 	err = tx.QueryRow(ctx,
 		`SELECT approved_at IS NOT NULL FROM preview_configs WHERE project_id = $1 AND sha256 = $2 FOR UPDATE`,

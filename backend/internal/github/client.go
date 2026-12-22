@@ -191,17 +191,53 @@ func (c *Client) Archive(ctx context.Context, repo, commit string) (io.ReadClose
 	return resp.Body, nil
 }
 
-// CommitSHA resolves ref (branch, tag or commit) of repo ("owner/name") to
-// its commit's 40-hex sha; ErrNotFound when there is no such ref.
-func (c *Client) CommitSHA(ctx context.Context, repo, ref string) (string, error) {
-	var cm Commit
-	if _, err := c.Get(ctx, "/repos/"+repo+"/commits/"+url.PathEscape(ref), "", &cm); err != nil {
+// RefCommit resolves a branch or tag of repo ("owner/name") to its commit's
+// 40-hex sha; ErrNotFound when the repo has no such branch or tag. A raw
+// commit sha is not accepted: GitHub serves commits of any fork of the repo
+// under the repo's own path, so only refs of the repo itself say that its
+// collaborators pushed the code.
+func (c *Client) RefCommit(ctx context.Context, repo, ref string) (string, error) {
+	segs := strings.Split(ref, "/")
+	for i, s := range segs {
+		segs[i] = url.PathEscape(s)
+	}
+	escaped := strings.Join(segs, "/")
+	var found struct {
+		Object gitObject `json:"object"`
+	}
+	_, err := c.Get(ctx, "/repos/"+repo+"/git/ref/heads/"+escaped, "", &found)
+	if errors.Is(err, ErrNotFound) {
+		_, err = c.Get(ctx, "/repos/"+repo+"/git/ref/tags/"+escaped, "", &found)
+	}
+	if err != nil {
 		return "", err
 	}
-	if len(cm.SHA) != 40 {
-		return "", fmt.Errorf("github: commit of %s@%s: unexpected sha %q", repo, ref, cm.SHA)
+	obj := found.Object
+	// An annotated tag points at a tag object; follow it (tags of tags too).
+	for range 4 {
+		if obj.Type != "tag" {
+			break
+		}
+		var tag struct {
+			Object gitObject `json:"object"`
+		}
+		if _, err := c.Get(ctx, "/repos/"+repo+"/git/tags/"+url.PathEscape(obj.SHA), "", &tag); err != nil {
+			return "", err
+		}
+		obj = tag.Object
 	}
-	return strings.ToLower(cm.SHA), nil
+	if obj.Type != "commit" {
+		return "", fmt.Errorf("%w: %s@%s is a %s, not a commit", ErrNotFound, repo, ref, obj.Type)
+	}
+	if len(obj.SHA) != 40 {
+		return "", fmt.Errorf("github: commit of %s@%s: unexpected sha %q", repo, ref, obj.SHA)
+	}
+	return strings.ToLower(obj.SHA), nil
+}
+
+type gitObject struct {
+	SHA  string `json:"sha"`
+	Type string `json:"type"`
 }
 
 // retryAfter decides whether a response is a rate limit or transient error

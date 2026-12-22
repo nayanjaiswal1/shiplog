@@ -32,7 +32,7 @@ See `008_tasks.sql`. Rules:
 - `tasks.number` is per workspace: `SELECT COALESCE(max(number),0)+1 ... FOR UPDATE` on the workspace row, inside the insert's transaction.
 - `preview_host` = `<number>-<project slug, cut to 30>-<10 random base32 lower-case letters>`. It must not be guessable.
 - `preview_key_enc` = 32 random bytes, base64, encrypted with the app's `secrets.Vault`.
-- Every change to `desired`, or a new approval for the project, does `generation = nextval('task_generation_seq'), updated_at = now()`. One sequence for all tasks, so a change to a task whose generation is below the runner's `since` still wakes its poll.
+- Every change to `desired`, or a new approval for the project, does `generation = nextval('task_generation_seq'), updated_at = now()`. One sequence for all tasks, so a change to a task whose generation is below the runner's `since` still wakes its poll. Every transaction that bumps generations first takes one advisory lock (`pg_advisory_xact_lock(hashtext('shiplog.task_generation'))`, before any row lock) and holds it to commit, so generations commit in the order they are drawn and a runner that has seen N never misses a change numbered below N.
 - A task whose project was deleted (`project_id` NULL) is visible to its creator and to owners and admins, so it can still be deleted.
 - Multi-table writes run in one transaction.
 
@@ -43,10 +43,10 @@ JSON field names are fixed. Lists return `{"items": [...], "next_cursor": ""}` w
 | Method, path | Who | Body / answer |
 |---|---|---|
 | `GET /api/tasks?cursor=` | member | `items`: `TaskSummary` |
-| `POST /api/tasks` | member | `{"project":"<slug>","repo":"owner/name","ref":"main","title":"..."}` → `201 TaskDetail`. `ref` is resolved to a commit with the workspace's GitHub client. `repo` must belong to the project. `title` defaults to `ref`. Header `Idempotency-Key` (≤100 chars): the same key from the same user in the same workspace within 24 h returns the first task. 409 if the workspace has no runner. |
+| `POST /api/tasks` | member | `{"project":"<slug>","repo":"owner/name","ref":"main","title":"..."}` → `201 TaskDetail`. `ref` must be a branch or tag of the repo (`git/ref/heads/<ref>`, then `git/ref/tags/<ref>`, annotated tags followed) and is resolved to its commit with the workspace's GitHub client. A raw commit sha is refused (422): GitHub serves fork-network commits under the repo's path, so code nobody with write access pushed could run. `repo` must belong to the project. `title` defaults to `ref`. Header `Idempotency-Key` (≤100 chars): the same key from the same user in the same workspace within 24 h returns the first task. 409 if the workspace has no runner. |
 | `GET /api/tasks/{id}` | member | `TaskDetail` |
 | `DELETE /api/tasks/{id}` | creator, or owner/admin | `204`. Sets `desired='deleted'`. If no runner ever claimed it (`runner_id IS NULL`), closes it at once. |
-| `POST /api/tasks/{id}/open` | member who can see it | `{"url":"<preview url>/__shiplog/open?t=<ticket>"}`. Only when `state='ready'`, else 409. |
+| `POST /api/tasks/{id}/open` | member who can see it | `{"url":"<preview url>/__shiplog/open?t=<ticket>"}`. Only when `state='ready'` and `desired='running'`, else 409. |
 | `POST /api/projects/{slug}/preview-config/{sha256}/approve` | owner/admin | `204`. Approves that body for the project and bumps `generation` of the project's tasks that are not closed. 404 if no runner reported that hash for the project; approving an approved hash is a 204 with no bump. |
 | `GET /api/runners` | member | `items`: `Runner` |
 | `POST /api/runners` | owner/admin | `{"name":"..."}` → `201 {"runner": Runner, "token": "slr_..."}`. The token is shown once and stored only as `authtoken.Hash`. `instance` is 8 random `[a-z0-9]`. |
@@ -79,10 +79,10 @@ Mounted outside the CSRF and session group, with its own rate limit (1200/min pe
 
 **`POST /api/runner/poll`** (`runnerapi.PollRequest` → `PollResponse`)
 
-1. Updates `last_seen_at`, `version`, `preview_url` and `max_tasks`. `preview_url` must be `http(s)://`, contain `{host}`, be at most 500 characters and have no user info, query or fragment; `max_tasks` must be 0..`runnerapi.MaxRunnerTasks` (100); `runner_version` at most 100 characters; otherwise 400.
+1. Updates `last_seen_at`, `version`, `preview_url` and `max_tasks`. `preview_url` must pass `runnerapi.CheckPreviewURL`: `http(s)://`, `{host}` exactly once and as the first label of the host (`https://{host}.preview.example.com`; the proxy routes by that label), at most 500 characters, no user info, query or fragment; `max_tasks` must be 0..`runnerapi.MaxRunnerTasks` (100); `runner_version` at most 100 characters; otherwise 400.
 2. Claims queued tasks of the runner's workspace while its open tasks are below `max_tasks`: `runner_id IS NULL AND state='queued' AND desired='running'`, oldest first, `FOR UPDATE SKIP LOCKED`.
 3. Closes at once tasks with `desired='deleted' AND runner_id IS NULL`.
-4. Answers with every task where `runner_id` = this runner and `state <> 'closed'`. If none has `generation > since` and nothing was claimed, it waits, checking every second, up to `PollWait` or until the request is cancelled, then answers anyway.
+4. Answers with every task where `runner_id` = this runner and `state <> 'closed'`. `since=0` is a runner's first poll and is answered at once; after it the runner always sends at least 1 (the smallest generation), so an idle runner's poll is held. If none has `generation > since` and nothing was claimed, it waits, checking every second, up to `PollWait` or until the request is cancelled or the server shuts down (`Service.StopPolls`, registered with `http.Server.RegisterOnShutdown`), then answers anyway. While it waits and the runner has room, queued work of its workspace is claimed and ends the wait.
 
 `preview_key` is decrypted for the answer. `approved_configs` lists the approved hashes of the task's project.
 
@@ -90,6 +90,7 @@ Mounted outside the CSRF and session group, with its own rate limit (1200/min pe
 
 - `state` must pass `ValidRunnerState`. Ignored (204) once the task is `closed`.
 - `closed` is accepted only when `desired='deleted'`. It sets `closed_at`.
+- Once `desired='deleted'`, reports other than `deleting` and `closed` are ignored (204): they come from a pass that began before the delete.
 - `config` is upserted into `preview_configs` (body ≤ 64 KiB, sha256 checked against the body) and sets `tasks.config_sha256`.
 - `events` (≤ `MaxEvents`, messages cut to 2000 bytes on a character boundary) are inserted. `config` of a task whose project was deleted is not stored.
 - One transaction.
@@ -113,12 +114,13 @@ Mounted outside the CSRF and session group, with its own rate limit (1200/min pe
 
 Disk per task is fixed at 10 GiB (`Limits.DiskMiB`, split evenly between services) and pods at 20; neither is a setting yet.
 | `SHIPLOG_DATA_DIR` | code cache; default `/var/lib/shiplog-runner` |
+| `SHIPLOG_CODE_CACHE_MIB` | default 3072, at least 1000; a download starts only while the archives plus 500 MiB per download in progress stay within it. Keep it below the data volume's size. A task that does not fit waits in `preparing` with the reason as detail. |
 | `SHIPLOG_PROXY_ADDR` | default `:8080`, preview traffic |
 | `SHIPLOG_CODE_ADDR` | default `:8081`, code downloads from task pods only |
 | `SHIPLOG_HEALTH_ADDR` | default `:8082`, `/livez` and `/readyz` |
 | `KUBECONFIG` | optional; in-cluster config otherwise |
 
-**Loop.** At start, one poll with `max_tasks=0, since=0` learns the runner's `instance` (only the API knows it); then the runtime is built for that instance and runs `Runtime.CheckIsolation`. If it fails, the runner keeps polling with `max_tasks=0` and reports the reason in its log and `/readyz`. Then it polls forever, with a backoff of 1 s doubling to 30 s on errors. It reconciles every task in each answer, plus a full pass every 60 s. Each task is handled by one goroutine at a time (keyed lock); several tasks run in parallel, up to 4.
+**Loop.** At start, one poll with `max_tasks=0, since=0` learns the runner's `instance` (only the API knows it); then the runtime is built for that instance and runs `Runtime.CheckIsolation`. If it fails, the runner keeps polling with `max_tasks=0`, reports the reason in its log and `/readyz`, and repeats the check after 1 minute, doubling to 5 minutes, until it passes; then it takes tasks. Then it polls forever, with a backoff of 1 s doubling to 30 s on errors. It reconciles every task in each answer, plus a full pass every 60 s. Each task is handled by one goroutine at a time (keyed lock); several tasks run in parallel, up to 4.
 
 **Reconciling one task:**
 
@@ -127,7 +129,9 @@ Disk per task is fixed at 10 GiB (`Limits.DiskMiB`, split evenly between service
 | `running` | 1. If `state` is `queued` or `preparing`: report `preparing`, download the code to `<data>/code/<task>.tar.gz` (skip if it exists and is complete), and find `.shiplog/preview.yml` inside (first path component stripped). Missing → `failed` "no .shiplog/preview.yml at <commit>". 2. Parse with `preview/config`. An error → `failed` with the line. 3. sha256 of the body not in `approved_configs` → `needs_approval` with `config`, then stop. 4. Build the `runtime.Spec` (values filled in), `Ensure`, report `starting`. 5. `Status`: all ready → `ready`. A problem → `failed` with it. Still starting past `ready_timeout` → `failed`. Otherwise check again in 5 s. |
 | `deleted` | report `deleting`; `Delete` until gone (check every 3 s); delete the code file; report `closed` |
 
-**Repair.** Every 5 minutes, `List(instance)`. A namespace whose task is in the latest poll answer is left alone. A namespace whose task is missing is logged as "unknown, not deleted" and exposed on `/readyz` details. The runner never deletes it.
+A pass that finds its task changed or dropped by a later poll answer (generation or desired differs) stops before `Ensure` and reports nothing more; a delete also cancels a code download in progress. After a restart the cache is empty: a task the API lists as `starting` or `ready` keeps retrying the download without failing (its pods still run); after 5 failures in a row its detail says why it cannot be opened yet. Image pulls the kubelet retries (`ErrImagePull`, `ImagePullBackOff`) are `Status.Waiting`, not problems: they fail the task only with `ready_timeout`.
+
+**Repair.** Every 5 minutes, `List(instance)`. A namespace whose task is in the latest poll answer is left alone, and so are namespaces being deleted and the isolation probe's. A namespace whose task is missing is logged as "unknown, not deleted" and exposed on `/readyz` details. The runner never deletes it.
 
 **Code server (`SHIPLOG_CODE_ADDR`).** `GET /code/<task id>/<Derive(key,"code")>` serves the cached tarball. Any other path, or a wrong secret, gets 404 (constant-time compare). Only task pods reach it (network rule). `CodeURL` = `http://<service>.<runner ns>.svc:<port>/code/<id>/<secret>`.
 
@@ -195,7 +199,8 @@ const Path = ".shiplog/preview.yml"
 
 **Kubernetes runtime (`preview/runtime/kubernetes`), objects per task, all labelled:**
 
-- **Namespace** `runtime.Namespace(...)`, labels plus `pod-security.kubernetes.io/enforce: restricted`.
+- **Namespace** `runtime.Namespace(...)`, labels plus `pod-security.kubernetes.io/enforce: restricted` and `pod-security.kubernetes.io/enforce-version: latest`.
+- **RoleBinding** `shiplog-runner-task`: ClusterRole `shiplog-runner-task` to ServiceAccount `shiplog-runner/shiplog-runner`, applied right after the namespace. The first namespaced write after it retries Forbidden for up to 10 s while RBAC catches up.
 - **ResourceQuota**: `limits.memory`, `limits.cpu`, `requests.*`, `pods: 20`, `services.loadbalancers: 0`, `services.nodeports: 0`, `persistentvolumeclaims: 0`.
 - **LimitRange** with container defaults.
 - **NetworkPolicy** `default`:
@@ -216,12 +221,14 @@ const Path = ".shiplog/preview.yml"
 **Install (`deploy/runner/`):**
 
 - Namespace `shiplog-runner`.
-- ServiceAccount; ClusterRole limited to the kinds above:
-  - namespaces: get, list, watch, create, patch, delete
+- ServiceAccount; ClusterRole `shiplog-runner`, bound cluster-wide, with no namespaced reads:
+  - namespaces: get, list, create, patch, delete
+  - rolebindings: create, patch; `bind` on ClusterRole `shiplog-runner-task` only
+- ClusterRole `shiplog-runner-task`, bound only inside task namespaces by the runtime's RoleBinding:
   - resourcequotas, limitranges, networkpolicies, services, deployments: get, list, create, patch, delete
   - pods: get, list, create, delete
-  - pods/log: get
-- **ValidatingAdmissionPolicy** with its binding. Requests from that ServiceAccount are refused unless the namespace (or, for Namespace objects, the name) starts with `sl-<instance>-`. The instance is read from ConfigMap `shiplog-runner/shiplog-runner-instance` (key `instance`), which the runner cannot change; without it every runner write is refused. The runner's namespaces must also carry Pod Security `restricted`, and its Services must be ClusterIP.
+- Roles in `default` and `kube-system`: `get` on Services `kubernetes` and `kube-dns` only.
+- **ValidatingAdmissionPolicy** with its binding. Requests from that ServiceAccount are refused unless the namespace (or, for Namespace objects, the name) starts with `sl-<instance>-`. The instance is read from ConfigMap `shiplog-runner/shiplog-runner-instance` (key `instance`), which the runner cannot change; without it every runner write is refused. The runner's namespaces must also carry Pod Security `restricted` (with no `enforce-version`, or `latest`), its Services must be ClusterIP without `externalIPs`, and its RoleBindings may only bind ClusterRole `shiplog-runner-task` to the runner's ServiceAccount.
 - The runner Deployment: non-root, read-only root filesystem, PVC or emptyDir for the data folder.
 - A Service with ports 8080 and 8081, and an example wildcard Ingress for 8080. A NetworkPolicy admits 8081 only from namespaces labelled `app.kubernetes.io/managed-by=shiplog-runner` (the runtime labels every task namespace so).
 - Settings: Secret `shiplog-runner` (`SHIPLOG_RUNNER_TOKEN`) and ConfigMap `shiplog-runner` (`SHIPLOG_URL`, `SHIPLOG_PREVIEW_URL`, optional limits); install with `kubectl apply -k deploy/runner`.

@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -140,7 +139,6 @@ func (s *Service) authenticate(ctx context.Context, token string) (caller, error
 // Limits on what a runner reports.
 const (
 	maxVersionLen = 100
-	maxPreviewURL = 500
 	maxDetail     = 2000
 	maxMessage    = 2000
 	maxConfigBody = 64 << 10
@@ -167,12 +165,8 @@ func validatePoll(req runnerapi.PollRequest) error {
 	if req.Since < 0 {
 		return badReport("since must not be negative")
 	}
-	if len(req.PreviewURL) > maxPreviewURL || !strings.Contains(req.PreviewURL, "{host}") {
-		return badReport("preview_url must contain {host} and be at most %d characters", maxPreviewURL)
-	}
-	u, err := url.Parse(strings.ReplaceAll(req.PreviewURL, "{host}", "host"))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return badReport("preview_url must be an http(s):// URL such as https://{host}.preview.example.com")
+	if err := runnerapi.CheckPreviewURL(req.PreviewURL); err != nil {
+		return badReport("%s", err.Error())
 	}
 	return nil
 }
@@ -185,7 +179,10 @@ var (
 
 // Poll records the runner's report, claims queued tasks up to its capacity
 // and returns all its open tasks, waiting up to pollWait for a change when
-// there is none newer than req.Since.
+// there is none newer than req.Since. Since 0 is a runner's first poll (it
+// has seen nothing yet) and is answered at once; after it a runner sends at
+// least 1, the smallest generation. Work queued while the poll waits is
+// claimed and wakes it.
 func (s *Service) Poll(ctx context.Context, c caller, req runnerapi.PollRequest) (runnerapi.PollResponse, error) {
 	claimed, err := s.claim(ctx, c, req)
 	if err != nil {
@@ -207,11 +204,33 @@ func (s *Service) Poll(ctx context.Context, c caller, req runnerapi.PollRequest)
 		select {
 		case <-ctx.Done():
 			return resp, nil
+		case <-s.stopPolls:
+			return resp, nil
 		case <-deadline.C:
 			return resp, nil
 		case <-tick.C:
 		}
+		if len(tasks) < req.MaxTasks {
+			if claimed, err = s.claimQueued(ctx, c, req); err != nil {
+				return runnerapi.PollResponse{}, err
+			}
+		}
 	}
+}
+
+// claimQueued claims only when the workspace has queued work, so a waiting
+// poll costs one read a second.
+func (s *Service) claimQueued(ctx context.Context, c caller, req runnerapi.PollRequest) (int, error) {
+	var queued bool
+	if err := s.pool.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM tasks WHERE workspace_id = $1 AND runner_id IS NULL AND state = 'queued' AND desired = 'running')`,
+		c.WorkspaceID).Scan(&queued); err != nil {
+		return 0, fmt.Errorf("tasks: queued check: %w", err)
+	}
+	if !queued {
+		return 0, nil
+	}
+	return s.claim(ctx, c, req)
 }
 
 // claim updates the runner's row and assigns it queued tasks, in one
@@ -358,6 +377,11 @@ func (s *Service) Report(ctx context.Context, c caller, taskID string, rep runne
 	}
 	if rep.State == runnerapi.StateClosed && desired != runnerapi.DesiredDeleted {
 		return ErrBadClose
+	}
+	// A pass that began before the delete may still report progress; the
+	// task only moves towards closed from here.
+	if desired == runnerapi.DesiredDeleted && rep.State != runnerapi.StateDeleting && rep.State != runnerapi.StateClosed {
+		return nil
 	}
 	cfgSHA := ""
 	// A task whose project was deleted has nowhere to keep its config; it can

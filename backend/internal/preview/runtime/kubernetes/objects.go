@@ -9,12 +9,14 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	appsv1ac "k8s.io/client-go/applyconfigurations/apps/v1"
 	corev1ac "k8s.io/client-go/applyconfigurations/core/v1"
 	metav1ac "k8s.io/client-go/applyconfigurations/meta/v1"
 	networkingv1ac "k8s.io/client-go/applyconfigurations/networking/v1"
+	rbacv1ac "k8s.io/client-go/applyconfigurations/rbac/v1"
 
 	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/runtime"
 )
@@ -25,8 +27,16 @@ const (
 	quotaName    = "limits"
 	limitsName   = "defaults"
 
-	labelPodSecurity = "pod-security.kubernetes.io/enforce"
-	labelNSName      = "kubernetes.io/metadata.name"
+	labelPodSecurity        = "pod-security.kubernetes.io/enforce"
+	labelPodSecurityVersion = "pod-security.kubernetes.io/enforce-version"
+
+	// taskRole is the ClusterRole (deploy/runner/rbac.yaml) holding the
+	// runner's rights inside a task namespace; each namespace binds it to
+	// runnerAccount with a RoleBinding of the same name, so the runner reads
+	// and writes nothing outside its own namespaces.
+	taskRole      = "shiplog-runner-task"
+	runnerAccount = "shiplog-runner"
+	labelNSName   = "kubernetes.io/metadata.name"
 
 	codeDir = "/code"
 	homeDir = "/home/sl"
@@ -114,7 +124,14 @@ func count(n int) resource.Quantity { return *resource.NewQuantity(int64(n), res
 func namespaceAC(name string, labels map[string]string) *corev1ac.NamespaceApplyConfiguration {
 	l := maps.Clone(labels)
 	l[labelPodSecurity] = "restricted"
+	l[labelPodSecurityVersion] = "latest"
 	return corev1ac.Namespace(name).WithLabels(l)
+}
+
+func roleBindingAC(ns string, labels map[string]string, runnerNS string) *rbacv1ac.RoleBindingApplyConfiguration {
+	return rbacv1ac.RoleBinding(taskRole, ns).WithLabels(labels).
+		WithRoleRef(rbacv1ac.RoleRef().WithAPIGroup(rbacv1.GroupName).WithKind("ClusterRole").WithName(taskRole)).
+		WithSubjects(rbacv1ac.Subject().WithKind(rbacv1.ServiceAccountKind).WithName(runnerAccount).WithNamespace(runnerNS))
 }
 
 func quotaAC(ns string, labels map[string]string, lim runtime.Limits) *corev1ac.ResourceQuotaApplyConfiguration {

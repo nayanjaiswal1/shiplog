@@ -35,6 +35,7 @@ type settings struct {
 	maxTasks                        int
 	taskMemoryMiB, taskCPUMilli     int
 	dataDir                         string
+	codeCacheMiB                    int
 	proxyAddr, codeAddr, healthAddr string
 	codePort                        int
 	kubeconfig                      string
@@ -52,6 +53,7 @@ func load() (settings, error) {
 		taskMemoryMiB: e.Int("SHIPLOG_TASK_MEMORY_MIB", 4096),
 		taskCPUMilli:  e.Int("SHIPLOG_TASK_CPU_MILLI", 4000),
 		dataDir:       e.String("SHIPLOG_DATA_DIR", "/var/lib/shiplog-runner"),
+		codeCacheMiB:  e.Int("SHIPLOG_CODE_CACHE_MIB", 3072),
 		proxyAddr:     e.String("SHIPLOG_PROXY_ADDR", ":8080"),
 		codeAddr:      e.String("SHIPLOG_CODE_ADDR", ":8081"),
 		healthAddr:    e.String("SHIPLOG_HEALTH_ADDR", ":8082"),
@@ -63,8 +65,10 @@ func load() (settings, error) {
 	if s.token != "" && (!strings.HasPrefix(s.token, runnerapi.TokenPrefix) || len(s.token) < len(runnerapi.TokenPrefix)+16) {
 		e.Fail("SHIPLOG_RUNNER_TOKEN: not a runner token (it starts with %q)", runnerapi.TokenPrefix)
 	}
-	if s.previewURL != "" && (!httpURL(strings.ReplaceAll(s.previewURL, "{host}", "x")) || !strings.Contains(s.previewURL, "{host}")) {
-		e.Fail("SHIPLOG_PREVIEW_URL: want an http(s) URL with {host}, like https://{host}.preview.example.com")
+	if s.previewURL != "" {
+		if err := runnerapi.CheckPreviewURL(s.previewURL); err != nil {
+			e.Fail("SHIPLOG_PREVIEW_URL: %v", err)
+		}
 	}
 	for k, v := range map[string]string{"SHIPLOG_RUNNER_NAMESPACE": s.namespace, "SHIPLOG_RUNNER_SERVICE": s.service} {
 		if v != "" && len(validation.IsDNS1123Label(v)) > 0 {
@@ -76,6 +80,9 @@ func load() (settings, error) {
 	}
 	if s.taskMemoryMiB < 256 {
 		e.Fail("SHIPLOG_TASK_MEMORY_MIB: want at least 256, got %d", s.taskMemoryMiB)
+	}
+	if minCache := 2 * runner.MaxCode >> 20; s.codeCacheMiB < minCache {
+		e.Fail("SHIPLOG_CODE_CACHE_MIB: want at least %d (two archives), got %d", minCache, s.codeCacheMiB)
 	}
 	if s.taskCPUMilli < 100 {
 		e.Fail("SHIPLOG_TASK_CPU_MILLI: want at least 100, got %d", s.taskCPUMilli)
@@ -137,6 +144,7 @@ func run() error {
 		TaskMemoryMiB: s.taskMemoryMiB,
 		TaskCPUMilli:  s.taskCPUMilli,
 		DataDir:       s.dataDir,
+		CodeCacheMiB:  s.codeCacheMiB,
 		CodeBase:      fmt.Sprintf("http://%s.%s.svc:%d", s.service, s.namespace, s.codePort),
 	})
 	if err != nil {

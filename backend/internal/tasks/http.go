@@ -33,7 +33,7 @@ var errSpecs = map[error]httputil.ErrSpec{
 	ErrOpenTasks:           {Status: http.StatusConflict, Message: "This runner still has open tasks. Delete them first."},
 	ErrNoProject:           {Status: http.StatusUnprocessableEntity, Fields: map[string]string{"project": "No such project."}},
 	ErrRepoNotInProject:    {Status: http.StatusUnprocessableEntity, Fields: map[string]string{"repo": "This repo is not part of the project."}},
-	ErrNoRef:               {Status: http.StatusUnprocessableEntity, Fields: map[string]string{"ref": "No such branch, tag or commit on GitHub."}},
+	ErrNoRef:               {Status: http.StatusUnprocessableEntity, Fields: map[string]string{"ref": "No such branch or tag on GitHub."}},
 	github.ErrUnauthorized: {Status: http.StatusUnauthorized, Message: "GitHub rejected your token. Sign in again."},
 	github.ErrForbidden:    {Status: http.StatusForbidden, Message: "shiplog cannot read this repo on GitHub."},
 }
@@ -97,7 +97,7 @@ type createRequest struct {
 	Title   string `json:"title"`
 }
 
-// validRef is a git ref name or commit: no spaces, control characters or
+// validRef is a git branch or tag name: no spaces, control characters or
 // the characters git forbids, no "..", not starting with "-" or "/".
 func validRef(s string) bool {
 	if s == "" || len(s) > 255 || strings.Contains(s, "..") || strings.Contains(s, "@{") ||
@@ -130,7 +130,7 @@ func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) {
 		fields["repo"] = "Choose a repo as owner/name."
 	}
 	if !validRef(in.Ref) {
-		fields["ref"] = "Enter a branch, tag or commit."
+		fields["ref"] = "Enter a branch or tag."
 	}
 	if utf8.RuneCountInString(in.Title) > 200 || !utf8.ValidString(in.Title) {
 		fields["title"] = "Use at most 200 characters."

@@ -20,7 +20,7 @@ const schema = z.object({
   ref: z
     .string()
     .trim()
-    .min(1, "Write a branch, tag or commit.")
+    .min(1, "Write a branch or tag.")
     .max(255, "Keep it under 255 characters.")
     .regex(/^[^\s~^:?*[\\]+$/, "A branch name has no spaces or ~ ^ : ? * [ \\."),
   title: z.string().trim().max(200, "Keep it under 200 characters."),
@@ -172,7 +172,7 @@ export function StartPreview({ projects, moreProjects }: { projects: ProjectSumm
                 </select>
               )}
             </Field>
-            <Field id="sp-ref" label="Branch" hint="A branch, tag or commit. Defaults to the repo's default branch." error={errors.ref?.message}>
+            <Field id="sp-ref" label="Branch" hint="A branch or tag. Defaults to the repo's default branch." error={errors.ref?.message}>
               {(a) => <Input {...a} {...form.register("ref")} placeholder="main…" autoComplete="off" autoCapitalize="none" spellCheck={false} className="font-mono" />}
             </Field>
             <Field id="sp-title" label="Title" hint="Optional. Defaults to the branch." error={errors.title?.message}>

@@ -55,7 +55,11 @@ type Status struct {
 	Exists   bool // namespace exists and is not being deleted
 	Deleting bool
 	Ready    map[string]bool // by service name
-	Problems []string        // e.g. "web: CrashLoopBackOff: exit 1"
+	Problems []string        // e.g. "web: CrashLoopBackOff: exit 1"; the task fails at once
+	// Waiting are states the cluster retries by itself, such as an image pull
+	// a registry refused once ("web: ImagePullBackOff: node:22"); they matter
+	// only when a service is still not ready after its ready_timeout.
+	Waiting []string
 }
 
 // Found is a namespace with this runner's labels, used by the repair loop.
@@ -83,6 +87,10 @@ type Runtime interface {
 	// runner refuses tasks when it fails.
 	CheckIsolation(ctx context.Context) error
 }
+
+// ProbeTask is the task label of the isolation probe's namespace
+// ("sl-<instance>-probe"); it is never a real task.
+const ProbeTask = "probe"
 
 // Namespace is the task's namespace name: "sl-<instance>-<task id without
 // dashes>" (at most 44 characters).

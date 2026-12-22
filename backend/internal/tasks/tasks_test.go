@@ -46,8 +46,8 @@ func fakeGitHub(t *testing.T) *httptest.Server {
 		switch {
 		case r.URL.Path == "/user":
 			_ = json.NewEncoder(w).Encode(map[string]any{"id": people[who], "login": who})
-		case r.URL.Path == "/repos/acme/app/commits/main":
-			_ = json.NewEncoder(w).Encode(map[string]any{"sha": mainSHA})
+		case r.URL.Path == "/repos/acme/app/git/ref/heads/main":
+			_ = json.NewEncoder(w).Encode(map[string]any{"object": map[string]any{"sha": mainSHA, "type": "commit"}})
 		case r.URL.Path == "/repos/acme/app/tarball/"+mainSHA:
 			if who == "" {
 				w.WriteHeader(http.StatusUnauthorized)
@@ -419,6 +419,16 @@ func TestRunnerReports(t *testing.T) {
 	if got := e.poll(t, a, 1); len(got.Tasks) != 1 || got.Tasks[0].Desired != "deleted" || got.Tasks[0].State != "ready" {
 		t.Fatalf("after delete: %+v", got.Tasks)
 	}
+	if _, err := e.s.Open(e.ctx, e.owner, e.alice, id, time.Now()); !errors.Is(err, ErrNotReady) {
+		t.Fatalf("open of a deleted task: %v", err)
+	}
+	// A pass that began before the delete reports progress: ignored.
+	if err := e.s.Report(e.ctx, a, id, runnerapi.StateReport{State: "starting", Events: []runnerapi.Event{{Level: "info", Message: "late"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.poll(t, a, 1); got.Tasks[0].State != "ready" {
+		t.Fatalf("stale report applied to a deleted task: %+v", got.Tasks[0])
+	}
 	if err := e.s.Report(e.ctx, a, id, runnerapi.StateReport{State: "closed"}); err != nil {
 		t.Fatal(err)
 	}
@@ -538,6 +548,47 @@ func TestPollWakesForOlderTask(t *testing.T) {
 	}
 }
 
+// A runner with no tasks must not be answered at once (it would poll in a
+// tight loop), except on its first poll; new work wakes its held poll.
+func TestPollIdleRunnerWaitsUntilWork(t *testing.T) {
+	e := setup(t)
+	defer func(w, every time.Duration) { pollWait, pollEvery = w, every }(pollWait, pollEvery)
+	pollWait, pollEvery = 2*time.Second, 20*time.Millisecond
+	a, _ := e.runner(t, e.owner, "a")
+	req := runnerapi.PollRequest{PreviewURL: "http://{host}.localhost:8080", MaxTasks: 1}
+	timed := func(since int64) (runnerapi.PollResponse, time.Duration) {
+		t.Helper()
+		req.Since = since
+		start := time.Now()
+		resp, err := e.s.Poll(e.ctx, a, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp, time.Since(start)
+	}
+	if _, took := timed(0); took >= pollWait {
+		t.Fatalf("first poll waited %v", took)
+	}
+	if resp, took := timed(1); took < pollWait || len(resp.Tasks) != 0 {
+		t.Fatalf("idle poll answered after %v with %+v", took, resp.Tasks)
+	}
+	go func() {
+		time.Sleep(80 * time.Millisecond)
+		e.create(t, e.owner, e.alice, "")
+	}()
+	if resp, took := timed(1); took >= pollWait || len(resp.Tasks) != 1 {
+		t.Fatalf("new task not claimed by the held poll: %v %+v", took, resp.Tasks)
+	}
+	// A server shutdown answers held polls at once.
+	go func() {
+		time.Sleep(80 * time.Millisecond)
+		e.s.StopPolls()
+	}()
+	if resp, took := timed(generation(t, e, e.poll(t, a, 1).Tasks[0].ID)); took >= pollWait || len(resp.Tasks) != 1 {
+		t.Fatalf("held poll not answered at shutdown: %v %+v", took, resp.Tasks)
+	}
+}
+
 func TestDeleteRunner(t *testing.T) {
 	e := setup(t)
 	a, _ := e.runner(t, e.owner, "a")
@@ -612,6 +663,8 @@ func TestRunnerHTTP(t *testing.T) {
 		"new runner":       {"POST", runnerapi.PathPoll, tokenA, "2", poll, 426, "update shiplog"},
 		"no host":          {"POST", runnerapi.PathPoll, tokenA, "1", `{"preview_url":"https://p.example.com"}`, 400, "{host}"},
 		"bad scheme":       {"POST", runnerapi.PathPoll, tokenA, "1", `{"preview_url":"ftp://{host}.x"}`, 400, "http"},
+		"host in path":     {"POST", runnerapi.PathPoll, tokenA, "1", `{"preview_url":"https://p.example.com/{host}"}`, 400, "{host}."},
+		"host not first":   {"POST", runnerapi.PathPoll, tokenA, "1", `{"preview_url":"https://app.{host}.example.com"}`, 400, "{host}."},
 		"unknown field":    {"POST", runnerapi.PathPoll, tokenA, "1", `{"preview_url":"https://{host}.x","extra":1}`, 400, "extra"},
 		"poll":             {"POST", runnerapi.PathPoll, tokenA, "1", poll, 200, `"preview_host"`},
 		"other's state":    {"POST", state, tokenB, "1", `{"state":"preparing"}`, 404, ""},

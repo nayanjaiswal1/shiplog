@@ -9,13 +9,14 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/runtime"
 )
 
 const (
 	isolationTimeout = 90 * time.Second
 	cleanupTimeout   = 30 * time.Second
 	isolationPoll    = time.Second
-	probeTask        = "probe"
 )
 
 // CheckIsolation creates "sl-<instance>-probe" with the task network
@@ -33,7 +34,7 @@ func (r *Runtime) CheckIsolation(ctx context.Context) (err error) {
 	if err != nil {
 		return fmt.Errorf("isolation check: %w", err)
 	}
-	ns := "sl-" + r.set.Instance + "-" + probeTask
+	ns := "sl-" + r.set.Instance + "-" + runtime.ProbeTask
 	// A probe namespace left by a killed runner must be gone first.
 	if err := r.waitGone(ctx, ns); err != nil {
 		return fmt.Errorf("isolation check: old probe namespace: %w", err)
@@ -46,11 +47,17 @@ func (r *Runtime) CheckIsolation(ctx context.Context) (err error) {
 		}
 	}()
 
-	base := labelsFor(r.set.Instance, probeTask)
+	base := labelsFor(r.set.Instance, runtime.ProbeTask)
 	if _, err := r.c.CoreV1().Namespaces().Apply(ctx, namespaceAC(ns, base), applyOpts()); err != nil {
 		return fmt.Errorf("isolation check: apply namespace: %w", err)
 	}
-	if _, err := r.c.NetworkingV1().NetworkPolicies(ns).Apply(ctx, networkPolicyAC(ns, base, r.set), applyOpts()); err != nil {
+	if err := r.bind(ctx, ns, base); err != nil {
+		return fmt.Errorf("isolation check: %w", err)
+	}
+	if err := untilBound(ctx, func() error {
+		_, err := r.c.NetworkingV1().NetworkPolicies(ns).Apply(ctx, networkPolicyAC(ns, base, r.set), applyOpts())
+		return err
+	}); err != nil {
 		return fmt.Errorf("isolation check: apply network policy: %w", err)
 	}
 	pod, err := toPod(probePodAC(ns, base, r.set.HelperImage, api, dns))

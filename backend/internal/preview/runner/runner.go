@@ -37,6 +37,8 @@ const (
 	retryAfter     = 15 * time.Second // after a passing error (API, cluster)
 	maxFailures    = 5                // passing errors in a row before the task fails
 	isolationLimit = 2 * time.Minute
+	isolationRetry = time.Minute     // first re-check after a failed isolation check
+	isolationMax   = 5 * time.Minute // longest wait between re-checks
 	maxDetail      = 2000
 	// Namespace limits not configurable in 1a.
 	taskPods    = 20
@@ -55,6 +57,9 @@ type Options struct {
 	TaskMemoryMiB int
 	TaskCPUMilli  int
 	DataDir       string
+	// CodeCacheMiB bounds the code archives kept under DataDir; keep it below
+	// the data volume's size.
+	CodeCacheMiB int
 	// CodeBase is how task pods reach the code server,
 	// "http://<service>.<runner namespace>.svc:<port>".
 	CodeBase string
@@ -78,6 +83,7 @@ type taskState struct {
 	host          string // preview host with a route in the proxy
 	failures      int
 	timerSet      bool
+	stopFetch     context.CancelFunc // ends a running code download (under mu)
 }
 
 // Runner reconciles this runner's tasks.
@@ -89,7 +95,7 @@ type Runner struct {
 	wg    sync.WaitGroup
 
 	// Test hooks; production uses the constants above.
-	startRecheck, deleteRecheck, retryAfter time.Duration
+	startRecheck, deleteRecheck, retryAfter, isolationRetry time.Duration
 
 	mu        sync.Mutex
 	rt        runtime.Runtime
@@ -100,6 +106,7 @@ type Runner struct {
 	dirty     map[string]bool
 	isolation error // nil once CheckIsolation passed
 	checked   bool  // CheckIsolation has run
+	seen      int64 // largest generation in any poll answer
 	polled    bool
 	pollErr   string
 	unknown   []string
@@ -107,7 +114,7 @@ type Runner struct {
 
 // New prepares a runner; Run starts it.
 func New(opt Options) (*Runner, error) {
-	c, err := newCache(opt.DataDir)
+	c, err := newCache(opt.DataDir, int64(opt.CodeCacheMiB)<<20)
 	if err != nil {
 		return nil, err
 	}
@@ -116,7 +123,7 @@ func New(opt Options) (*Runner, error) {
 	}
 	return &Runner{
 		opt: opt, log: opt.Log, cache: c, sem: make(chan struct{}, concurrency),
-		startRecheck: startRecheck, deleteRecheck: deleteRecheck, retryAfter: retryAfter,
+		startRecheck: startRecheck, deleteRecheck: deleteRecheck, retryAfter: retryAfter, isolationRetry: isolationRetry,
 		latest: map[string]task{}, states: map[string]*taskState{},
 		running: map[string]bool{}, dirty: map[string]bool{},
 	}, nil
@@ -139,14 +146,9 @@ func (r *Runner) Run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("runtime: %w", err)
 	}
-	ictx, cancel := context.WithTimeout(ctx, isolationLimit)
-	iso := rt.CheckIsolation(ictx)
-	cancel()
+	iso := r.checkIsolation(ctx, rt)
 	if ctx.Err() != nil {
 		return nil
-	}
-	if iso != nil {
-		r.log.Error("network isolation is not enforced; taking no tasks", "error", iso)
 	}
 	r.mu.Lock()
 	r.rt, r.instance, r.isolation, r.checked = rt, first.Instance, iso, true
@@ -156,6 +158,10 @@ func (r *Runner) Run(ctx context.Context) error {
 	r.wg.Add(2)
 	go r.every(ctx, fullPass, false, r.kickAll)
 	go r.every(ctx, repairEvery, true, r.repair)
+	if iso != nil {
+		r.wg.Add(1)
+		go r.recheckIsolation(ctx, rt)
+	}
 
 	for ctx.Err() == nil {
 		resp, err := r.pollRetry(ctx, runnerapi.PollRequest{
@@ -171,6 +177,43 @@ func (r *Runner) Run(ctx context.Context) error {
 		r.handle(ctx, resp)
 	}
 	return nil
+}
+
+func (r *Runner) checkIsolation(ctx context.Context, rt runtime.Runtime) error {
+	ictx, cancel := context.WithTimeout(ctx, isolationLimit)
+	defer cancel()
+	err := rt.CheckIsolation(ictx)
+	if err != nil && ctx.Err() == nil {
+		r.log.Error("network isolation is not enforced; taking no tasks until a re-check passes", "error", err)
+	}
+	return err
+}
+
+// recheckIsolation repeats a failed isolation check (a slow image pull or an
+// API blip fails it too) with a growing pause, until it passes.
+func (r *Runner) recheckIsolation(ctx context.Context, rt runtime.Runtime) {
+	defer r.wg.Done()
+	wait := r.isolationRetry
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+		err := r.checkIsolation(ctx, rt)
+		if ctx.Err() != nil {
+			return
+		}
+		r.mu.Lock()
+		r.isolation = err
+		r.mu.Unlock()
+		if err == nil {
+			r.log.Info("network isolation is enforced; taking tasks")
+			r.kickAll(ctx)
+			return
+		}
+		wait = min(wait*2, isolationMax)
+	}
 }
 
 // pollRetry polls until it succeeds, backing off 1 s doubling to 30 s.
@@ -230,16 +273,23 @@ func (r *Runner) maxTasks() int {
 	return r.opt.MaxTasks
 }
 
-// since is the largest generation seen, so the API holds the poll until
-// something newer exists.
+// since is the largest generation ever seen, so the API holds the poll until
+// something newer exists. It is at least 1 (the smallest generation): the
+// API answers since 0, a runner's first poll, at once, so a runner without
+// tasks would otherwise poll in a tight loop.
 func (r *Runner) since() int64 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	var g int64
-	for _, t := range r.latest {
-		g = max(g, t.Generation)
-	}
-	return g
+	return max(r.seen, 1)
+}
+
+// stale reports whether a later poll answer changed or dropped the task
+// since this pass read it; the pass then stops and the next one takes over.
+func (r *Runner) stale(t task) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cur, ok := r.latest[t.ID]
+	return !ok || cur.Generation != t.Generation || cur.Desired != t.Desired
 }
 
 var commitRe = regexp.MustCompile(`^[0-9a-f]{40}$`)
@@ -283,12 +333,19 @@ func (r *Runner) handle(ctx context.Context, resp runnerapi.PollResponse) {
 	}
 	r.mu.Lock()
 	for id, ts := range r.states {
-		if _, ok := next[id]; !ok {
+		nt, ok := next[id]
+		if (!ok || nt.Desired == runnerapi.DesiredDeleted) && ts.stopFetch != nil {
+			ts.stopFetch() // no use finishing a download nobody wants
+		}
+		if !ok {
 			if ts.host != "" {
 				r.opt.Routes.Remove(ts.host)
 			}
 			delete(r.states, id)
 		}
+	}
+	for _, t := range next {
+		r.seen = max(r.seen, t.Generation)
 	}
 	for id, t := range next {
 		if _, ok := r.states[id]; !ok {
@@ -410,20 +467,41 @@ func (r *Runner) reconcile(ctx context.Context, t task, ts *taskState) {
 	}
 
 	// 1. Code and preview.yml.
-	if ts.state == runnerapi.StateQueued || ts.state == runnerapi.StatePreparing {
+	if ts.state == runnerapi.StateQueued {
 		if !r.setState(ctx, t, ts, runnerapi.StatePreparing, "", "Fetching the code at "+t.Commit[:12], nil) {
 			r.after(ctx, r.retryAfter, t.ID, ts)
 			return
 		}
 	}
 	if ts.body == nil {
-		path, err := r.cache.fetch(ctx, t.ID, r.opt.API.Code)
-		if err != nil {
-			if isPermanent(err) {
-				r.fail(ctx, t, ts, err.Error())
-			} else {
-				r.passing(ctx, t, ts, err)
-			}
+		fctx, stop := context.WithCancel(ctx)
+		r.mu.Lock()
+		ts.stopFetch = stop
+		r.mu.Unlock()
+		path, err := r.cache.fetch(fctx, t.ID, r.opt.API.Code)
+		r.mu.Lock()
+		ts.stopFetch = nil
+		r.mu.Unlock()
+		stop()
+		switch {
+		case err == nil:
+		case r.stale(t):
+			return
+		case ts.state == runnerapi.StateStarting || ts.state == runnerapi.StateReady:
+			// Running before this runner (re)started lost its cache: the
+			// pods still serve, so keep retrying instead of failing it.
+			r.refetch(ctx, t, ts, err)
+			return
+		case errors.Is(err, errCacheFull):
+			// Not the task's fault; it waits, queued, until room frees up.
+			r.setState(ctx, t, ts, runnerapi.StatePreparing, cut(err.Error()), "", nil)
+			r.after(ctx, r.retryAfter, t.ID, ts)
+			return
+		case isPermanent(err):
+			r.fail(ctx, t, ts, err.Error())
+			return
+		default:
+			r.passing(ctx, t, ts, err)
 			return
 		}
 		body, err := readConfigFile(path)
@@ -467,6 +545,9 @@ func (r *Runner) reconcile(ctx context.Context, t task, ts *taskState) {
 		return
 	}
 	if ts.ensuredGen != t.Generation {
+		if r.stale(t) {
+			return // deleted or changed meanwhile: create nothing for it
+		}
 		if err := rt.Ensure(ctx, spec); err != nil {
 			r.passing(ctx, t, ts, fmt.Errorf("create the preview: %w", err))
 			return
@@ -511,7 +592,7 @@ func (r *Runner) reconcile(ctx context.Context, t task, ts *taskState) {
 	}
 	switch {
 	case len(late) > 0:
-		r.fail(ctx, t, ts, strings.Join(late, "; "))
+		r.fail(ctx, t, ts, strings.Join(append(late, st.Waiting...), "; "))
 	case waiting:
 		r.after(ctx, r.startRecheck, t.ID, ts)
 	case !r.setState(ctx, t, ts, runnerapi.StateReady, "", "Preview is ready", nil):
@@ -568,6 +649,21 @@ func (r *Runner) fail(ctx context.Context, t task, ts *taskState, detail string)
 	}
 }
 
+// refetch retries the code download of a task that was already running,
+// without failing it; after maxFailures in a row its detail says why the
+// preview cannot be opened yet.
+func (r *Runner) refetch(ctx context.Context, t task, ts *taskState, err error) {
+	if ctx.Err() != nil {
+		return
+	}
+	ts.failures++
+	r.log.Warn("download code of a running preview", "task", t.ID, "attempt", ts.failures, "error", err)
+	if ts.failures >= maxFailures {
+		r.setState(ctx, t, ts, ts.state, cut("The runner restarted and cannot download the code again yet: "+err.Error()), "", nil)
+	}
+	r.after(ctx, r.retryAfter, t.ID, ts)
+}
+
 // passing handles an error that may go away (API or cluster down): retry,
 // and fail the task after maxFailures in a row.
 func (r *Runner) passing(ctx context.Context, t task, ts *taskState, err error) {
@@ -588,6 +684,9 @@ func (r *Runner) passing(ctx context.Context, t task, ts *taskState, err error) 
 func (r *Runner) setState(ctx context.Context, t task, ts *taskState, state, detail, msg string, cfg *runnerapi.Config) bool {
 	if ts.state == state && ts.detail == detail && cfg == nil {
 		return true
+	}
+	if t.Desired == runnerapi.DesiredRunning && r.stale(t) {
+		return false // a pass that began before a delete reports nothing more
 	}
 	level := "info"
 	switch state {
@@ -682,6 +781,11 @@ func (r *Runner) repair(ctx context.Context) {
 	defer r.mu.Unlock()
 	unknown := []string{}
 	for _, f := range found {
+		// Namespaces being deleted (closed tasks, the isolation probe) are
+		// on their way out, not leaks.
+		if f.Deleting || f.TaskID == runtime.ProbeTask {
+			continue
+		}
 		if _, ok := r.latest[f.TaskID]; !ok {
 			unknown = append(unknown, f.Namespace)
 			r.log.Warn("namespace unknown, not deleted", "namespace", f.Namespace, "task", f.TaskID)

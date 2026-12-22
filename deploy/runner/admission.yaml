@@ -1,9 +1,11 @@
 # Kubernetes itself, not the runner's code, keeps the runner inside its own namespaces.
 # Every write by the runner's ServiceAccount is refused unless its namespace (for a
 # Namespace object: its name) starts with "sl-<instance>-". On top of that, the runner's
-# namespaces must enforce Pod Security "restricted" (so a runner bug or a stolen token cannot
-# start a privileged pod) and its Services must be ClusterIP (previews are reached only
-# through the runner's proxy, which checks the ticket).
+# namespaces must enforce Pod Security "restricted" at the latest version (so a runner bug or a
+# stolen token cannot start a privileged pod, nor pin an old, weaker "restricted"), its Services
+# must be ClusterIP without externalIPs (previews are reached only through the runner's proxy,
+# which checks the ticket; externalIPs would let one capture cluster traffic to any IP), and its
+# RoleBindings may only give the runner itself the shiplog-runner-task role.
 #
 # <instance> comes from the ConfigMap shiplog-runner-instance in namespace shiplog-runner
 # (key "instance", shown on the runner in the dashboard). The runner cannot edit it: it has
@@ -44,12 +46,23 @@ spec:
     - expression: >-
         !variables.isNamespace || request.subResource != '' || object == null ||
         (has(object.metadata.labels) && 'pod-security.kubernetes.io/enforce' in object.metadata.labels &&
-        object.metadata.labels['pod-security.kubernetes.io/enforce'] == 'restricted')
-      message: shiplog-runner namespaces must carry pod-security.kubernetes.io/enforce=restricted
+        object.metadata.labels['pod-security.kubernetes.io/enforce'] == 'restricted' &&
+        (!('pod-security.kubernetes.io/enforce-version' in object.metadata.labels) ||
+        object.metadata.labels['pod-security.kubernetes.io/enforce-version'] == 'latest'))
+      message: shiplog-runner namespaces must carry pod-security.kubernetes.io/enforce=restricted, at enforce-version latest
     - expression: >-
         request.resource.group != '' || request.resource.resource != 'services' || object == null ||
-        !has(object.spec.type) || object.spec.type == 'ClusterIP'
-      message: shiplog-runner may only create ClusterIP Services
+        ((!has(object.spec.type) || object.spec.type == 'ClusterIP') &&
+        (!has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0))
+      message: shiplog-runner may only create ClusterIP Services without externalIPs
+    # The runner binds its task role in each task namespace (rbac.yaml); nothing else.
+    - expression: >-
+        request.resource.group != 'rbac.authorization.k8s.io' || request.resource.resource != 'rolebindings' || object == null ||
+        (object.roleRef.kind == 'ClusterRole' && object.roleRef.name == 'shiplog-runner-task' &&
+        has(object.subjects) && size(object.subjects) == 1 && object.subjects[0].kind == 'ServiceAccount' &&
+        object.subjects[0].name == 'shiplog-runner' && has(object.subjects[0].__namespace__) &&
+        object.subjects[0].__namespace__ == 'shiplog-runner')
+      message: shiplog-runner RoleBindings may only bind ClusterRole shiplog-runner-task to the runner's ServiceAccount
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

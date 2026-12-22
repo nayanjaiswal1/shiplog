@@ -67,8 +67,10 @@ spec:
             - { name: data, mountPath: /var/lib/shiplog-runner }
             - { name: tmp, mountPath: /tmp }
       volumes:
-        # ponytail: emptyDir code cache; a restart re-downloads code from the API. Use a PVC
-        # if restarts become frequent. 5 tasks x the API's 500 MiB cap fits in the limit.
+        # ponytail: emptyDir code cache; a restart re-downloads code from the API (running
+        # previews keep serving meanwhile). Use a PVC if restarts become frequent. The runner
+        # keeps the cache within SHIPLOG_CODE_CACHE_MIB (default 3072, 6 archives at the API's
+        # 500 MiB cap), below this limit: going over it would evict the pod. Raise both together.
         - name: data
           emptyDir: { sizeLimit: 4Gi }
         - name: tmp

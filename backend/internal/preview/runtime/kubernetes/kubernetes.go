@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -236,8 +237,15 @@ func (r *Runtime) Ensure(ctx context.Context, s runtime.Spec) error {
 	if ns.DeletionTimestamp != nil {
 		return fmt.Errorf("ensure %s: namespace is being deleted", s.Namespace)
 	}
-	// Limits and network rules come before any pod.
-	if _, err := cv1.ResourceQuotas(s.Namespace).Apply(ctx, quotaAC(s.Namespace, base, lim), applyOpts()); err != nil {
+	if err := r.bind(ctx, s.Namespace, base); err != nil {
+		return fmt.Errorf("ensure %s: %w", s.Namespace, err)
+	}
+	// Limits and network rules come before any pod. The first namespaced
+	// write waits for the RoleBinding to reach the authorizer.
+	if err := untilBound(ctx, func() error {
+		_, err := cv1.ResourceQuotas(s.Namespace).Apply(ctx, quotaAC(s.Namespace, base, lim), applyOpts())
+		return err
+	}); err != nil {
 		return fmt.Errorf("ensure %s: apply quota: %w", s.Namespace, err)
 	}
 	if _, err := cv1.LimitRanges(s.Namespace).Apply(ctx, limitRangeAC(s.Namespace, base), applyOpts()); err != nil {
@@ -260,6 +268,34 @@ func (r *Runtime) Ensure(ctx context.Context, s runtime.Spec) error {
 		}
 	}
 	return r.prune(ctx, s, want)
+}
+
+// bind gives the runner its task rights in ns (see taskRole).
+func (r *Runtime) bind(ctx context.Context, ns string, labels map[string]string) error {
+	if _, err := r.c.RbacV1().RoleBindings(ns).Apply(ctx, roleBindingAC(ns, labels, r.set.RunnerNamespace), applyOpts()); err != nil {
+		return fmt.Errorf("apply role binding: %w", err)
+	}
+	return nil
+}
+
+// bindWait bounds how long a new RoleBinding may take to authorize.
+var bindWait = 10 * time.Second
+
+// untilBound runs f until it is not refused as Forbidden, for up to
+// bindWait: RBAC caches pick up a new RoleBinding a moment after it exists.
+func untilBound(ctx context.Context, f func() error) error {
+	deadline := time.Now().Add(bindWait)
+	for {
+		err := f()
+		if !apierrors.IsForbidden(err) || time.Now().After(deadline) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
 }
 
 // prune deletes this task's Deployments and Services whose service is no
@@ -295,7 +331,7 @@ func (r *Runtime) prune(ctx context.Context, s runtime.Spec, want map[string]boo
 
 // Status reports the namespace's services and their problems.
 func (r *Runtime) Status(ctx context.Context, namespace string) (runtime.Status, error) {
-	st := runtime.Status{Ready: map[string]bool{}, Problems: []string{}}
+	st := runtime.Status{Ready: map[string]bool{}, Problems: []string{}, Waiting: []string{}}
 	ns, err := r.c.CoreV1().Namespaces().Get(ctx, namespace, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return st, nil
@@ -330,10 +366,18 @@ func (r *Runtime) Status(ctx context.Context, namespace string) (runtime.Status,
 		return st, fmt.Errorf("status %s: list pods: %w", namespace, err)
 	}
 	for _, p := range pods.Items {
-		st.Problems = append(st.Problems, podProblems(&p)...)
+		for _, m := range podProblems(&p) {
+			if m.retried {
+				st.Waiting = append(st.Waiting, m.text)
+			} else {
+				st.Problems = append(st.Problems, m.text)
+			}
+		}
 	}
 	slices.Sort(st.Problems)
 	st.Problems = slices.Compact(st.Problems)
+	slices.Sort(st.Waiting)
+	st.Waiting = slices.Compact(st.Waiting)
 	return st, nil
 }
 
@@ -347,21 +391,39 @@ func deploymentReady(d *appsv1.Deployment) bool {
 		s.AvailableReplicas == want && s.Replicas == want && s.UnavailableReplicas == 0
 }
 
-// pullReasons are waiting reasons that mean the image cannot be started.
+// pullReasons are waiting reasons that keep the image from starting. Those
+// marked true the kubelet retries by itself (a registry 429 or a DNS blip
+// passes); the others cannot pass without a new spec.
 var pullReasons = map[string]bool{
-	"ImagePullBackOff": true, "ErrImagePull": true, "InvalidImageName": true,
-	"ErrImageNeverPull": true, "CreateContainerConfigError": true, "CreateContainerError": true,
+	"ImagePullBackOff": true, "ErrImagePull": true, "InvalidImageName": false,
+	"ErrImageNeverPull": false, "CreateContainerConfigError": false, "CreateContainerError": false,
+}
+
+// problem is one short message about a pod, such as "web: CrashLoopBackOff:
+// exit 1"; retried marks one the cluster may still get past.
+type problem struct {
+	text    string
+	retried bool
+}
+
+func pullProblem(prefix string, w *corev1.ContainerStateWaiting, image string) (problem, bool) {
+	if w == nil {
+		return problem{}, false
+	}
+	retried, ok := pullReasons[w.Reason]
+	return problem{text: fmt.Sprintf("%s%s: %s", prefix, w.Reason, image), retried: retried}, ok
 }
 
 // podProblems turns container states into short messages, such as
 // "web: CrashLoopBackOff: exit 1" or "web: init wait-for-rules: exit 1: ...".
-func podProblems(p *corev1.Pod) []string {
+func podProblems(p *corev1.Pod) []problem {
 	svc := p.Labels[runtime.LabelService]
-	var out []string
+	var out []problem
+	add := func(s string) { out = append(out, problem{text: s}) }
 	for _, c := range p.Status.InitContainerStatuses {
 		prefix := svc + ": init " + c.Name
-		if w := c.State.Waiting; w != nil && pullReasons[w.Reason] {
-			out = append(out, fmt.Sprintf("%s: %s: %s", prefix, w.Reason, c.Image))
+		if pp, ok := pullProblem(prefix+": ", c.State.Waiting, c.Image); ok {
+			out = append(out, pp)
 			continue
 		}
 		t := c.State.Terminated
@@ -369,29 +431,31 @@ func podProblems(p *corev1.Pod) []string {
 			t = c.LastTerminationState.Terminated
 		}
 		if t != nil && t.ExitCode != 0 {
-			out = append(out, fmt.Sprintf("%s: %s", prefix, terminated(t)))
+			add(fmt.Sprintf("%s: %s", prefix, terminated(t)))
 		}
 	}
 	for _, c := range p.Status.ContainerStatuses {
 		prefix := svc + ": "
+		if pp, ok := pullProblem(prefix, c.State.Waiting, c.Image); ok {
+			out = append(out, pp)
+			continue
+		}
 		switch w := c.State.Waiting; {
-		case w != nil && pullReasons[w.Reason]:
-			out = append(out, fmt.Sprintf("%s%s: %s", prefix, w.Reason, c.Image))
 		case w != nil && w.Reason == "CrashLoopBackOff":
 			msg := prefix + "CrashLoopBackOff"
 			if t := c.LastTerminationState.Terminated; t != nil {
 				msg += ": " + terminated(t)
 			}
-			out = append(out, msg)
+			add(msg)
 		case c.State.Terminated != nil && c.State.Terminated.Reason == "OOMKilled":
-			out = append(out, prefix+terminated(c.State.Terminated))
+			add(prefix + terminated(c.State.Terminated))
 		case c.LastTerminationState.Terminated != nil && c.LastTerminationState.Terminated.Reason == "OOMKilled":
-			out = append(out, prefix+terminated(c.LastTerminationState.Terminated))
+			add(prefix + terminated(c.LastTerminationState.Terminated))
 		}
 	}
 	for _, c := range p.Status.Conditions {
 		if c.Type == corev1.PodScheduled && c.Status == corev1.ConditionFalse && c.Reason == corev1.PodReasonUnschedulable {
-			out = append(out, fmt.Sprintf("%s: Unschedulable: %s", svc, short(c.Message)))
+			add(fmt.Sprintf("%s: Unschedulable: %s", svc, short(c.Message)))
 		}
 	}
 	return out

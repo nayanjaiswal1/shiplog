@@ -40,8 +40,18 @@ kubectl -n shiplog-runner create configmap shiplog-runner-instance \
 ```
 
 Optional settings go into the `shiplog-runner` ConfigMap too: `SHIPLOG_MAX_TASKS` (default 5),
-`SHIPLOG_TASK_MEMORY_MIB` (default 4096), `SHIPLOG_TASK_CPU_MILLI` (default 4000). After a
-change, run `kubectl -n shiplog-runner rollout restart deploy/shiplog-runner`.
+`SHIPLOG_TASK_MEMORY_MIB` (default 4096), `SHIPLOG_TASK_CPU_MILLI` (default 4000),
+`SHIPLOG_CODE_CACHE_MIB` (default 3072). After a change, run
+`kubectl -n shiplog-runner rollout restart deploy/shiplog-runner`.
+
+`SHIPLOG_PREVIEW_URL` must put `{host}` as the first label of the host name and nowhere else
+(`https://{host}.preview.example.com`): the runner's proxy finds a preview by that label.
+
+Each open preview keeps its code archive (up to 500 MiB) in the runner's data volume, an
+`emptyDir` of 4 GiB in `runner.yaml`. The runner starts a download only while one more archive
+fits in `SHIPLOG_CODE_CACHE_MIB`; a preview waits in "preparing" otherwise. For many previews
+of large repos, raise `SHIPLOG_CODE_CACHE_MIB` to about (`SHIPLOG_MAX_TASKS` + 1) x 500 and the
+volume's `sizeLimit` above it, or the kubelet evicts the runner when the volume fills.
 
 ## 3. Install
 
@@ -49,7 +59,9 @@ change, run `kubectl -n shiplog-runner rollout restart deploy/shiplog-runner`.
 kubectl apply -k deploy/runner
 ```
 
-This applies the namespace, the ServiceAccount with its ClusterRole, the admission policy, the
+This applies the namespace, the ServiceAccount with its roles (cluster-wide only namespaces;
+everything else through a RoleBinding the runner creates in each preview namespace), the
+admission policy, the
 runner Deployment, its Service (8080 previews, 8081 code downloads for task pods) and a
 NetworkPolicy. To pin a release instead of `main`, set the tag in a kustomize overlay:
 
