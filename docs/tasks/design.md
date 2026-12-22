@@ -530,10 +530,28 @@ CREATE TABLE task_limits (                           -- no row: the install's de
 );
 
 CREATE TABLE workspace_agent_keys (                  -- API keys only, never CLI logins
+    id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     workspace_id UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
     provider     TEXT NOT NULL,
+    name         TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 100),
     value_enc    TEXT NOT NULL,
-    PRIMARY KEY (workspace_id, provider)
+    last4        TEXT NOT NULL,
+    paused_at    TIMESTAMPTZ,
+    limits       JSONB NOT NULL DEFAULT '{}',        -- tokens per task and day, models, requests a minute
+    project_ids  UUID[],                             -- NULL: every project
+    created_by   UUID REFERENCES users(id) ON DELETE SET NULL,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE agent_usage (                           -- written by the gateway, read for Usage and limits
+    task_id    UUID NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    key_ref    TEXT NOT NULL,                        -- which key, never its value
+    model      TEXT NOT NULL,
+    day        DATE NOT NULL,
+    requests   INT NOT NULL DEFAULT 0,
+    tokens_in  BIGINT NOT NULL DEFAULT 0,
+    tokens_out BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (task_id, key_ref, model, day)
 );
 
 CREATE TABLE agent_credentials (
@@ -541,6 +559,9 @@ CREATE TABLE agent_credentials (
     provider   TEXT NOT NULL,                        -- claude, codex
     kind       TEXT NOT NULL CHECK (kind IN ('api_key', 'cli_login')),
     value_enc  TEXT NOT NULL DEFAULT '',             -- empty for cli_login: it stays on the runner
+    last4      TEXT NOT NULL DEFAULT '',
+    paused_at  TIMESTAMPTZ,
+    limits     JSONB NOT NULL DEFAULT '{}',
     checked_at TIMESTAMPTZ,
     PRIMARY KEY (user_id, provider)
 );

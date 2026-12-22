@@ -59,6 +59,47 @@ An AI agent runs commands that nobody checked first, on code that may contain hi
 | **API key** (recommended) | Encrypted in shiplog; in memory in the runner | No |
 | **CLI login** with your own Claude or Codex subscription | A volume for that user on the runner | **Yes**, because the CLI itself must read it. The screen says so before you connect. |
 
+### 5.1 How an API key reaches the agent, without the agent holding it
+
+```
+you ──► dashboard ──► API: key stored encrypted ──► runner's gateway: key in memory only
+                                                         ▲
+agent container: ANTHROPIC_BASE_URL = gateway ───────────┘
+                 ANTHROPIC_API_KEY  = task pass, not the key
+```
+
+1. You paste the key once, in Settings → Coding agents, for yourself or for the whole workspace. It is stored encrypted and never shown again; the screen shows only its last 4 characters.
+2. When a task starts, the runner creates a **task pass**: random, valid only for that task, only for that agent's provider, only while the task runs.
+3. The agent container gets the gateway address and the task pass, through the CLI's normal setting for another API address. The real key never enters the container (**check**, milestones 2 and 6: both CLIs accept another address).
+4. Each request goes through the gateway. It checks the pass, the provider and the limits, swaps the pass for the real key and sends the request on. It sends nothing to any other address.
+5. The gateway counts requests and tokens for each task, which gives cost tracking later.
+
+### 5.2 Controls
+
+| You want to | Do | What happens |
+|---|---|---|
+| Stop one task's AI use now | **Stop** on the task | Its pass is cancelled at once. Even a running request gets refused. Files are kept. |
+| Let a task use only one agent | Nothing: always so | A Claude task's pass cannot call OpenAI, and the reverse |
+| Pause a key without deleting it | **Pause** on the key | All passes using it are refused. Tasks show "Needs you: key paused". **Resume** continues. |
+| Delete a key | **Delete** on the key | Removed from the database and from the runner's memory. Tasks using it show "Needs you", and you choose another key or agent. |
+| Replace a key | **Replace** | Running tasks keep working: they hold a pass, not the key |
+| Limit spending | Limits on the key | Most tokens a task may use, most a day, models allowed, requests a minute. At a limit the task shows "Needs you" with the reason. |
+| See who used it | Key's **Usage** | Each task, person, agent, model and token count |
+| Keep a key for some projects only | Projects on the key | Other projects cannot use it |
+
+Workspace keys are managed by admins and owners. A member manages only their own keys.
+
+The same pattern is used for every other secret: GitHub tokens are short and limited to one repo, project secrets go only to the services that name them, and deleting any secret takes effect on the next request, without restarting the runner.
+
+### 5.3 CLI login with a subscription
+
+The gateway cannot stand in for this login, because the CLI must read it itself. So:
+
+- It is given only to that person's own tasks, only to that agent's container, and only while the task runs.
+- **Delete** in shiplog removes the stored copy and stops the tasks that use it.
+- Because the agent could have read it, deleting it in shiplog is not enough after a suspected leak. Sign out of it at the provider as well; the screen links there.
+- For this reason API keys are recommended, and a workspace admin can turn CLI logins off.
+
 Rules for the CLI login:
 
 - Only the official, unmodified CLI, started for the person who signed in.
