@@ -1,0 +1,494 @@
+// Package kubernetes runs tasks in Kubernetes: one namespace per task with
+// its quota, limit defaults, network rules and Pod Security level, then a
+// Deployment and a ClusterIP Service for each service. Every object is made
+// with server-side apply, so Ensure repeats safely.
+package kubernetes
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/url"
+	"path"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/validation"
+	k8s "k8s.io/client-go/kubernetes"
+
+	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/runtime"
+)
+
+// DefaultHelperImage runs the wait-for-rules and code containers and the
+// isolation probe. It needs sh, nc, wget and tar.
+const DefaultHelperImage = "busybox:1.37"
+
+// DefaultRunnerLabels select the runner pods (contracts.md, network rules).
+var DefaultRunnerLabels = map[string]string{"app.kubernetes.io/name": "shiplog-runner"}
+
+// Settings of the runtime; see New for defaults.
+type Settings struct {
+	// Instance is the runner's instance id; the isolation probe runs in
+	// "sl-<instance>-probe" and every Spec must carry the same instance.
+	Instance string
+	// RunnerNamespace is where the runner pods run (SHIPLOG_RUNNER_NAMESPACE).
+	RunnerNamespace string
+	// RunnerLabels select the runner pods; default DefaultRunnerLabels.
+	RunnerLabels map[string]string
+	// CodePort is the runner's code-server port that task pods may reach.
+	CodePort int
+	// Defaults fill zero fields of a Spec's Limits. Its own zero fields take
+	// 4096 MiB memory, 4000 millicores, 20 pods and 10240 MiB disk.
+	Defaults runtime.Limits
+	// HelperImage; default DefaultHelperImage.
+	HelperImage string
+}
+
+// Runtime implements runtime.Runtime on a Kubernetes cluster.
+type Runtime struct {
+	c   k8s.Interface
+	set Settings
+
+	mu  sync.Mutex
+	api *hostPort // Kubernetes API service, looked up once
+}
+
+var _ runtime.Runtime = (*Runtime)(nil)
+
+var instanceRe = regexp.MustCompile(`^[a-z0-9]{8}$`)
+
+// New checks the settings and fills in defaults.
+func New(client k8s.Interface, s Settings) (*Runtime, error) {
+	if client == nil {
+		return nil, errors.New("kubernetes runtime: nil client")
+	}
+	if !instanceRe.MatchString(s.Instance) {
+		return nil, fmt.Errorf("kubernetes runtime: instance %q must be 8 characters a-z, 0-9", s.Instance)
+	}
+	if errs := validation.IsDNS1123Label(s.RunnerNamespace); len(errs) > 0 {
+		return nil, fmt.Errorf("kubernetes runtime: runner namespace %q: %s", s.RunnerNamespace, strings.Join(errs, "; "))
+	}
+	if s.CodePort < 1 || s.CodePort > 65535 {
+		return nil, fmt.Errorf("kubernetes runtime: code port %d out of range", s.CodePort)
+	}
+	if len(s.RunnerLabels) == 0 {
+		s.RunnerLabels = DefaultRunnerLabels
+	}
+	if s.HelperImage == "" {
+		s.HelperImage = DefaultHelperImage
+	}
+	s.Defaults = fill(s.Defaults, runtime.Limits{MemoryMiB: 4096, CPUMilli: 4000, Pods: 20, DiskMiB: 10240})
+	if s.Defaults.MemoryMiB < 0 || s.Defaults.CPUMilli < 0 || s.Defaults.Pods < 0 || s.Defaults.DiskMiB < 0 {
+		return nil, errors.New("kubernetes runtime: negative default limits")
+	}
+	return &Runtime{c: client, set: s}, nil
+}
+
+func fill(l, d runtime.Limits) runtime.Limits {
+	if l.MemoryMiB == 0 {
+		l.MemoryMiB = d.MemoryMiB
+	}
+	if l.CPUMilli == 0 {
+		l.CPUMilli = d.CPUMilli
+	}
+	if l.Pods == 0 {
+		l.Pods = d.Pods
+	}
+	if l.DiskMiB == 0 {
+		l.DiskMiB = d.DiskMiB
+	}
+	return l
+}
+
+func applyOpts() metav1.ApplyOptions {
+	return metav1.ApplyOptions{FieldManager: fieldManager, Force: true}
+}
+
+// validate checks a Spec at the boundary and returns its final limits.
+func (r *Runtime) validate(s runtime.Spec) (runtime.Limits, error) {
+	if s.Instance != r.set.Instance {
+		return runtime.Limits{}, fmt.Errorf("instance %q is not this runner's %q", s.Instance, r.set.Instance)
+	}
+	if s.TaskID == "" || len(validation.IsValidLabelValue(s.TaskID)) > 0 {
+		return runtime.Limits{}, fmt.Errorf("bad task id %q", s.TaskID)
+	}
+	if want := runtime.Namespace(s.Instance, s.TaskID); s.Namespace != want {
+		return runtime.Limits{}, fmt.Errorf("namespace %q, want %q", s.Namespace, want)
+	}
+	if errs := validation.IsDNS1123Label(s.Namespace); len(errs) > 0 {
+		return runtime.Limits{}, fmt.Errorf("namespace %q: %s", s.Namespace, strings.Join(errs, "; "))
+	}
+	if u, err := url.Parse(s.CodeURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return runtime.Limits{}, errors.New("code url must be an http(s) URL")
+	}
+	lim := fill(s.Limits, r.set.Defaults)
+	n := len(s.Services)
+	if n == 0 {
+		return lim, errors.New("no services")
+	}
+	if n > lim.Pods {
+		return lim, fmt.Errorf("%d services, at most %d pods", n, lim.Pods)
+	}
+	sh := shareOf(lim, n)
+	if sh.CPUMilli < 10 || sh.DiskMiB < 64 {
+		return lim, fmt.Errorf("limits too small for %d services: %d millicores and %d MiB disk each", n, sh.CPUMilli, sh.DiskMiB)
+	}
+	seen := map[string]bool{}
+	mem := 0
+	for _, svc := range s.Services {
+		if errs := validation.IsDNS1035Label(svc.Name); len(errs) > 0 {
+			return lim, fmt.Errorf("service %q: %s", svc.Name, strings.Join(errs, "; "))
+		}
+		if seen[svc.Name] {
+			return lim, fmt.Errorf("service %q twice", svc.Name)
+		}
+		seen[svc.Name] = true
+		switch {
+		case svc.Image == "" || strings.ContainsAny(svc.Image, " \t\r\n"):
+			return lim, fmt.Errorf("service %s: bad image %q", svc.Name, svc.Image)
+		case strings.TrimSpace(svc.Run) == "":
+			return lim, fmt.Errorf("service %s: empty run", svc.Name)
+		case svc.Port < 1 || svc.Port > 65535:
+			return lim, fmt.Errorf("service %s: port %d out of range", svc.Name, svc.Port)
+		case svc.Dir != "" && (path.IsAbs(svc.Dir) || path.Clean(svc.Dir) != svc.Dir || svc.Dir == ".." || strings.HasPrefix(svc.Dir, "../")):
+			return lim, fmt.Errorf("service %s: dir %q must be a clean relative path inside the repo", svc.Name, svc.Dir)
+		case svc.ReadyPath != "" && !strings.HasPrefix(svc.ReadyPath, "/"):
+			return lim, fmt.Errorf("service %s: ready path %q must start with /", svc.Name, svc.ReadyPath)
+		case svc.ReadySecs < 1:
+			return lim, fmt.Errorf("service %s: ready timeout must be positive", svc.Name)
+		case svc.MemoryMiB < 16:
+			return lim, fmt.Errorf("service %s: memory %d MiB is below 16", svc.Name, svc.MemoryMiB)
+		}
+		for k := range svc.Env {
+			if errs := validation.IsEnvVarName(k); len(errs) > 0 {
+				return lim, fmt.Errorf("service %s: env %q: %s", svc.Name, k, strings.Join(errs, "; "))
+			}
+		}
+		mem += svc.MemoryMiB
+	}
+	if mem > lim.MemoryMiB {
+		return lim, fmt.Errorf("services need %d MiB, the task limit is %d MiB", mem, lim.MemoryMiB)
+	}
+	return lim, nil
+}
+
+// serviceAddress finds a Service's ClusterIP and the port named portName
+// (or its first port).
+func (r *Runtime) serviceAddress(ctx context.Context, ns, name, portName string) (hostPort, error) {
+	svc, err := r.c.CoreV1().Services(ns).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return hostPort{}, fmt.Errorf("get service %s/%s: %w", ns, name, err)
+	}
+	if svc.Spec.ClusterIP == "" || svc.Spec.ClusterIP == corev1.ClusterIPNone || len(svc.Spec.Ports) == 0 {
+		return hostPort{}, fmt.Errorf("service %s/%s has no cluster address", ns, name)
+	}
+	port := svc.Spec.Ports[0].Port
+	for _, p := range svc.Spec.Ports {
+		if p.Name == portName {
+			port = p.Port
+		}
+	}
+	return hostPort{Host: svc.Spec.ClusterIP, Port: port}, nil
+}
+
+// apiAddress is the Kubernetes API service address the wait-for-rules
+// loop must see refused. It is looked up once and cached on success.
+func (r *Runtime) apiAddress(ctx context.Context) (hostPort, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.api != nil {
+		return *r.api, nil
+	}
+	a, err := r.serviceAddress(ctx, "default", "kubernetes", "https")
+	if err != nil {
+		return hostPort{}, err
+	}
+	r.api = &a
+	return a, nil
+}
+
+// Ensure makes the task's namespace match s.
+func (r *Runtime) Ensure(ctx context.Context, s runtime.Spec) error {
+	lim, err := r.validate(s)
+	if err != nil {
+		return fmt.Errorf("ensure: %w", err)
+	}
+	api, err := r.apiAddress(ctx)
+	if err != nil {
+		return fmt.Errorf("ensure %s: %w", s.Namespace, err)
+	}
+	base := labelsFor(s.Instance, s.TaskID)
+	cv1 := r.c.CoreV1()
+
+	ns, err := cv1.Namespaces().Apply(ctx, namespaceAC(s.Namespace, base), applyOpts())
+	if err != nil {
+		return fmt.Errorf("ensure %s: apply namespace: %w", s.Namespace, err)
+	}
+	if ns.DeletionTimestamp != nil {
+		return fmt.Errorf("ensure %s: namespace is being deleted", s.Namespace)
+	}
+	// Limits and network rules come before any pod.
+	if _, err := cv1.ResourceQuotas(s.Namespace).Apply(ctx, quotaAC(s.Namespace, base, lim), applyOpts()); err != nil {
+		return fmt.Errorf("ensure %s: apply quota: %w", s.Namespace, err)
+	}
+	if _, err := cv1.LimitRanges(s.Namespace).Apply(ctx, limitRangeAC(s.Namespace, base), applyOpts()); err != nil {
+		return fmt.Errorf("ensure %s: apply limit range: %w", s.Namespace, err)
+	}
+	if _, err := r.c.NetworkingV1().NetworkPolicies(s.Namespace).Apply(ctx, networkPolicyAC(s.Namespace, base, r.set), applyOpts()); err != nil {
+		return fmt.Errorf("ensure %s: apply network policy: %w", s.Namespace, err)
+	}
+
+	sh := shareOf(lim, len(s.Services))
+	want := map[string]bool{}
+	for _, svc := range s.Services {
+		want[svc.Name] = true
+		l := serviceLabels(s.Instance, s.TaskID, svc.Name)
+		if _, err := cv1.Services(s.Namespace).Apply(ctx, serviceAC(s.Namespace, l, svc), applyOpts()); err != nil {
+			return fmt.Errorf("ensure %s: apply service %s: %w", s.Namespace, svc.Name, err)
+		}
+		if _, err := r.c.AppsV1().Deployments(s.Namespace).Apply(ctx, deploymentAC(s.Namespace, l, s, svc, sh, api, r.set.HelperImage), applyOpts()); err != nil {
+			return fmt.Errorf("ensure %s: apply deployment %s: %w", s.Namespace, svc.Name, err)
+		}
+	}
+	return r.prune(ctx, s, want)
+}
+
+// prune deletes this task's Deployments and Services whose service is no
+// longer in the spec (the config changed).
+func (r *Runtime) prune(ctx context.Context, s runtime.Spec, want map[string]bool) error {
+	opts := metav1.ListOptions{LabelSelector: labels.SelectorFromSet(labelsFor(s.Instance, s.TaskID)).String()}
+	// ponytail: unpaged lists; a task namespace holds at most a few of our
+	// objects (quota and config cap them), page if that ever changes.
+	deps, err := r.c.AppsV1().Deployments(s.Namespace).List(ctx, opts)
+	if err != nil {
+		return fmt.Errorf("ensure %s: list deployments: %w", s.Namespace, err)
+	}
+	for _, d := range deps.Items {
+		if name := d.Labels[runtime.LabelService]; !want[name] {
+			if err := r.c.AppsV1().Deployments(s.Namespace).Delete(ctx, d.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+				return fmt.Errorf("ensure %s: delete old deployment %s: %w", s.Namespace, d.Name, err)
+			}
+		}
+	}
+	svcs, err := r.c.CoreV1().Services(s.Namespace).List(ctx, opts)
+	if err != nil {
+		return fmt.Errorf("ensure %s: list services: %w", s.Namespace, err)
+	}
+	for _, sv := range svcs.Items {
+		if name := sv.Labels[runtime.LabelService]; !want[name] {
+			if err := r.c.CoreV1().Services(s.Namespace).Delete(ctx, sv.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+				return fmt.Errorf("ensure %s: delete old service %s: %w", s.Namespace, sv.Name, err)
+			}
+		}
+	}
+	return nil
+}
+
+// Status reports the namespace's services and their problems.
+func (r *Runtime) Status(ctx context.Context, namespace string) (runtime.Status, error) {
+	st := runtime.Status{Ready: map[string]bool{}, Problems: []string{}}
+	ns, err := r.c.CoreV1().Namespaces().Get(ctx, namespace, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return st, nil
+	}
+	if err != nil {
+		return st, fmt.Errorf("status %s: get namespace: %w", namespace, err)
+	}
+	if ns.DeletionTimestamp != nil || ns.Status.Phase == corev1.NamespaceTerminating {
+		st.Deleting = true
+		return st, nil
+	}
+	st.Exists = true
+
+	opts := metav1.ListOptions{LabelSelector: runtime.LabelManagedBy + "=" + runtime.ManagedBy}
+	// ponytail: unpaged lists, bounded by the namespace's quota (pods) and
+	// the config's service limit.
+	deps, err := r.c.AppsV1().Deployments(namespace).List(ctx, opts)
+	if err != nil {
+		return st, fmt.Errorf("status %s: list deployments: %w", namespace, err)
+	}
+	for _, d := range deps.Items {
+		name := d.Labels[runtime.LabelService]
+		st.Ready[name] = deploymentReady(&d)
+		for _, c := range d.Status.Conditions {
+			if c.Type == appsv1.DeploymentReplicaFailure && c.Status == corev1.ConditionTrue {
+				st.Problems = append(st.Problems, fmt.Sprintf("%s: %s: %s", name, c.Reason, short(c.Message)))
+			}
+		}
+	}
+	pods, err := r.c.CoreV1().Pods(namespace).List(ctx, opts)
+	if err != nil {
+		return st, fmt.Errorf("status %s: list pods: %w", namespace, err)
+	}
+	for _, p := range pods.Items {
+		st.Problems = append(st.Problems, podProblems(&p)...)
+	}
+	slices.Sort(st.Problems)
+	st.Problems = slices.Compact(st.Problems)
+	return st, nil
+}
+
+func deploymentReady(d *appsv1.Deployment) bool {
+	want := int32(1)
+	if d.Spec.Replicas != nil {
+		want = *d.Spec.Replicas
+	}
+	s := d.Status
+	return s.ObservedGeneration >= d.Generation && s.UpdatedReplicas == want &&
+		s.AvailableReplicas == want && s.Replicas == want && s.UnavailableReplicas == 0
+}
+
+// pullReasons are waiting reasons that mean the image cannot be started.
+var pullReasons = map[string]bool{
+	"ImagePullBackOff": true, "ErrImagePull": true, "InvalidImageName": true,
+	"ErrImageNeverPull": true, "CreateContainerConfigError": true, "CreateContainerError": true,
+}
+
+// podProblems turns container states into short messages, such as
+// "web: CrashLoopBackOff: exit 1" or "web: init wait-for-rules: exit 1: ...".
+func podProblems(p *corev1.Pod) []string {
+	svc := p.Labels[runtime.LabelService]
+	var out []string
+	for _, c := range p.Status.InitContainerStatuses {
+		prefix := svc + ": init " + c.Name
+		if w := c.State.Waiting; w != nil && pullReasons[w.Reason] {
+			out = append(out, fmt.Sprintf("%s: %s: %s", prefix, w.Reason, c.Image))
+			continue
+		}
+		t := c.State.Terminated
+		if t == nil && c.State.Waiting != nil && c.State.Waiting.Reason == "CrashLoopBackOff" {
+			t = c.LastTerminationState.Terminated
+		}
+		if t != nil && t.ExitCode != 0 {
+			out = append(out, fmt.Sprintf("%s: %s", prefix, terminated(t)))
+		}
+	}
+	for _, c := range p.Status.ContainerStatuses {
+		prefix := svc + ": "
+		switch w := c.State.Waiting; {
+		case w != nil && pullReasons[w.Reason]:
+			out = append(out, fmt.Sprintf("%s%s: %s", prefix, w.Reason, c.Image))
+		case w != nil && w.Reason == "CrashLoopBackOff":
+			msg := prefix + "CrashLoopBackOff"
+			if t := c.LastTerminationState.Terminated; t != nil {
+				msg += ": " + terminated(t)
+			}
+			out = append(out, msg)
+		case c.State.Terminated != nil && c.State.Terminated.Reason == "OOMKilled":
+			out = append(out, prefix+terminated(c.State.Terminated))
+		case c.LastTerminationState.Terminated != nil && c.LastTerminationState.Terminated.Reason == "OOMKilled":
+			out = append(out, prefix+terminated(c.LastTerminationState.Terminated))
+		}
+	}
+	for _, c := range p.Status.Conditions {
+		if c.Type == corev1.PodScheduled && c.Status == corev1.ConditionFalse && c.Reason == corev1.PodReasonUnschedulable {
+			out = append(out, fmt.Sprintf("%s: Unschedulable: %s", svc, short(c.Message)))
+		}
+	}
+	return out
+}
+
+func terminated(t *corev1.ContainerStateTerminated) string {
+	if t.Reason == "OOMKilled" {
+		return "OOMKilled: out of memory"
+	}
+	s := "exit " + strconv.Itoa(int(t.ExitCode))
+	if line := lastLine(t.Message); line != "" {
+		s += ": " + short(line)
+	}
+	return s
+}
+
+func lastLine(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.LastIndexByte(s, '\n'); i >= 0 {
+		s = s[i+1:]
+	}
+	return strings.TrimSpace(s)
+}
+
+func short(s string) string {
+	const max = 160
+	if len(s) <= max {
+		return s
+	}
+	return strings.ToValidUTF8(s[:max], "") + "..."
+}
+
+// Delete starts a foreground delete of the namespace and reports gone only
+// once Get answers NotFound. It refuses namespaces without the runner's
+// label.
+func (r *Runtime) Delete(ctx context.Context, namespace string) (bool, error) {
+	nss := r.c.CoreV1().Namespaces()
+	ns, err := nss.Get(ctx, namespace, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("delete %s: get: %w", namespace, err)
+	}
+	if ns.Labels[runtime.LabelManagedBy] != runtime.ManagedBy {
+		return false, fmt.Errorf("delete %s: not managed by %s, refusing", namespace, runtime.ManagedBy)
+	}
+	if ns.DeletionTimestamp == nil {
+		fg := metav1.DeletePropagationForeground
+		err := nss.Delete(ctx, namespace, metav1.DeleteOptions{
+			PropagationPolicy: &fg,
+			Preconditions:     &metav1.Preconditions{UID: &ns.UID},
+		})
+		if apierrors.IsConflict(err) {
+			return false, nil // replaced since the Get; the caller asks again
+		}
+		if err != nil && !apierrors.IsNotFound(err) {
+			return false, fmt.Errorf("delete %s: %w", namespace, err)
+		}
+	}
+	_, err = nss.Get(ctx, namespace, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("delete %s: check: %w", namespace, err)
+	}
+	return false, nil
+}
+
+// List returns the instance's namespaces.
+func (r *Runtime) List(ctx context.Context, instance string) ([]runtime.Found, error) {
+	if !instanceRe.MatchString(instance) {
+		return nil, fmt.Errorf("list: bad instance %q", instance)
+	}
+	sel := labels.SelectorFromSet(labels.Set{runtime.LabelManagedBy: runtime.ManagedBy, runtime.LabelInstance: instance}).String()
+	out := []runtime.Found{}
+	cont := ""
+	for {
+		page, err := r.c.CoreV1().Namespaces().List(ctx, metav1.ListOptions{LabelSelector: sel, Limit: 200, Continue: cont})
+		if err != nil {
+			return nil, fmt.Errorf("list namespaces: %w", err)
+		}
+		for _, ns := range page.Items {
+			out = append(out, runtime.Found{
+				Namespace: ns.Name,
+				TaskID:    ns.Labels[runtime.LabelTask],
+				Deleting:  ns.DeletionTimestamp != nil || ns.Status.Phase == corev1.NamespaceTerminating,
+			})
+		}
+		if cont = page.Continue; cont == "" {
+			return out, nil
+		}
+	}
+}
+
+// Address is the in-cluster address of a task's service.
+func (r *Runtime) Address(namespace, service string, port int) string {
+	return net.JoinHostPort(service+"."+namespace+".svc", strconv.Itoa(port))
+}

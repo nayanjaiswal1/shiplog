@@ -1,0 +1,340 @@
+package kubernetes
+
+import (
+	"maps"
+	"path"
+	"slices"
+	"strconv"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	appsv1ac "k8s.io/client-go/applyconfigurations/apps/v1"
+	corev1ac "k8s.io/client-go/applyconfigurations/core/v1"
+	metav1ac "k8s.io/client-go/applyconfigurations/meta/v1"
+	networkingv1ac "k8s.io/client-go/applyconfigurations/networking/v1"
+
+	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/runtime"
+)
+
+const (
+	fieldManager = "shiplog-runner"
+	policyName   = "default"
+	quotaName    = "limits"
+	limitsName   = "defaults"
+
+	labelPodSecurity = "pod-security.kubernetes.io/enforce"
+	labelNSName      = "kubernetes.io/metadata.name"
+
+	codeDir = "/code"
+	homeDir = "/home/sl"
+	tmpDir  = "/tmp"
+
+	userID int64 = 1000
+
+	// Init containers are small; they count once per pod (the larger of
+	// init and app containers), so they do not add to the namespace sum.
+	initMemoryMiB = 64
+	initCPUMilli  = 200
+
+	// Tries of the wait-for-rules loop, about 0.1 s apart (1 s when the
+	// rules drop instead of reject). Task pods give up after about a minute
+	// so a cluster without enforced rules fails the task with a clear
+	// reason; the start-up probe pod has to fit in CheckIsolation's 90 s.
+	waitTriesTask  = 600
+	waitTriesProbe = 300
+)
+
+// blockedRanges are never reachable from a task pod, except for the
+// explicit kube-dns, runner and same-namespace rules.
+var blockedRanges = []string{
+	"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10",
+	"169.254.0.0/16", "127.0.0.0/8", "0.0.0.0/8",
+}
+
+// waitForRulesScript waits until the Kubernetes API service is refused
+// five times in a row (proven on k3s in 0.2b): network policies start a
+// moment after a pod, so the real containers wait for them. Inputs come
+// from the environment so nothing is quoted into the script.
+const waitForRulesScript = `ok=0
+n=0
+while [ "$ok" -lt 5 ]; do
+  n=$((n+1))
+  if [ "$n" -gt "$MAX_TRIES" ]; then
+    echo "network rules not enforced: $API_HOST:$API_PORT still reachable after $MAX_TRIES tries" >&2
+    exit 1
+  fi
+  if nc -z -w 1 "$API_HOST" "$API_PORT" </dev/null >/dev/null 2>&1; then ok=0; else ok=$((ok+1)); fi
+  sleep 0.1
+done
+echo "network rules active after $n tries"
+`
+
+// codeScript downloads the task's code and unpacks it into /code. A short
+// or broken download fails gzip, so the pipe needs no pipefail.
+const codeScript = `set -e
+wget -q -O - "$CODE_URL" | tar xzf - --strip-components=1 -C ` + codeDir + `
+`
+
+// probeScript is the start-up isolation check: wait-for-rules must finish
+// (exit 1 if the API stays reachable), then a control connection to
+// kube-dns must work, proving the tool itself can connect (exit 2).
+const probeScript = waitForRulesScript + `if ! nc -z -w 3 "$DNS_HOST" "$DNS_PORT" </dev/null >/dev/null 2>&1; then
+  echo "control check failed: kube-dns $DNS_HOST:$DNS_PORT not reachable" >&2
+  exit 2
+fi
+`
+
+// hostPort is a TCP address inside the cluster.
+type hostPort struct {
+	Host string
+	Port int32
+}
+
+func labelsFor(instance, task string) map[string]string {
+	return map[string]string{
+		runtime.LabelManagedBy: runtime.ManagedBy,
+		runtime.LabelInstance:  instance,
+		runtime.LabelTask:      task,
+	}
+}
+
+func serviceLabels(instance, task, service string) map[string]string {
+	l := labelsFor(instance, task)
+	l[runtime.LabelService] = service
+	return l
+}
+
+func mib(n int) resource.Quantity   { return *resource.NewQuantity(int64(n)<<20, resource.BinarySI) }
+func milli(n int) resource.Quantity { return *resource.NewMilliQuantity(int64(n), resource.DecimalSI) }
+func count(n int) resource.Quantity { return *resource.NewQuantity(int64(n), resource.DecimalSI) }
+
+func namespaceAC(name string, labels map[string]string) *corev1ac.NamespaceApplyConfiguration {
+	l := maps.Clone(labels)
+	l[labelPodSecurity] = "restricted"
+	return corev1ac.Namespace(name).WithLabels(l)
+}
+
+func quotaAC(ns string, labels map[string]string, lim runtime.Limits) *corev1ac.ResourceQuotaApplyConfiguration {
+	return corev1ac.ResourceQuota(quotaName, ns).WithLabels(labels).
+		WithSpec(corev1ac.ResourceQuotaSpec().WithHard(corev1.ResourceList{
+			corev1.ResourceLimitsMemory:             mib(lim.MemoryMiB),
+			corev1.ResourceRequestsMemory:           mib(lim.MemoryMiB),
+			corev1.ResourceLimitsCPU:                milli(lim.CPUMilli),
+			corev1.ResourceRequestsCPU:              milli(lim.CPUMilli),
+			corev1.ResourceLimitsEphemeralStorage:   mib(lim.DiskMiB),
+			corev1.ResourceRequestsEphemeralStorage: mib(lim.DiskMiB),
+			corev1.ResourcePods:                     count(lim.Pods),
+			corev1.ResourceServicesLoadBalancers:    count(0),
+			corev1.ResourceServicesNodePorts:        count(0),
+			corev1.ResourcePersistentVolumeClaims:   count(0),
+		}))
+}
+
+// limitRangeAC fills in resources for a container that names none (the
+// quota refuses such a pod otherwise). The runner's own pods always set them.
+func limitRangeAC(ns string, labels map[string]string) *corev1ac.LimitRangeApplyConfiguration {
+	return corev1ac.LimitRange(limitsName, ns).WithLabels(labels).
+		WithSpec(corev1ac.LimitRangeSpec().WithLimits(corev1ac.LimitRangeItem().
+			WithType(corev1.LimitTypeContainer).
+			WithDefault(corev1.ResourceList{
+				corev1.ResourceMemory:           mib(256),
+				corev1.ResourceCPU:              milli(250),
+				corev1.ResourceEphemeralStorage: mib(1024),
+			}).
+			WithDefaultRequest(corev1.ResourceList{
+				corev1.ResourceMemory:           mib(64),
+				corev1.ResourceCPU:              milli(50),
+				corev1.ResourceEphemeralStorage: mib(64),
+			})))
+}
+
+func tcpPort(p int32) *networkingv1ac.NetworkPolicyPortApplyConfiguration {
+	return networkingv1ac.NetworkPolicyPort().WithProtocol(corev1.ProtocolTCP).WithPort(intstr.FromInt32(p))
+}
+
+func networkPolicyAC(ns string, labels map[string]string, set Settings) *networkingv1ac.NetworkPolicyApplyConfiguration {
+	sameNS := networkingv1ac.NetworkPolicyPeer().WithPodSelector(metav1ac.LabelSelector())
+	runner := networkingv1ac.NetworkPolicyPeer().
+		WithNamespaceSelector(metav1ac.LabelSelector().WithMatchLabels(map[string]string{labelNSName: set.RunnerNamespace})).
+		WithPodSelector(metav1ac.LabelSelector().WithMatchLabels(set.RunnerLabels))
+	dns := networkingv1ac.NetworkPolicyPeer().
+		WithNamespaceSelector(metav1ac.LabelSelector().WithMatchLabels(map[string]string{labelNSName: "kube-system"})).
+		WithPodSelector(metav1ac.LabelSelector().WithMatchLabels(map[string]string{"k8s-app": "kube-dns"}))
+	internet := networkingv1ac.NetworkPolicyPeer().
+		WithIPBlock(networkingv1ac.IPBlock().WithCIDR("0.0.0.0/0").WithExcept(blockedRanges...))
+
+	return networkingv1ac.NetworkPolicy(policyName, ns).WithLabels(labels).
+		WithSpec(networkingv1ac.NetworkPolicySpec().
+			WithPodSelector(metav1ac.LabelSelector()).
+			WithPolicyTypes(networkingv1.PolicyTypeIngress, networkingv1.PolicyTypeEgress).
+			WithIngress(
+				networkingv1ac.NetworkPolicyIngressRule().WithFrom(sameNS),
+				networkingv1ac.NetworkPolicyIngressRule().WithFrom(runner),
+			).
+			WithEgress(
+				networkingv1ac.NetworkPolicyEgressRule().WithTo(dns).WithPorts(
+					networkingv1ac.NetworkPolicyPort().WithProtocol(corev1.ProtocolUDP).WithPort(intstr.FromInt32(53)),
+					tcpPort(53),
+				),
+				networkingv1ac.NetworkPolicyEgressRule().WithTo(runner).WithPorts(tcpPort(int32(set.CodePort))),
+				networkingv1ac.NetworkPolicyEgressRule().WithTo(sameNS),
+				networkingv1ac.NetworkPolicyEgressRule().WithTo(internet),
+			))
+}
+
+func serviceAC(ns string, labels map[string]string, svc runtime.Service) *corev1ac.ServiceApplyConfiguration {
+	p := int32(svc.Port)
+	return corev1ac.Service(svc.Name, ns).WithLabels(labels).
+		WithSpec(corev1ac.ServiceSpec().
+			WithType(corev1.ServiceTypeClusterIP).
+			WithSelector(labels).
+			WithPorts(corev1ac.ServicePort().WithName("http").WithProtocol(corev1.ProtocolTCP).
+				WithPort(p).WithTargetPort(intstr.FromInt32(p))))
+}
+
+// hardenedPod sets the pod-level settings every pod of the runner gets.
+func hardenedPod(spec *corev1ac.PodSpecApplyConfiguration) *corev1ac.PodSpecApplyConfiguration {
+	return spec.
+		WithAutomountServiceAccountToken(false).
+		WithEnableServiceLinks(false).
+		WithSecurityContext(corev1ac.PodSecurityContext().
+			WithRunAsNonRoot(true).
+			WithRunAsUser(userID).
+			WithRunAsGroup(userID).
+			WithFSGroup(userID).
+			WithSeccompProfile(corev1ac.SeccompProfile().WithType(corev1.SeccompProfileTypeRuntimeDefault)))
+}
+
+func hardenedContainer(c *corev1ac.ContainerApplyConfiguration) *corev1ac.ContainerApplyConfiguration {
+	return c.WithSecurityContext(corev1ac.SecurityContext().
+		WithAllowPrivilegeEscalation(false).
+		WithCapabilities(corev1ac.Capabilities().WithDrop("ALL")))
+}
+
+func resources(memMiB, cpuMilli, cpuReq, diskMiB, diskReq int) *corev1ac.ResourceRequirementsApplyConfiguration {
+	return corev1ac.ResourceRequirements().
+		WithRequests(corev1.ResourceList{
+			corev1.ResourceMemory:           mib(memMiB),
+			corev1.ResourceCPU:              milli(cpuReq),
+			corev1.ResourceEphemeralStorage: mib(diskReq),
+		}).
+		WithLimits(corev1.ResourceList{
+			corev1.ResourceMemory:           mib(memMiB),
+			corev1.ResourceCPU:              milli(cpuMilli),
+			corev1.ResourceEphemeralStorage: mib(diskMiB),
+		})
+}
+
+func env(pairs ...string) []*corev1ac.EnvVarApplyConfiguration {
+	out := make([]*corev1ac.EnvVarApplyConfiguration, 0, len(pairs)/2)
+	for i := 0; i+1 < len(pairs); i += 2 {
+		out = append(out, corev1ac.EnvVar().WithName(pairs[i]).WithValue(pairs[i+1]))
+	}
+	return out
+}
+
+func waitForRulesContainer(image string, api hostPort, tries, memMiB, cpuMilli, diskMiB int) *corev1ac.ContainerApplyConfiguration {
+	return hardenedContainer(corev1ac.Container().
+		WithName("wait-for-rules").
+		WithImage(image).
+		WithCommand("sh", "-c", waitForRulesScript).
+		WithEnv(env("API_HOST", api.Host, "API_PORT", strconv.Itoa(int(api.Port)), "MAX_TRIES", strconv.Itoa(tries))...).
+		WithTerminationMessagePolicy(corev1.TerminationMessageFallbackToLogsOnError).
+		WithResources(resources(memMiB, cpuMilli, min(50, cpuMilli), diskMiB, min(64, diskMiB))))
+}
+
+// share is one service's part of the namespace limits; validate makes
+// sure every part is large enough.
+type share struct {
+	CPUMilli int
+	DiskMiB  int
+}
+
+func shareOf(lim runtime.Limits, services int) share {
+	return share{CPUMilli: lim.CPUMilli / services, DiskMiB: lim.DiskMiB / services}
+}
+
+func deploymentAC(ns string, labels map[string]string, s runtime.Spec, svc runtime.Service, sh share, api hostPort, helperImage string) *appsv1ac.DeploymentApplyConfiguration {
+	port := int32(svc.Port)
+	initCPU := min(initCPUMilli, sh.CPUMilli)
+	initMem := min(initMemoryMiB, svc.MemoryMiB)
+
+	var handler func(*corev1ac.ProbeApplyConfiguration) *corev1ac.ProbeApplyConfiguration
+	if svc.ReadyPath != "" {
+		handler = func(p *corev1ac.ProbeApplyConfiguration) *corev1ac.ProbeApplyConfiguration {
+			return p.WithHTTPGet(corev1ac.HTTPGetAction().WithPath(svc.ReadyPath).WithPort(intstr.FromInt32(port)))
+		}
+	} else {
+		handler = func(p *corev1ac.ProbeApplyConfiguration) *corev1ac.ProbeApplyConfiguration {
+			return p.WithTCPSocket(corev1ac.TCPSocketAction().WithPort(intstr.FromInt32(port)))
+		}
+	}
+	const period = 5
+	startupTries := int32((svc.ReadySecs + period - 1) / period)
+
+	envs := env("HOME", homeDir)
+	for _, k := range slices.Sorted(maps.Keys(svc.Env)) {
+		if k == "HOME" {
+			envs[0].WithValue(svc.Env[k])
+			continue
+		}
+		envs = append(envs, corev1ac.EnvVar().WithName(k).WithValue(svc.Env[k]))
+	}
+
+	main := hardenedContainer(corev1ac.Container().
+		WithName("app").
+		WithImage(svc.Image).
+		WithCommand("sh", "-c", svc.Run).
+		WithWorkingDir(path.Join(codeDir, svc.Dir)).
+		WithEnv(envs...).
+		WithPorts(corev1ac.ContainerPort().WithName("http").WithContainerPort(port).WithProtocol(corev1.ProtocolTCP)).
+		WithVolumeMounts(
+			corev1ac.VolumeMount().WithName("code").WithMountPath(codeDir),
+			corev1ac.VolumeMount().WithName("home").WithMountPath(homeDir),
+			corev1ac.VolumeMount().WithName("tmp").WithMountPath(tmpDir),
+		).
+		WithResources(resources(svc.MemoryMiB, sh.CPUMilli, min(100, sh.CPUMilli), sh.DiskMiB, min(64, sh.DiskMiB))).
+		WithReadinessProbe(handler(corev1ac.Probe()).WithPeriodSeconds(period).WithFailureThreshold(3)).
+		WithStartupProbe(handler(corev1ac.Probe()).WithPeriodSeconds(period).WithFailureThreshold(startupTries)))
+
+	code := hardenedContainer(corev1ac.Container().
+		WithName("code").
+		WithImage(helperImage).
+		WithCommand("sh", "-c", codeScript).
+		WithEnv(env("CODE_URL", s.CodeURL)...).
+		WithVolumeMounts(corev1ac.VolumeMount().WithName("code").WithMountPath(codeDir)).
+		WithTerminationMessagePolicy(corev1.TerminationMessageFallbackToLogsOnError).
+		WithResources(resources(initMem, initCPU, min(50, initCPU), sh.DiskMiB, min(64, sh.DiskMiB))))
+
+	pod := hardenedPod(corev1ac.PodSpec()).
+		WithInitContainers(waitForRulesContainer(helperImage, api, waitTriesTask, initMem, initCPU, sh.DiskMiB), code).
+		WithContainers(main).
+		WithVolumes(
+			corev1ac.Volume().WithName("code").WithEmptyDir(corev1ac.EmptyDirVolumeSource().WithSizeLimit(mib(sh.DiskMiB/2))),
+			corev1ac.Volume().WithName("home").WithEmptyDir(corev1ac.EmptyDirVolumeSource().WithSizeLimit(mib(sh.DiskMiB/4))),
+			corev1ac.Volume().WithName("tmp").WithEmptyDir(corev1ac.EmptyDirVolumeSource().WithSizeLimit(mib(sh.DiskMiB/4))),
+		)
+
+	return appsv1ac.Deployment(svc.Name, ns).WithLabels(labels).
+		WithSpec(appsv1ac.DeploymentSpec().
+			WithReplicas(1).
+			WithStrategy(appsv1ac.DeploymentStrategy().WithType(appsv1.RecreateDeploymentStrategyType)).
+			WithSelector(metav1ac.LabelSelector().WithMatchLabels(labels)).
+			WithTemplate(corev1ac.PodTemplateSpec().WithLabels(labels).WithSpec(pod)))
+}
+
+// probePodAC is the CheckIsolation pod: the wait-for-rules loop, bounded,
+// then a control connection to kube-dns.
+func probePodAC(ns string, labels map[string]string, image string, api, dns hostPort) *corev1ac.PodApplyConfiguration {
+	c := waitForRulesContainer(image, api, waitTriesProbe, 32, 100, 64).
+		WithName("probe").
+		WithCommand("sh", "-c", probeScript).
+		WithEnv(env("DNS_HOST", dns.Host, "DNS_PORT", strconv.Itoa(int(dns.Port)))...)
+	return corev1ac.Pod("probe", ns).WithLabels(labels).
+		WithSpec(hardenedPod(corev1ac.PodSpec()).
+			WithRestartPolicy(corev1.RestartPolicyNever).
+			WithContainers(c))
+}
