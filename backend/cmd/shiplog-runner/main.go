@@ -71,8 +71,8 @@ func load() (settings, error) {
 			e.Fail("%s: %q is not a DNS label", k, v)
 		}
 	}
-	if s.maxTasks < 0 || s.maxTasks > 1000 {
-		e.Fail("SHIPLOG_MAX_TASKS: want 0..1000, got %d", s.maxTasks)
+	if s.maxTasks < 0 || s.maxTasks > runnerapi.MaxRunnerTasks {
+		e.Fail("SHIPLOG_MAX_TASKS: want 0..%d, got %d", runnerapi.MaxRunnerTasks, s.maxTasks)
 	}
 	if s.taskMemoryMiB < 256 {
 		e.Fail("SHIPLOG_TASK_MEMORY_MIB: want at least 256, got %d", s.taskMemoryMiB)

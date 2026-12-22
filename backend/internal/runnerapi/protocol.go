@@ -57,13 +57,17 @@ func ValidRunnerState(s string) bool {
 	return false
 }
 
+// MaxRunnerTasks bounds PollRequest.MaxTasks; the API answers 400 above it.
+const MaxRunnerTasks = 100
+
 // PollRequest is sent by the runner every time it asks for work.
 type PollRequest struct {
 	RunnerVersion string `json:"runner_version"`
 	// PreviewURL is the link template with "{host}", e.g.
 	// "https://{host}.preview.example.com".
 	PreviewURL string `json:"preview_url"`
-	// MaxTasks is how many unclosed tasks this runner accepts; 0 = none new.
+	// MaxTasks is how many unclosed tasks this runner accepts; 0 = none new,
+	// at most MaxRunnerTasks.
 	MaxTasks int `json:"max_tasks"`
 	// Since is the largest Generation the runner has seen; the API answers at
 	// once when any of the runner's tasks has a larger one, else waits up to

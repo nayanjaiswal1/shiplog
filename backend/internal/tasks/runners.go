@@ -139,12 +139,11 @@ func (s *Service) authenticate(ctx context.Context, token string) (caller, error
 
 // Limits on what a runner reports.
 const (
-	maxRunnerTasks = 100
-	maxVersionLen  = 100
-	maxPreviewURL  = 500
-	maxDetail      = 2000
-	maxMessage     = 2000
-	maxConfigBody  = 64 << 10
+	maxVersionLen = 100
+	maxPreviewURL = 500
+	maxDetail     = 2000
+	maxMessage    = 2000
+	maxConfigBody = 64 << 10
 )
 
 // errBadReport is a runner request that breaks the protocol; the message
@@ -162,8 +161,8 @@ func validatePoll(req runnerapi.PollRequest) error {
 	if len(req.RunnerVersion) > maxVersionLen {
 		return badReport("runner_version is longer than %d characters", maxVersionLen)
 	}
-	if req.MaxTasks < 0 || req.MaxTasks > maxRunnerTasks {
-		return badReport("max_tasks must be between 0 and %d", maxRunnerTasks)
+	if req.MaxTasks < 0 || req.MaxTasks > runnerapi.MaxRunnerTasks {
+		return badReport("max_tasks must be between 0 and %d", runnerapi.MaxRunnerTasks)
 	}
 	if req.Since < 0 {
 		return badReport("since must not be negative")
