@@ -12,6 +12,7 @@ import { RelativeTime } from "@/components/relative-time";
 import type { TaskDetail, TaskEvent } from "@/lib/types";
 import { deleteTask } from "../actions";
 import { UUID } from "../ids";
+import { missingSecretNames } from "../../projects/[slug]/secrets/names";
 import { RepoRef, TaskStateChip } from "../state";
 import { ApproveButton, OpenPreviewButton } from "./task-actions";
 
@@ -37,6 +38,7 @@ export default async function TaskPage({ params }: Params) {
   const task = await loadTask((await params).id);
   const deleting = task.desired === "deleted";
   const closed = task.state === "closed";
+  const missingSecrets = task.state === "failed" && task.project ? missingSecretNames(task.detail) : [];
   const approval = task.state === "needs_approval" && task.config && !task.config.approved ? task.config : null;
 
   return (
@@ -84,6 +86,14 @@ export default async function TaskPage({ params }: Params) {
         {task.detail ? (
           <p className={task.state === "failed" ? "alert-error break-words" : "break-words text-sm text-muted-foreground"}>
             {task.detail}
+            {missingSecrets.length && task.project ? (
+              <>
+                {" "}
+                <Link href={`/projects/${task.project.slug}/secrets`} className="font-medium underline underline-offset-2">
+                  Open {task.project.name} secrets
+                </Link>
+              </>
+            ) : null}
           </p>
         ) : null}
         {deleting && !closed ? <p className="text-sm text-muted-foreground">Delete requested. The runner is removing the preview.</p> : null}
