@@ -383,3 +383,62 @@ export interface ReleaseNotesPage {
   /** The caller has an AI model for "Polish with AI". */
   ai_ready: boolean;
 }
+
+// Tasks: live previews run by a workspace's runner (backend/internal/tasks, contracts.md "User API").
+
+export type TaskState = "queued" | "preparing" | "needs_approval" | "starting" | "ready" | "failed" | "deleting" | "closed";
+
+/** GET /api/tasks item. */
+export interface TaskSummary {
+  id: string;
+  /** Per workspace, from 1. */
+  number: number;
+  title: string;
+  /** null once the project was deleted. */
+  project: { slug: string; name: string } | null;
+  repo: string;
+  ref: string;
+  /** Full 40-character SHA the ref resolved to. */
+  commit: string;
+  desired: "running" | "deleted";
+  state: TaskState;
+  detail: string;
+  created_by: { login: string } | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TaskEvent {
+  id: number;
+  at: string;
+  level: "info" | "warn" | "error";
+  message: string;
+}
+
+/** GET /api/tasks/{id}. */
+export interface TaskDetail extends TaskSummary {
+  /** online: seen within the last 60 s. */
+  runner: { id: string; name: string; online: boolean } | null;
+  /** "" until ready. */
+  preview_url: string;
+  /** The .shiplog/preview.yml the runner found at the commit. */
+  config: { sha256: string; body: string; approved: boolean } | null;
+  /** Last 200, oldest first. */
+  events: TaskEvent[];
+  can_delete: boolean;
+  can_approve: boolean;
+}
+
+/** GET /api/runners item. */
+export interface Runner {
+  id: string;
+  name: string;
+  /** Prefix of its namespaces: sl-<instance>-. */
+  instance: string;
+  online: boolean;
+  version: string;
+  last_seen_at: string | null;
+  max_tasks: number;
+  open_tasks: number;
+  created_at: string;
+}
