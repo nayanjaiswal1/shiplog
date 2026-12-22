@@ -5,6 +5,7 @@ Every piece of milestone 1a is built against this file. Code that disagrees with
 Already written and fixed (read them, do not change their meaning):
 
 - `backend/internal/store/migrations/008_tasks.sql`: tables `runners`, `preview_configs`, `tasks`, `task_events`
+- `009_task_idempotency.sql` (`tasks.idempotency_key`) and `010_task_generation_seq.sql` (`task_generation_seq`) extend it
 - `backend/internal/runnerapi/`: wire types between API and runner, ticket and cookie signing, `Derive`
 - `backend/internal/preview/runtime/runtime.go`: the `Runtime` interface, labels, `Namespace()`
 
@@ -31,7 +32,8 @@ See `008_tasks.sql`. Rules:
 - `tasks.number` is per workspace: `SELECT COALESCE(max(number),0)+1 ... FOR UPDATE` on the workspace row, inside the insert's transaction.
 - `preview_host` = `<number>-<project slug, cut to 30>-<10 random base32 lower-case letters>`. It must not be guessable.
 - `preview_key_enc` = 32 random bytes, base64, encrypted with the app's `secrets.Vault`.
-- Every change to `desired`, or a new approval for the project, does `generation = generation + 1, updated_at = now()`.
+- Every change to `desired`, or a new approval for the project, does `generation = nextval('task_generation_seq'), updated_at = now()`. One sequence for all tasks, so a change to a task whose generation is below the runner's `since` still wakes its poll.
+- A task whose project was deleted (`project_id` NULL) is visible to its creator and to owners and admins, so it can still be deleted.
 - Multi-table writes run in one transaction.
 
 ## User API (session cookie + CSRF, under `workspaces.Middleware`)
@@ -41,11 +43,11 @@ JSON field names are fixed. Lists return `{"items": [...], "next_cursor": ""}` w
 | Method, path | Who | Body / answer |
 |---|---|---|
 | `GET /api/tasks?cursor=` | member | `items`: `TaskSummary` |
-| `POST /api/tasks` | member | `{"project":"<slug>","repo":"owner/name","ref":"main","title":"..."}` → `201 TaskDetail`. `ref` is resolved to a commit with the workspace's GitHub client. `repo` must belong to the project. `title` defaults to `ref`. Header `Idempotency-Key` (≤100 chars): the same key from the same user within 24 h returns the first task. 409 if the workspace has no runner. |
+| `POST /api/tasks` | member | `{"project":"<slug>","repo":"owner/name","ref":"main","title":"..."}` → `201 TaskDetail`. `ref` is resolved to a commit with the workspace's GitHub client. `repo` must belong to the project. `title` defaults to `ref`. Header `Idempotency-Key` (≤100 chars): the same key from the same user in the same workspace within 24 h returns the first task. 409 if the workspace has no runner. |
 | `GET /api/tasks/{id}` | member | `TaskDetail` |
 | `DELETE /api/tasks/{id}` | creator, or owner/admin | `204`. Sets `desired='deleted'`. If no runner ever claimed it (`runner_id IS NULL`), closes it at once. |
 | `POST /api/tasks/{id}/open` | member who can see it | `{"url":"<preview url>/__shiplog/open?t=<ticket>"}`. Only when `state='ready'`, else 409. |
-| `POST /api/projects/{slug}/preview-config/{sha256}/approve` | owner/admin | `204`. Approves that body for the project and bumps `generation` of the project's tasks that are not closed. |
+| `POST /api/projects/{slug}/preview-config/{sha256}/approve` | owner/admin | `204`. Approves that body for the project and bumps `generation` of the project's tasks that are not closed. 404 if no runner reported that hash for the project; approving an approved hash is a 204 with no bump. |
 | `GET /api/runners` | member | `items`: `Runner` |
 | `POST /api/runners` | owner/admin | `{"name":"..."}` → `201 {"runner": Runner, "token": "slr_..."}`. The token is shown once and stored only as `authtoken.Hash`. `instance` is 8 random `[a-z0-9]`. |
 | `DELETE /api/runners/{id}` | owner/admin | `204`. 409 while it has tasks that are not closed. |
@@ -73,11 +75,11 @@ type Runner = { id: string; name: string; instance: string; online: boolean;
 
 ## Runner API (`Authorization: Bearer slr_...`, header `X-Shiplog-Runner-Protocol: 1`)
 
-Mounted outside the CSRF and session group, with its own rate limit. Bad or missing token → 401. Protocol mismatch → 426 with the message "runner protocol 1 expected, update the runner" or "update shiplog". Every handler checks that the task's `runner_id` is the caller; otherwise it answers 404.
+Mounted outside the CSRF and session group, with its own rate limit (1200/min per IP) and a 4 MiB body limit. Answers are the bare `runnerapi` types, without the `{"data": ...}` envelope of the user API; errors are `{"error": "..."}`. Unknown JSON fields → 400. Bad or missing token → 401. Protocol mismatch → 426 with the message "runner protocol 1 expected, update the runner" or "update shiplog". Every handler checks that the task's `runner_id` is the caller; otherwise it answers 404.
 
 **`POST /api/runner/poll`** (`runnerapi.PollRequest` → `PollResponse`)
 
-1. Updates `last_seen_at`, `version`, `preview_url` and `max_tasks`. `preview_url` must be `http(s)://` and contain `{host}`; otherwise 400.
+1. Updates `last_seen_at`, `version`, `preview_url` and `max_tasks`. `preview_url` must be `http(s)://`, contain `{host}`, be at most 500 characters and have no user info, query or fragment; `max_tasks` must be 0..`runnerapi.MaxRunnerTasks` (100); `runner_version` at most 100 characters; otherwise 400.
 2. Claims queued tasks of the runner's workspace while its open tasks are below `max_tasks`: `runner_id IS NULL AND state='queued' AND desired='running'`, oldest first, `FOR UPDATE SKIP LOCKED`.
 3. Closes at once tasks with `desired='deleted' AND runner_id IS NULL`.
 4. Answers with every task where `runner_id` = this runner and `state <> 'closed'`. If none has `generation > since` and nothing was claimed, it waits, checking every second, up to `PollWait` or until the request is cancelled, then answers anyway.
@@ -89,7 +91,7 @@ Mounted outside the CSRF and session group, with its own rate limit. Bad or miss
 - `state` must pass `ValidRunnerState`. Ignored (204) once the task is `closed`.
 - `closed` is accepted only when `desired='deleted'`. It sets `closed_at`.
 - `config` is upserted into `preview_configs` (body ≤ 64 KiB, sha256 checked against the body) and sets `tasks.config_sha256`.
-- `events` (≤ `MaxEvents`, messages cut to 2000 characters) are inserted.
+- `events` (≤ `MaxEvents`, messages cut to 2000 bytes on a character boundary) are inserted. `config` of a task whose project was deleted is not stored.
 - One transaction.
 
 **`GET /api/runner/tasks/{id}/code`** streams the GitHub archive (`/repos/{repo}/tarball/{commit}`) using `workspaces.Service.GitHub(ctx, workspaceID, task.created_by)`. The runner never holds a GitHub token. The body is capped at 500 MiB; above that the stream is cut and the runner fails the task.
@@ -108,13 +110,15 @@ Mounted outside the CSRF and session group, with its own rate limit. Bad or miss
 | `SHIPLOG_MAX_TASKS` | default 5 |
 | `SHIPLOG_TASK_MEMORY_MIB` | namespace memory quota; default 4096 |
 | `SHIPLOG_TASK_CPU_MILLI` | default 4000 |
+
+Disk per task is fixed at 10 GiB (`Limits.DiskMiB`, split evenly between services) and pods at 20; neither is a setting yet.
 | `SHIPLOG_DATA_DIR` | code cache; default `/var/lib/shiplog-runner` |
 | `SHIPLOG_PROXY_ADDR` | default `:8080`, preview traffic |
 | `SHIPLOG_CODE_ADDR` | default `:8081`, code downloads from task pods only |
 | `SHIPLOG_HEALTH_ADDR` | default `:8082`, `/livez` and `/readyz` |
 | `KUBECONFIG` | optional; in-cluster config otherwise |
 
-**Loop.** At start, `Runtime.CheckIsolation`. If it fails, the runner keeps polling with `max_tasks=0` and reports the reason in its log and `/readyz`. Then it polls forever, with a backoff of 1 s doubling to 30 s on errors. It reconciles every task in each answer, plus a full pass every 60 s. Each task is handled by one goroutine at a time (keyed lock); several tasks run in parallel, up to 4.
+**Loop.** At start, one poll with `max_tasks=0, since=0` learns the runner's `instance` (only the API knows it); then the runtime is built for that instance and runs `Runtime.CheckIsolation`. If it fails, the runner keeps polling with `max_tasks=0` and reports the reason in its log and `/readyz`. Then it polls forever, with a backoff of 1 s doubling to 30 s on errors. It reconciles every task in each answer, plus a full pass every 60 s. Each task is handled by one goroutine at a time (keyed lock); several tasks run in parallel, up to 4.
 
 **Reconciling one task:**
 
@@ -154,7 +158,7 @@ services:
       SECRET_KEY: ${random.secret_key}
 ```
 
-- Strict YAML (`yaml.v3`, `KnownFields`). Errors carry the line number.
+- Strict YAML: the `yaml.v3` node tree is walked by hand, so unknown and duplicate keys, anchors and aliases are refused with their line. Every error is reported, sorted by line. Files over 64 KiB, empty files and several documents are refused.
 - At most 8 services. `image` matches a normal image reference. `dir` must be clean and relative, with no `..`.
 - Known but not yet supported keys (`prepare`, `data`, `checks`, `types`, a service `image`) → error `"<key>" is not supported yet`.
 - Values in 1a: `${preview.url}`, `${preview.host}`, `${services.<name>.url}` (`http://<name>:<port>`), `${random.<name>}` = `Derive(key, "random."+name)`. Anything else is an error. `$${` writes a literal `${`.
@@ -206,7 +210,8 @@ const Path = ".shiplog/preview.yml"
   - Main container: `sh -c <run>` in `/code/<dir>`. Readiness probe: HTTP `ready` or TCP port. Startup probe allows `ready_timeout`.
 - Create with server-side apply (field manager `shiplog-runner`), so `Ensure` repeats safely.
 - `Delete`: delete the namespace with foreground propagation; gone when Get returns NotFound.
-- `CheckIsolation`: create `sl-<instance>-probe` with the same NetworkPolicy and one pod that tries the Kubernetes API service and must be refused. Pass or fail, delete the namespace. Timeout 90 s.
+- `CheckIsolation`: create `sl-<instance>-probe` with the same NetworkPolicy and one pod (created, not applied: the role has no pod patch) that tries the Kubernetes API service and must be refused, and must still reach kube-dns over TCP 53 (so a probe that cannot connect at all does not pass). Pass or fail, delete the namespace. Timeout 90 s.
+- `New(client, Settings{Instance, RunnerNamespace, RunnerLabels, CodePort, Defaults, HelperImage})`. `Ensure` refuses a Spec of another instance, and removes this task's Deployments and Services whose service left the config.
 
 **Install (`deploy/runner/`):**
 
@@ -216,9 +221,10 @@ const Path = ".shiplog/preview.yml"
   - resourcequotas, limitranges, networkpolicies, services, deployments: get, list, create, patch, delete
   - pods: get, list, create, delete
   - pods/log: get
-- **ValidatingAdmissionPolicy** with its binding. Requests from that ServiceAccount are refused unless the namespace (or, for Namespace objects, the name) starts with `sl-<instance>-`.
+- **ValidatingAdmissionPolicy** with its binding. Requests from that ServiceAccount are refused unless the namespace (or, for Namespace objects, the name) starts with `sl-<instance>-`. The instance is read from ConfigMap `shiplog-runner/shiplog-runner-instance` (key `instance`), which the runner cannot change; without it every runner write is refused. The runner's namespaces must also carry Pod Security `restricted`, and its Services must be ClusterIP.
 - The runner Deployment: non-root, read-only root filesystem, PVC or emptyDir for the data folder.
-- A Service with ports 8080 and 8081, and an example wildcard Ingress for 8080.
+- A Service with ports 8080 and 8081, and an example wildcard Ingress for 8080. A NetworkPolicy admits 8081 only from namespaces labelled `app.kubernetes.io/managed-by=shiplog-runner` (the runtime labels every task namespace so).
+- Settings: Secret `shiplog-runner` (`SHIPLOG_RUNNER_TOKEN`) and ConfigMap `shiplog-runner` (`SHIPLOG_URL`, `SHIPLOG_PREVIEW_URL`, optional limits); install with `kubectl apply -k deploy/runner`.
 - `deploy/runner/README.md` with the steps.
 
 **CI.** A job starts k3s (k3d) in GitHub Actions and runs `go test -tags=cluster ./internal/preview/...` against it. These tests:
@@ -233,7 +239,7 @@ const Path = ".shiplog/preview.yml"
 
 - Nav entry **Tasks** with the `Rocket` icon, after Projects.
 - `/tasks`: list (state badge, project, repo@ref, number, created). Empty state with a **Start preview** button, and a link to set up a runner if none exists.
-- **Start preview** dialog: project → repo (that project's repos) → branch (text field, default the repo's default branch) → title.
+- **Start preview** dialog: project → repo (that project's repos) → branch (text field, default the repo's default branch) → title. It sends no `Idempotency-Key` yet (kit `apiAction` takes no headers); the form blocks double submits.
 - `/tasks/[id]`: header (title, state, repo@ref, short commit), the **Open preview** button (calls `/open`, then opens the URL in a new tab), detail text, and the event timeline. It refreshes every 3 s while not `closed`.
   - With `needs_approval`, the config body is shown read-only with **Approve and run** for owners and admins. Members see "Waiting for an admin to approve".
   - **Delete**, with a confirmation.
