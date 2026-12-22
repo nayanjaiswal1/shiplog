@@ -2,6 +2,7 @@ package data
 
 import (
 	"testing"
+	"time"
 
 	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/config"
 )
@@ -16,6 +17,9 @@ func TestNames(t *testing.T) {
 	}
 	if got := TaskAccessKey("abcd1234", id); got != "slabcd12340f8e2c1a1b" || len(got) != 20 {
 		t.Errorf("TaskAccessKey = %q", got)
+	}
+	if got := TaskSecretKey(PrepareKey(PrepareInput{})); len(got) != 40 {
+		t.Errorf("TaskSecretKey = %q, MinIO accepts at most 40 characters", got)
 	}
 	if got := TaskIDFromHex(taskHex(id)); got != id {
 		t.Errorf("TaskIDFromHex round trip = %q", got)
@@ -43,6 +47,59 @@ func TestKeysChangeWithInputs(t *testing.T) {
 		change(&c)
 		if TemplateKey(c) == TemplateKey(base) {
 			t.Errorf("changing %s keeps the key", name)
+		}
+	}
+}
+
+func TestPrepareKeyChangesWithInputs(t *testing.T) {
+	base := PrepareInput{ProjectID: "p", Repo: "o/r", Ref: "main", Image: "i", Run: []string{"bun install"}, Commit: "c1"}
+	for name, change := range map[string]func(*PrepareInput){
+		"commit (no watch)": func(in *PrepareInput) { in.Commit = "c2" },
+		"task (not shared)": func(in *PrepareInput) { in.TaskID = "t" },
+		"secrets":           func(in *PrepareInput) { in.Secrets = []string{"KIT_READ_TOKEN"} },
+		"watched":           func(in *PrepareInput) { in.Watched = map[string]string{"bun.lock": "9"} },
+	} {
+		c := base
+		change(&c)
+		if PrepareKey(c) == PrepareKey(base) {
+			t.Errorf("changing %s keeps the key", name)
+		}
+	}
+}
+
+// Poisoned cache (security.md): only the base branch shares results.
+func TestShared(t *testing.T) {
+	for _, c := range []struct {
+		ref, base string
+		want      bool
+	}{{"main", "main", true}, {"feat/x", "main", false}, {"main", "", false}, {"", "", false}} {
+		if got := Shared(c.ref, c.base); got != c.want {
+			t.Errorf("Shared(%q, %q) = %v", c.ref, c.base, got)
+		}
+	}
+	a := TemplateInput{ProjectID: "p", Ref: "feat/x", TaskID: "t1"}
+	b := a
+	b.TaskID = "t2"
+	if TemplateKey(a) == TemplateKey(b) {
+		t.Error("two tasks on an unshared ref share a template")
+	}
+}
+
+func TestTemplateStale(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	for _, c := range []struct {
+		name string
+		tpl  Template
+		want bool
+	}{
+		{"building now", Template{LastUsed: now.Add(-10 * time.Minute)}, false},
+		{"build abandoned", Template{LastUsed: now.Add(-2 * time.Hour)}, true},
+		{"no comment", Template{}, true},
+		{"ready, used today", Template{Ready: true, LastUsed: now.Add(-time.Hour)}, false},
+		{"ready, idle", Template{Ready: true, LastUsed: now.Add(-TemplateMaxIdle - time.Minute)}, true},
+	} {
+		if got := c.tpl.Stale(now); got != c.want {
+			t.Errorf("%s: Stale = %v", c.name, got)
 		}
 	}
 }

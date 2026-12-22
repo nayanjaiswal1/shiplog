@@ -24,6 +24,25 @@ No dates: milestone 1 is there to find out how hard the rest is.
 
 **Limits agreed so far:** nothing goes public without the owner's yes; existing apps on the ideapad are not changed; the laptop's `docker` command points to a small remote server, so do not create previews there.
 
+### Status of milestone 1b, data and MindForge (2026-12-22)
+
+**Built:** the contract ([m1b/contracts.md](../../openspec/changes/m1b/contracts.md)), migration `011_project_secrets.sql`, and the shared types: runner API secrets route and task fields, config types, runtime Jobs, data names, keys and interfaces. The contract now keeps prepare secrets and shared caches to the base branch, retries failed Jobs, keeps templates while they are built, rebuilds prepare per commit without `watch`, keeps the MinIO secret within 40 characters and scans uploads after decompression. Unit tests cover the keys and these rules.
+
+**Not built yet:** config parsing of the new keys, the project secrets API and page, the Kubernetes Jobs, the Postgres and MinIO code, `deploy/data`, the runner steps and the dashboard parts ([task list](../../openspec/changes/m1b/tasks.md)).
+
+**Unverified:** nothing has run on a cluster; cluster tests and the MindForge checks (1a tasks 0.3 and 5.x, 1b section 7) need the owner's cluster.
+
+**Open decisions (owner):**
+
+- Make kit public, or keep the `KIT_READ_TOKEN` project secret for MindForge's prepare. Prepare secrets now reach only previews of the base branch, so previews of other MindForge branches cannot install a private kit until it is public. The licence choice stays with the owner.
+- Which Postgres major version the shared data server runs: MindForge compose uses 16, its dv preview uses 17. The contract assumes 16, and tasks must match the server's major version.
+- MinIO image source and licence: upstream stopped publishing community images and binaries in 2025. Pick a pinned release tag or registry, or another S3 server (e.g. Garage or SeaweedFS), before installing `deploy/data`.
+- Publishing the toolchain image to ghcr (through CI on main), and whether the runner's default is the mutable `:main` tag or a pinned `sha-` tag.
+- Whether MindForge's `migrate` works with only `DATABASE_URL`/`PG*` set (the template Job gives it nothing else). If not, the config needs a `data.postgres.env` key, which is a contract change.
+- Public browser links to MinIO files for previews (not in 1b). MinIO is reachable only inside the cluster.
+- Running it on a real cluster: installing `deploy/data` and the runner with its data Secret, plus the MindForge checks. Owner only; nothing here touched a cluster, docker or GitHub.
+- Security trade-offs to confirm: the runner holds the shared Postgres superuser login; project-secret and database values sit as env values in task Deployment specs (readable only by the runner's role); the upload scan sees raw bytes inside the tar, not nested archives or encoded forms.
+
 ## Order
 
 **The dashboard comes first.** From milestone 1 on, everything is started and seen in the dashboard. Each milestone adds to the same screens, so there is always something real to use.

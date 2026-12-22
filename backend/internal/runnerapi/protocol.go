@@ -100,8 +100,13 @@ type Task struct {
 	Commit     string `json:"commit"` // 40 hex
 	// Project is the project's id; "" once the project was deleted (the
 	// task can then only be deleted). It keys the project image and the
-	// database template, so tasks of one project share them.
+	// database template, so tasks of one project on its base branch share
+	// them.
 	Project string `json:"project"`
+	// BaseBranch is the default branch of the task's repo ("" when not
+	// known). Only tasks on it share prepared archives and database
+	// templates, and only they get prepare.secrets.
+	BaseBranch string `json:"base_branch"`
 	// PreviewHost is the first DNS label of the preview link.
 	PreviewHost string `json:"preview_host"`
 	// PreviewKey (base64, 32 bytes) signs preview tickets and derives the

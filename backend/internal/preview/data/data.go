@@ -22,6 +22,17 @@ import (
 // drops it.
 const TemplateMaxIdle = 7 * 24 * time.Hour
 
+// TemplateBuildMaxAge is how long an unfinished template may exist before
+// the runner treats it as abandoned. It is well above the 20-minute timeout
+// of the template Job.
+const TemplateBuildMaxAge = time.Hour
+
+// Shared reports whether a task's prepared archive and database template
+// may be shared with other tasks: only when the task runs the project's
+// base branch (security.md, "Poisoned cache"). Any other ref gets its own,
+// built without prepare.secrets.
+func Shared(ref, baseBranch string) bool { return baseBranch != "" && ref == baseBranch }
+
 // taskHex is the task id without dashes (32 hex characters).
 func taskHex(taskID string) string { return strings.ReplaceAll(taskID, "-", "") }
 
@@ -37,6 +48,10 @@ func TaskBucket(instance, taskID string) string { return "sl-" + instance + "-" 
 // 20 characters, the most every MinIO release accepts.
 func TaskAccessKey(instance, taskID string) string { return "sl" + instance + taskHex(taskID)[:10] }
 
+// TaskSecretKey cuts a derived value (runnerapi.Derive, 64 hex) to the task's
+// MinIO secret key: 40 characters, the most MinIO accepts (160 bits).
+func TaskSecretKey(derived string) string { return derived[:40] }
+
 // TemplateName is the template database and its login for a TemplateKey:
 // "sl_<instance>_t_<first 20 hex of the key>".
 func TemplateName(instance, key string) string { return "sl_" + instance + "_t_" + key[:20] }
@@ -51,23 +66,29 @@ func TaskIDFromHex(h string) string {
 
 // PrepareInput is everything that changes what prepare produces. Watched
 // maps each file under Prepare.Watch, as found in the code archive, to the
-// sha256 (hex) of its content.
+// sha256 (hex) of its content. Commit is set only when Prepare.Watch is
+// empty. TaskID is set when the ref is not Shared, so no other task reuses
+// the result; Secrets is then empty, because none are given.
 type PrepareInput struct {
 	ProjectID string            `json:"project"`
 	Repo      string            `json:"repo"`
 	Ref       string            `json:"ref"` // caches are not shared between branches
+	TaskID    string            `json:"task"`
 	Image     string            `json:"image"`
 	Run       []string          `json:"run"`
 	Secrets   []string          `json:"secrets"`
+	Commit    string            `json:"commit"`
 	Watched   map[string]string `json:"watched"`
 }
 
 // TemplateInput is everything that changes a database template. Commit is
-// set only when Postgres.Watch is empty.
+// set only when Postgres.Watch is empty. TaskID is set when the ref is not
+// Shared, so no other task copies the template.
 type TemplateInput struct {
 	ProjectID  string            `json:"project"`
 	Repo       string            `json:"repo"`
 	Ref        string            `json:"ref"`
+	TaskID     string            `json:"task"`
 	PrepareKey string            `json:"prepare"` // "" without prepare
 	Postgres   config.Postgres   `json:"postgres"`
 	Commit     string            `json:"commit"`
@@ -89,9 +110,23 @@ func key(v any) string {
 
 // Template is a template database found on the server.
 type Template struct {
-	Name     string
-	Ready    bool      // FinishTemplate ran
-	LastUsed time.Time // last FinishTemplate or EnsureTask that copied it
+	Name  string
+	Ready bool // FinishTemplate ran
+	// LastUsed is the time in the template's comment: when BeginTemplate
+	// started it ("building"), or the last FinishTemplate or EnsureTask that
+	// copied it ("ready"). Zero when there is no comment yet.
+	LastUsed time.Time
+}
+
+// Stale reports whether repair may drop the template: a ready one unused
+// for TemplateMaxIdle, or an unfinished one older than TemplateBuildMaxAge
+// (its build died). Repair also skips templates whose build this runner is
+// running, which covers the moment before BeginTemplate writes its comment.
+func (t Template) Stale(now time.Time) bool {
+	if t.Ready {
+		return now.Sub(t.LastUsed) > TemplateMaxIdle
+	}
+	return now.Sub(t.LastUsed) > TemplateBuildMaxAge
 }
 
 // Postgres manages databases on the shared Postgres server, as its
@@ -104,8 +139,9 @@ type Postgres interface {
 	// TemplateReady reports whether the template exists and is finished.
 	TemplateReady(ctx context.Context, name string) (bool, error)
 	// BeginTemplate drops a half-made template of that name, then creates
-	// the database (owned by the administrator, no PUBLIC connect), its
-	// login with a new random password and the given extensions. It returns
+	// the database (owned by the administrator, no PUBLIC connect, comment
+	// "shiplog-template building <unix seconds>"), its login with a new
+	// random password and the given extensions. It returns
 	// what the migrate and seed Job connects with.
 	BeginTemplate(ctx context.Context, name string, extensions []string) (config.PostgresValues, error)
 	// FinishTemplate ends the login's connections, removes its password,
@@ -113,8 +149,12 @@ type Postgres interface {
 	FinishTemplate(ctx context.Context, name string) error
 	// EnsureTask creates or completes the task's login (password given,
 	// CONNECTION LIMIT 40) and its database copied from the ready template,
-	// owned by that login, with PUBLIC connect revoked.
+	// owned by that login, with PUBLIC connect revoked. The template is
+	// needed only when the database does not exist yet.
 	EnsureTask(ctx context.Context, instance, taskID, template, password string) (config.PostgresValues, error)
+	// HasTask reports whether the task's database exists, so a task with
+	// its own template does not build it again.
+	HasTask(ctx context.Context, instance, taskID string) (bool, error)
 	// DeleteTask drops the task's database WITH (FORCE), then its login.
 	DeleteTask(ctx context.Context, instance, taskID string) error
 	// List returns the task ids that still have a database or login, and
