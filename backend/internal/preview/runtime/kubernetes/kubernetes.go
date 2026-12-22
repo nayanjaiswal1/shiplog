@@ -52,6 +52,13 @@ type Settings struct {
 	Defaults runtime.Limits
 	// HelperImage; default DefaultHelperImage.
 	HelperImage string
+	// ToolImage runs a Job's upload step; it has sh, tar, gzip and curl.
+	// The runner passes its default toolchain image (milestone 1b).
+	ToolImage string
+	// DataNamespace holds the shared Postgres and MinIO; task pods may reach
+	// its pods labelled app.kubernetes.io/part-of=shiplog-data on TCP 5432
+	// and 9000 only. "" = no such rule (milestone 1b).
+	DataNamespace string
 }
 
 // Runtime implements runtime.Runtime on a Kubernetes cluster.

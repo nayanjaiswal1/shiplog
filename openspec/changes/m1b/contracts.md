@@ -11,6 +11,7 @@ Already written and fixed (read them; do not change their meaning without changi
 | `backend/internal/preview/config/types.go` | `Config`, `Service`, `Prepare`, `Data`, `Postgres`, `Redis`, `MinIO`, `Values`, `PostgresValues`, `RedisValues`, `MinIOValues`, `(*Config).SecretNames` |
 | `backend/internal/preview/runtime/runtime.go` | `Spec.PreparedURL`, `Spec.Jobs`, `Service.NoCode`, `Job`, `JobStatus`, `Status.Jobs` |
 | `backend/internal/preview/data/data.go` | names, `Shared`, `PrepareKey`, `TemplateKey`, `Template.Stale`, the `Postgres` and `MinIO` interfaces |
+| `backend/internal/preview/runtime/kubernetes/kubernetes.go` | `Settings.ToolImage`, `Settings.DataNamespace` (fields only; the runtime piece implements them) |
 
 Rules for every piece: production quality (no TODO, stubs or dev bypasses; `ponytail:` comments for deliberate limits); wrapped errors; validation at boundaries; queries scoped to the workspace; [security.md](../../../docs/tasks/security.md) is binding. Pieces do not edit `tasks.md` files; the merge ticks boxes after the checks ran. Cluster tests go behind `//go:build cluster` and must pass `go vet -tags=cluster ./...`.
 
@@ -87,7 +88,7 @@ PUT and DELETE, in one transaction, take the generation lock (`lockGenerations`)
 
 Implements the 1b fields of `runtime.Spec`, `Service`, `Job` and `Status` (see `runtime.go` for their meaning).
 
-- **Settings** gains `ToolImage string` (has `sh`, `tar`, `gzip`, `curl`; the runner passes its default toolchain image) and `DataNamespace string` (`""` = no data rule).
+- **Settings** has `ToolImage string` (has `sh`, `tar`, `gzip`, `curl`; the runner passes its default toolchain image) and `DataNamespace string` (`""` = no data rule); the fields are already in `kubernetes.go`. `ToolImage` empty with a Job that has `UploadURL` → `Ensure` error.
 - **Network rule.** With `DataNamespace` set, the task's `default` NetworkPolicy also allows egress to pods labelled `app.kubernetes.io/part-of=shiplog-data` in the namespace `kubernetes.io/metadata.name=<DataNamespace>`, TCP 5432 and 9000 only. Everything else in 1a's rule is unchanged.
 - **Prepared archive.** With `Spec.PreparedURL`, the `code` init container first downloads it and unpacks `code/` into `/code` and `home/` into `/home/sl`, then unpacks the code archive over it as today.
 - **NoCode.** No `code` init container and no code volume; `wait-for-rules` stays; the container runs `Run` with `sh -c` in `/` (`HOME` and `tmp` volumes stay).
