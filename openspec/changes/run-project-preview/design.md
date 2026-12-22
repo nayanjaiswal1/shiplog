@@ -79,6 +79,8 @@ Small test pods in a temporary namespace on the ideapad, deleted afterwards. A p
 
 **The rules start late.** Three new pods could still reach another app's database on their first 2, 3 and 6 tries, about 0.1 seconds apart. So the waiting step is required: a first container in each pod tries a known address inside the cluster and lets the real containers start only when it has been blocked several times in a row. Pods restarted by wake-up need it too.
 
+**The fix works** (2026-12-22, six pods). A first container tried the Kubernetes API address every 0.1 seconds and finished after it had been refused 5 times in a row, after 7 to 14 tries (about 1 to 2 seconds). The real container then reached the other app's database 0 times in 15 tries, and the internet still worked. This adds about 1 to 2 seconds to each start.
+
 ## Testing
 
 - Unit: config and value filling.

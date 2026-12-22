@@ -5,7 +5,7 @@ Do not start until the proposal is approved. Each numbered group is one PR. A bo
 ## 0. Try the risky parts first (throwaway, in `shiplog-test` on the ideapad)
 - [x] 0.1 Create the namespace with a 4 GB limit and network rules
 - [x] 0.2 From a pod: public internet works; the server, local network, Tailscale, Kubernetes API and other apps are blocked, also in the pod's first second
-- [ ] 0.2b Prove that a waiting first container closes the half-second gap found in 0.2
+- [x] 0.2b Prove that a waiting first container closes the half-second gap found in 0.2
 - [ ] 0.3 Start MindForge by hand; sign in; note start time, memory and missing settings
 - [ ] 0.4 Write the admission policy that keeps the runner in its own namespaces, and test it on a throwaway cluster, not on the ideapad
 - [ ] 0.5 Delete the namespace and confirm that nothing is left

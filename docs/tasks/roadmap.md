@@ -10,7 +10,7 @@ No dates: milestone 1 is there to find out how hard the rest is.
 
 **Next, in order** ([task list](../../openspec/changes/run-project-preview/tasks.md)):
 
-1. Prove that a waiting first container closes the half-second gap (0.2b).
+1. ~~Prove that a waiting first container closes the half-second gap (0.2b).~~ Done 2026-12-22: it works.
 2. Run MindForge by hand in a temporary `shiplog-test` namespace, at most 4 GB; measure memory and start time; delete the namespace (0.3 to 0.5).
 3. Extend the first feature's spec and task list with its dashboard part: first tables, API, runner connection, three simple screens. They still describe a command-line version only.
 4. Build milestone 1.
