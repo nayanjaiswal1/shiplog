@@ -20,6 +20,8 @@ No dates: milestone 1 is there to find out how hard the rest is.
 - Make `kit` public, with its history, under Apache-2.0? Until then, step 2 needs a read-only GitHub token on the ideapad.
 - Licence for shiplog, and a fresh public history or the existing one ([open-source.md](../open-source.md#decisions-for-the-owner)).
 
+**Agreed on 2026-12-22:** AI keys stay encrypted in shiplog and in the runner's memory. The agent gets only a pass for its own task and provider, through the gateway. Keys can be paused, limited, replaced and deleted, with effect on the next request. Subscription logins are allowed but warned about, and an admin can turn them off. Details: [security.md](security.md#5-model-credentials).
+
 **Limits agreed so far:** nothing goes public without the owner's yes; existing apps on the ideapad are not changed; the laptop's `docker` command points to a small remote server, so do not create previews there.
 
 ## Order
@@ -48,8 +50,8 @@ Full detail: [run-project-preview](../../openspec/changes/run-project-preview/pr
 
 ## 2. Claude edits, the preview updates
 
-- **Builds:** agent container, Claude adapter, common events, model gateway, prompt box and live chat on the task page, continue a session
-- **Proves:** an edit is visible without a restart; a follow-up message remembers the first; no key or token can be read inside
+- **Builds:** agent container, Claude adapter, common events, model gateway with a pass for each task (real key never in the container), pause and delete of keys, prompt box and live chat on the task page, continue a session
+- **Proves:** an edit is visible without a restart; a follow-up message remembers the first; no key or token can be read inside; **Stop** and **Pause** cut off a running request at once
 - **Decides:** whether one process for each message feels fast enough
 
 ## 3. Separate data, by rule

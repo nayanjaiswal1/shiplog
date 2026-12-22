@@ -233,7 +233,7 @@ Two previews side by side, or one at a time on a phone, with changed files, chec
 ### 10.5 Settings
 
 - **Templates**: list, edit, set the project default.
-- **Coding agents**: logins and keys; status; never shows a saved key again.
+- **Coding agents**: your keys and the workspace's keys, each with its name, last 4 characters, status (working, paused, failing), limits, allowed projects and usage. Actions: add, pause, resume, replace, delete. A saved key is never shown again. Subscription logins are listed separately, with a warning and a link to sign out at the provider. How keys are protected: [security.md](security.md#5-model-credentials).
 - **Runners**: connected machine, version, memory, running previews, instance limits.
 - **Project → Preview**: config, approval state, secrets, shared backend, project image and its age, PR previews on or off.
 
@@ -267,6 +267,7 @@ The two are separate. A broken preview does not stop the agent, and a failed che
 |---|---|
 | Not enough memory | Sleeping previews free it first. Then the task waits, with the reason. A running task is never killed to make room. |
 | Agent login expired or out of quota | Task becomes "Needs you", with the provider's message. Continue after fixing it, or switch agent. |
+| Key paused, deleted or at its limit | Task becomes "Needs you" and names the key and the reason. Resume the key, raise the limit, choose another key or switch agent. Files are kept. |
 | Agent runs too long | Stopped at the time limit. Work is kept; "Continue" gives more time. |
 | Install command fails | Task fails at "Preparing" with the last log lines. The agent can start without a preview if you choose so. |
 | Migration breaks the task's database | "Reset data". Other tasks are not affected. |
@@ -290,6 +291,8 @@ Uses the workspace roles that exist today. Project visibility still follows GitH
 | Approve a preview config, enter project secrets | no | yes |
 | Approve a fork PR | no | yes, with write access to the repo |
 | Edit limits, runners | no | yes |
+| Add, pause, limit or delete workspace AI keys | no | yes |
+| Add, pause or delete their own AI keys | yes | yes |
 
 ### 13.1 Many users and projects
 
