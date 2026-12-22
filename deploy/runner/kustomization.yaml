@@ -1,0 +1,13 @@
+# shiplog-runner on any Kubernetes 1.30+ cluster. Create the shiplog-runner Secret and the two
+# ConfigMaps first (README.md); the example Ingress is applied separately.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - rbac.yaml
+  - admission.yaml
+  - runner.yaml
+images:
+  - name: shiplog-runner
+    newName: ghcr.io/nayanjaiswal1/shiplog-runner
+    newTag: main

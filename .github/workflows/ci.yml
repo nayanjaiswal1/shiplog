@@ -65,6 +65,61 @@ jobs:
       - run: bun run typecheck
       - run: bun run test
 
+  # The preview runtime against a real cluster (k3s in Docker): the runner's RBAC and
+  # admission policy from deploy/runner, then the cluster-tagged tests.
+  cluster:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      K3D_VERSION: v5.9.0
+      K3D_SHA256: 06d8f25bc3a971c4eb29e0ff08429b180402db0f4dec838c9eac427e296800a0 # k3d-linux-amd64
+      K3S_IMAGE: rancher/k3s:v1.34.13-k3s1
+    steps:
+      - uses: actions/checkout@v4
+      # Private shared kit (github.com/nayanjaiswal1/kit): read-only deploy key for go/bun.
+      - uses: nayanjaiswal1/kit/.github/actions/access@c783446abed46ca4e18f78ea793b9e448a15ba85 # main
+        with:
+          deploy-key: ${{ secrets.KIT_DEPLOY_KEY }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+      - name: Install k3d
+        run: |
+          curl -fsSL -o k3d "https://github.com/k3d-io/k3d/releases/download/${K3D_VERSION}/k3d-linux-amd64"
+          echo "${K3D_SHA256}  k3d" | sha256sum -c -
+          sudo install -m 0755 k3d /usr/local/bin/k3d && rm k3d
+      - name: Create the cluster
+        run: |
+          k3d cluster create ci --image "$K3S_IMAGE" --wait --timeout 180s \
+            --k3s-arg "--disable=traefik@server:0" --k3s-arg "--disable=metrics-server@server:0"
+          echo "KUBECONFIG=$(k3d kubeconfig write ci)" >> "$GITHUB_ENV"
+      - name: Install the runner's RBAC and admission policy (instance "ci")
+        run: |
+          kubectl apply -f deploy/runner/namespace.yaml -f deploy/runner/rbac.yaml -f deploy/runner/admission.yaml
+          kubectl -n shiplog-runner create configmap shiplog-runner-instance --from-literal=instance=ci
+      - name: Validate the install files against the cluster
+        run: |
+          kubectl apply --dry-run=server -k deploy/runner
+          kubectl apply --dry-run=server -f deploy/runner/ingress.example.yaml
+      - name: Admission policy keeps the runner inside sl-ci-
+        run: |
+          # The policy is enforced a moment after it is created; wait until it refuses.
+          for i in $(seq 30); do
+            if ! kubectl --as=system:serviceaccount:shiplog-runner:shiplog-runner create namespace other --dry-run=server >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          deploy/runner/check-policy.sh ci
+      - name: Cluster tests
+        working-directory: backend
+        run: go test -tags=cluster -count=1 -timeout 20m ./internal/preview/...
+      - name: Cluster state on failure
+        if: failure()
+        run: |
+          kubectl get ns --show-labels
+          kubectl get pods -A -o wide
+          kubectl get events -A --sort-by=.lastTimestamp | tail -100
+
   # Production images. Pull requests build them (the Dockerfiles stay deployable);
   # main pushes them to GHCR as :main and :sha-<commit>.
   images:
@@ -75,7 +130,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        component: [backend, frontend]
+        include:
+          - { component: backend, context: backend, target: "" }
+          - { component: frontend, context: frontend, target: "" }
+          - { component: runner, context: backend, target: runner }
     steps:
       - uses: actions/checkout@v4
       - id: kit
@@ -91,7 +149,8 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/build-push-action@v6
         with:
-          context: ${{ matrix.component }}
+          context: ${{ matrix.context }}
+          target: ${{ matrix.target }}
           ssh: default=${{ steps.kit.outputs.key-file }}
           build-args: VERSION=${{ github.sha }}
           push: ${{ github.event_name == 'push' }}
