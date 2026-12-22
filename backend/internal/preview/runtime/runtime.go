@@ -3,7 +3,10 @@
 // same contract test. Nothing outside this package knows which is used.
 package runtime
 
-import "context"
+import (
+	"context"
+	"io"
+)
 
 // Labels on every object the runner makes. Cleanup deletes only what has
 // both a record in the API and these labels.
@@ -39,10 +42,12 @@ type Spec struct {
 
 // Service is one long-running process of the preview.
 type Service struct {
-	Name      string // DNS label, unique in the task
-	Image     string
-	Run       string // shell command, run with sh -c in Dir
-	Dir       string // relative to /code; "" is the repo root
+	Name  string // DNS label, unique in the task
+	Image string
+	Run   string // shell command, run with sh -c in Dir
+	Dir   string // relative to /code; "" is the repo root
+	// Port 0 (milestone 2, the agent): no Service object and no probes; the
+	// service is ready once its container runs.
 	Port      int
 	ReadyPath string            // HTTP path for readiness; "" means TCP port open
 	ReadySecs int               // how long a start may take before it fails
@@ -51,6 +56,9 @@ type Service struct {
 	// NoCode skips the code and prepared downloads and their volumes, for
 	// data containers such as the task's Redis.
 	NoCode bool
+	// PersistentHome keeps $HOME on the task's code volume, so it survives
+	// pod restarts (the agent's CLI sessions live there).
+	PersistentHome bool
 }
 
 // Job is a command that runs to completion in the task's namespace: the
@@ -126,6 +134,20 @@ type Runtime interface {
 	// CheckIsolation proves at start that network rules are enforced; the
 	// runner refuses tasks when it fails.
 	CheckIsolation(ctx context.Context) error
+	// Exec runs a command in the main container of the service's running
+	// pod and returns its exit code. It returns when the command ends or
+	// ctx ends; ending ctx closes the streams but may leave the command
+	// running, so the caller ends it with another Exec.
+	Exec(ctx context.Context, namespace, service string, e Exec) (exitCode int, err error)
+}
+
+// Exec is one command for Runtime.Exec. Kubernetes exec takes no
+// environment or working directory: Command sets them itself.
+type Exec struct {
+	Command []string
+	Stdin   io.Reader // nil: none
+	Stdout  io.Writer // required
+	Stderr  io.Writer // required
 }
 
 // ProbeTask is the task label of the isolation probe's namespace

@@ -209,6 +209,12 @@ func (f *fakeRuntime) Address(ns, svc string, port int) string {
 	return svc + "." + ns + ".svc:" + strconv.Itoa(port)
 }
 
+// Exec is not used by the preview tests; the agent tests (milestone 2) give
+// the fake their own recorded output.
+func (f *fakeRuntime) Exec(context.Context, string, string, runtime.Exec) (int, error) {
+	return -1, errors.New("fake runtime: no exec")
+}
+
 func (f *fakeRuntime) CheckIsolation(context.Context) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

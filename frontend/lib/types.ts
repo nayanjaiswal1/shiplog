@@ -427,6 +427,103 @@ export interface TaskDetail extends TaskSummary {
   events: TaskEvent[];
   can_delete: boolean;
   can_approve: boolean;
+  /** Milestone 2: the coding agent; null for a preview without one. */
+  agent: TaskAgent | null;
+  /** May send messages and stop the agent: the creator, owners and admins. */
+  can_message: boolean;
+}
+
+// Coding agents (milestone 2, openspec/changes/m2/contracts.md).
+
+export type AgentProvider = "claude";
+
+export interface TaskAgent {
+  provider: AgentProvider;
+  /** Task default; "" = the CLI's. */
+  model: string;
+  key: { id: string; name: string; last4: string; scope: "workspace" | "personal" } | null;
+  status: "idle" | "working" | "needs_you";
+  /** Why it needs you; "" unless status is needs_you. */
+  needs_you: string;
+  /** A session exists, so the next message continues it. */
+  has_session: boolean;
+}
+
+export type TaskMessageStatus = "queued" | "running" | "done" | "failed" | "stopped";
+
+/** GET /api/tasks/{id}/messages item, and the SSE "message" event. */
+export interface TaskMessage {
+  id: number;
+  body: string;
+  model: string;
+  status: TaskMessageStatus;
+  /** With failed: "limit" or "key" when the user must act, "" otherwise. */
+  reason: "" | "limit" | "key";
+  detail: string;
+  user: { login: string } | null;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  updated_at: string;
+}
+
+export type TaskAgentEventKind = "started" | "message" | "thinking" | "tool_started" | "tool_finished" | "file_changed" | "turn_finished" | "error" | "raw";
+
+/** The SSE "agent" event of GET /api/tasks/{id}/events: backend coding.Event plus ids. */
+export interface TaskAgentEvent {
+  id: number;
+  message_id: number;
+  at: string;
+  kind: TaskAgentEventKind;
+  text?: string;
+  tool?: string;
+  tool_id?: string;
+  input?: string;
+  output?: string;
+  failed?: boolean;
+  path?: string;
+  session?: string;
+  model?: string;
+  usage?: { input_tokens: number; output_tokens: number; cache_read_tokens: number; cache_write_tokens: number; cost_usd: number };
+}
+
+/** Limits of a key; 0 or [] means none. */
+export interface AgentKeyLimits {
+  task_tokens: number;
+  day_tokens: number;
+  requests_per_minute: number;
+  models: string[];
+}
+
+/** GET /api/agent-keys item. The value is never returned. */
+export interface AgentKey {
+  id: string;
+  name: string;
+  provider: AgentProvider;
+  scope: "workspace" | "personal";
+  /** The person for a personal key; null for a workspace key. */
+  owner: { login: string } | null;
+  last4: string;
+  paused: boolean;
+  limits: AgentKeyLimits;
+  /** null = every project. */
+  projects: { slug: string; name: string }[] | null;
+  /** Tokens (input plus output) today, UTC. */
+  used_today: number;
+  can_manage: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+/** GET /api/agent-keys/{id}/usage item. */
+export interface AgentKeyUsage {
+  day: string;
+  task: { id: string; number: number; title: string } | null;
+  user: { login: string } | null;
+  model: string;
+  requests: number;
+  input_tokens: number;
+  output_tokens: number;
 }
 
 /** GET /api/runners item. */

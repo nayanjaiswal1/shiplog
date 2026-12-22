@@ -25,6 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/validation"
 	k8s "k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 
 	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/runtime"
 )
@@ -52,6 +53,13 @@ type Settings struct {
 	Defaults runtime.Limits
 	// HelperImage; default DefaultHelperImage.
 	HelperImage string
+	// RESTConfig is the client's config, used by Exec; nil makes Exec fail.
+	RESTConfig *rest.Config
+	// GatewayPort is the runner's model-gateway port that task pods may
+	// reach (milestone 2); 0 = no gateway rule.
+	GatewayPort int
+	// StorageClass of the task's code volume; "" = the cluster default.
+	StorageClass string
 }
 
 // Runtime implements runtime.Runtime on a Kubernetes cluster.

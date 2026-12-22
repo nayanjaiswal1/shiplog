@@ -115,6 +115,9 @@ type Task struct {
 	// ApprovedConfigs are the sha256 hashes of preview.yml bodies approved
 	// for the task's project.
 	ApprovedConfigs []string `json:"approved_configs"`
+	// Agent is the task's coding agent (milestone 2); nil when the task is a
+	// preview without one.
+	Agent *AgentTask `json:"agent"`
 }
 
 // StateReport is sent by the runner whenever a task's state changes or it
