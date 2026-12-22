@@ -1,0 +1,188 @@
+// Command shiplog-runner runs one workspace's live previews in a Kubernetes
+// cluster. It polls the shiplog API for work (the API never calls it), serves
+// preview traffic, serves task code to task pods, and answers health probes.
+// Every setting comes from the environment; see contracts.md.
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/nayanjaiswal1/kit/envconf"
+	"k8s.io/apimachinery/pkg/util/validation"
+
+	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/proxy"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/runner"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/runnerapi"
+)
+
+var version = "dev"
+
+type settings struct {
+	apiURL, token, previewURL       string
+	namespace, service              string
+	maxTasks                        int
+	taskMemoryMiB, taskCPUMilli     int
+	dataDir                         string
+	proxyAddr, codeAddr, healthAddr string
+	codePort                        int
+	kubeconfig                      string
+}
+
+func load() (settings, error) {
+	var e envconf.Reader
+	s := settings{
+		apiURL:        e.Required("SHIPLOG_URL"),
+		token:         e.Required("SHIPLOG_RUNNER_TOKEN"),
+		previewURL:    e.Required("SHIPLOG_PREVIEW_URL"),
+		namespace:     e.Required("SHIPLOG_RUNNER_NAMESPACE"),
+		service:       e.String("SHIPLOG_RUNNER_SERVICE", "shiplog-runner"),
+		maxTasks:      e.Int("SHIPLOG_MAX_TASKS", 5),
+		taskMemoryMiB: e.Int("SHIPLOG_TASK_MEMORY_MIB", 4096),
+		taskCPUMilli:  e.Int("SHIPLOG_TASK_CPU_MILLI", 4000),
+		dataDir:       e.String("SHIPLOG_DATA_DIR", "/var/lib/shiplog-runner"),
+		proxyAddr:     e.String("SHIPLOG_PROXY_ADDR", ":8080"),
+		codeAddr:      e.String("SHIPLOG_CODE_ADDR", ":8081"),
+		healthAddr:    e.String("SHIPLOG_HEALTH_ADDR", ":8082"),
+		kubeconfig:    e.String("KUBECONFIG", ""),
+	}
+	if s.apiURL != "" && !httpURL(s.apiURL) {
+		e.Fail("SHIPLOG_URL: want an http(s) URL, got %q", s.apiURL)
+	}
+	if s.token != "" && (!strings.HasPrefix(s.token, runnerapi.TokenPrefix) || len(s.token) < len(runnerapi.TokenPrefix)+16) {
+		e.Fail("SHIPLOG_RUNNER_TOKEN: not a runner token (it starts with %q)", runnerapi.TokenPrefix)
+	}
+	if s.previewURL != "" && (!httpURL(strings.ReplaceAll(s.previewURL, "{host}", "x")) || !strings.Contains(s.previewURL, "{host}")) {
+		e.Fail("SHIPLOG_PREVIEW_URL: want an http(s) URL with {host}, like https://{host}.preview.example.com")
+	}
+	for k, v := range map[string]string{"SHIPLOG_RUNNER_NAMESPACE": s.namespace, "SHIPLOG_RUNNER_SERVICE": s.service} {
+		if v != "" && len(validation.IsDNS1123Label(v)) > 0 {
+			e.Fail("%s: %q is not a DNS label", k, v)
+		}
+	}
+	if s.maxTasks < 0 || s.maxTasks > 1000 {
+		e.Fail("SHIPLOG_MAX_TASKS: want 0..1000, got %d", s.maxTasks)
+	}
+	if s.taskMemoryMiB < 256 {
+		e.Fail("SHIPLOG_TASK_MEMORY_MIB: want at least 256, got %d", s.taskMemoryMiB)
+	}
+	if s.taskCPUMilli < 100 {
+		e.Fail("SHIPLOG_TASK_CPU_MILLI: want at least 100, got %d", s.taskCPUMilli)
+	}
+	for k, v := range map[string]string{"SHIPLOG_PROXY_ADDR": s.proxyAddr, "SHIPLOG_CODE_ADDR": s.codeAddr, "SHIPLOG_HEALTH_ADDR": s.healthAddr} {
+		if _, err := port(v); err != nil {
+			e.Fail("%s: %v", k, err)
+		}
+	}
+	s.codePort, _ = port(s.codeAddr)
+	return s, e.Err()
+}
+
+func httpURL(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+}
+
+func port(addr string) (int, error) {
+	_, p, err := net.SplitHostPort(addr)
+	if err != nil {
+		return 0, fmt.Errorf("want host:port, got %q", addr)
+	}
+	n, err := strconv.Atoi(p)
+	if err != nil || n < 1 || n > 65535 {
+		return 0, fmt.Errorf("bad port in %q", addr)
+	}
+	return n, nil
+}
+
+func main() {
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, "shiplog-runner:", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	s, err := load()
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	newRuntime, err := newKube(s)
+	if err != nil {
+		return err
+	}
+	routes := proxy.NewTable()
+	r, err := runner.New(runner.Options{
+		API:           runner.NewClient(s.apiURL, s.token),
+		NewRuntime:    newRuntime,
+		Routes:        routes,
+		Version:       version,
+		PreviewURL:    s.previewURL,
+		MaxTasks:      s.maxTasks,
+		TaskMemoryMiB: s.taskMemoryMiB,
+		TaskCPUMilli:  s.taskCPUMilli,
+		DataDir:       s.dataDir,
+		CodeBase:      fmt.Sprintf("http://%s.%s.svc:%d", s.service, s.namespace, s.codePort),
+	})
+	if err != nil {
+		return err
+	}
+
+	servers := []*http.Server{
+		// No read or write timeout on the proxy: WebSockets and dev-server
+		// streams stay open.
+		{Addr: s.proxyAddr, Handler: proxy.New(routes, strings.HasPrefix(s.previewURL, "https://")), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute},
+		{Addr: s.codeAddr, Handler: r.CodeHandler(), ReadHeaderTimeout: 10 * time.Second, WriteTimeout: 10 * time.Minute},
+		{Addr: s.healthAddr, Handler: r.HealthHandler(), ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second},
+	}
+	errc := make(chan error, len(servers))
+	for _, srv := range servers {
+		go func() {
+			if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+				errc <- fmt.Errorf("listen %s: %w", srv.Addr, err)
+			}
+		}()
+	}
+	slog.Info("shiplog-runner starting", "version", version, "api", s.apiURL, "proxy", s.proxyAddr, "code", s.codeAddr, "health", s.healthAddr, "max_tasks", s.maxTasks)
+
+	rctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	runc := make(chan error, 1)
+	go func() { runc <- r.Run(rctx) }()
+	ran := false
+	select {
+	case err = <-errc:
+	case err = <-runc:
+		ran = true
+	case <-ctx.Done():
+	}
+	cancel()
+	if !ran {
+		// Run stops its loops and waits for task work to end.
+		if rerr := <-runc; err == nil {
+			err = rerr
+		}
+	}
+	slog.Info("shutting down")
+	shutdown, done := context.WithTimeout(context.Background(), 20*time.Second)
+	defer done()
+	for _, srv := range servers {
+		_ = srv.Shutdown(shutdown)
+	}
+	return err
+}
