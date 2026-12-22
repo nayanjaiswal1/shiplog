@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -131,27 +132,76 @@ func (c *Client) do(ctx context.Context, method, path, etag string, body []byte,
 func decode(resp *http.Response, method, url string, out any) (Response, error) {
 	defer drain(resp) //nolint:errcheck
 	r := Response{ETag: resp.Header.Get("ETag"), Next: nextLink(resp.Header.Get("Link"))}
-	switch {
-	case resp.StatusCode == http.StatusNotModified:
+	if resp.StatusCode == http.StatusNotModified {
 		r.NotModified = true
 		return r, nil
-	case resp.StatusCode == http.StatusNotFound:
-		return r, ErrNotFound
-	case resp.StatusCode == http.StatusUnauthorized:
-		return r, ErrUnauthorized
-	case resp.StatusCode == http.StatusForbidden:
-		return r, ErrForbidden
-	case resp.StatusCode == http.StatusUnprocessableEntity:
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return r, fmt.Errorf("%w: %s %s: %s", ErrInvalid, method, redactURL(url), strings.TrimSpace(string(body)))
-	case resp.StatusCode >= 300:
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return r, fmt.Errorf("github: %s %s: %d %s", method, redactURL(url), resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	if err := statusError(resp, method, url); err != nil {
+		return r, err
 	}
 	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
 		return r, fmt.Errorf("github: decode %s: %w", redactURL(url), err)
 	}
 	return r, nil
+}
+
+// statusError maps a reply of 300 or more to an error, nil below.
+func statusError(resp *http.Response, method, url string) error {
+	switch {
+	case resp.StatusCode == http.StatusNotFound:
+		return ErrNotFound
+	case resp.StatusCode == http.StatusUnauthorized:
+		return ErrUnauthorized
+	case resp.StatusCode == http.StatusForbidden:
+		return ErrForbidden
+	case resp.StatusCode == http.StatusUnprocessableEntity:
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("%w: %s %s: %s", ErrInvalid, method, redactURL(url), strings.TrimSpace(string(body)))
+	case resp.StatusCode >= 300:
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("github: %s %s: %d %s", method, redactURL(url), resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return nil
+}
+
+// Archive streams the gzip tarball of repo ("owner/name") at commit. GitHub
+// answers with a redirect to a short-lived download URL, which is followed;
+// the token is sent only to the API host. The caller closes the body. The
+// download is bounded by ctx, not by the client's 60 s timeout.
+func (c *Client) Archive(ctx context.Context, repo, commit string) (io.ReadCloser, error) {
+	u := c.base + "/repos/" + repo + "/tarball/" + url.PathEscape(commit)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, fmt.Errorf("github: build archive request: %w", err)
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	// Same transport, no overall timeout: an archive can take minutes. Go drops
+	// Authorization when a redirect leaves the API host.
+	stream := &http.Client{Transport: c.http.Transport}
+	resp, err := stream.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("github: archive %s: %w", repo, err)
+	}
+	if err := statusError(resp, http.MethodGet, u); err != nil {
+		_ = drain(resp)
+		return nil, err
+	}
+	return resp.Body, nil
+}
+
+// CommitSHA resolves ref (branch, tag or commit) of repo ("owner/name") to
+// its commit's 40-hex sha; ErrNotFound when there is no such ref.
+func (c *Client) CommitSHA(ctx context.Context, repo, ref string) (string, error) {
+	var cm Commit
+	if _, err := c.Get(ctx, "/repos/"+repo+"/commits/"+url.PathEscape(ref), "", &cm); err != nil {
+		return "", err
+	}
+	if len(cm.SHA) != 40 {
+		return "", fmt.Errorf("github: commit of %s@%s: unexpected sha %q", repo, ref, cm.SHA)
+	}
+	return strings.ToLower(cm.SHA), nil
 }
 
 // retryAfter decides whether a response is a rate limit or transient error
