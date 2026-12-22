@@ -1,0 +1,144 @@
+package runner
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/nayanjaiswal1/shiplog/backend/internal/runnerapi"
+)
+
+// Client calls the shiplog runner API. The runner always calls out; the API
+// never calls the runner.
+type Client struct {
+	base  string // without trailing slash
+	token string
+	http  *http.Client
+}
+
+// ErrProtocol is returned when the API answers 426: runner and API speak
+// different protocol versions, and only an update fixes it.
+var ErrProtocol = errors.New("runner protocol mismatch")
+
+// NewClient returns a client for the API at base with the runner token.
+func NewClient(base, token string) *Client {
+	return &Client{
+		base:  strings.TrimRight(base, "/"),
+		token: token,
+		// No overall timeout: the code download is long. Each call bounds
+		// itself with its context.
+		http: &http.Client{Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: runnerapi.PollWait + 15*time.Second,
+			IdleConnTimeout:       90 * time.Second,
+			MaxIdleConns:          10,
+		}},
+	}
+}
+
+// Poll asks for work. It may be held open by the API up to PollWait.
+func (c *Client) Poll(ctx context.Context, req runnerapi.PollRequest) (runnerapi.PollResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, runnerapi.PollWait+20*time.Second)
+	defer cancel()
+	var out runnerapi.PollResponse
+	res, err := c.do(ctx, http.MethodPost, runnerapi.PathPoll, req)
+	if err != nil {
+		return out, err
+	}
+	defer res.Body.Close()
+	if err := json.NewDecoder(io.LimitReader(res.Body, 32<<20)).Decode(&out); err != nil {
+		return out, fmt.Errorf("poll: decode answer: %w", err)
+	}
+	return out, nil
+}
+
+// Report sends a task's state and events.
+func (c *Client) Report(ctx context.Context, taskID string, rep runnerapi.StateReport) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if rep.Events == nil {
+		rep.Events = []runnerapi.Event{}
+	}
+	res, err := c.do(ctx, http.MethodPost, taskPath(runnerapi.PathState, taskID), rep)
+	if err != nil {
+		return fmt.Errorf("report %s: %w", rep.State, err)
+	}
+	res.Body.Close()
+	return nil
+}
+
+// Code opens the gzip tar of the task's commit. The caller closes it.
+func (c *Client) Code(ctx context.Context, taskID string) (io.ReadCloser, error) {
+	res, err := c.do(ctx, http.MethodGet, taskPath(runnerapi.PathCode, taskID), nil)
+	if err != nil {
+		return nil, fmt.Errorf("download code: %w", err)
+	}
+	return res.Body, nil
+}
+
+func taskPath(p, id string) string { return strings.Replace(p, "{id}", url.PathEscape(id), 1) }
+
+// do sends one request and returns the response only for a 2xx status.
+func (c *Client) do(ctx context.Context, method, path string, body any) (*http.Response, error) {
+	var rd io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return nil, fmt.Errorf("encode %s: %w", path, err)
+		}
+		rd = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.base+path, rd)
+	if err != nil {
+		return nil, fmt.Errorf("build %s: %w", path, err)
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set(runnerapi.VersionHeader, runnerapi.Major)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	res, err := c.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("%s %s: %w", method, path, err)
+	}
+	if res.StatusCode/100 == 2 {
+		return res, nil
+	}
+	defer res.Body.Close()
+	msg := apiMessage(res.Body)
+	if res.StatusCode == http.StatusUpgradeRequired {
+		return nil, fmt.Errorf("%w: %s", ErrProtocol, msg)
+	}
+	return nil, &StatusError{Code: res.StatusCode, Msg: msg}
+}
+
+// StatusError is a non-2xx answer from the API.
+type StatusError struct {
+	Code int
+	Msg  string
+}
+
+func (e *StatusError) Error() string { return fmt.Sprintf("api answered %d: %s", e.Code, e.Msg) }
+
+// apiMessage reads the "error" field of the API's JSON envelope, or the
+// start of the body when it is not JSON.
+func apiMessage(r io.Reader) string {
+	b, _ := io.ReadAll(io.LimitReader(r, 4096))
+	var env struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(b, &env) == nil && env.Error != "" {
+		return env.Error
+	}
+	return strings.TrimSpace(string(b))
+}
