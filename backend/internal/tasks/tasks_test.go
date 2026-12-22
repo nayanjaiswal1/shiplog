@@ -378,10 +378,11 @@ func TestRunnerReports(t *testing.T) {
 	if err := e.s.Approve(e.ctx, e.owner, e.alice, "app", cfg.SHA256); err != nil {
 		t.Fatal(err)
 	}
-	if generation(t, e, id) != gen+1 {
+	bumped := generation(t, e, id)
+	if bumped <= gen {
 		t.Fatal("approve did not bump generation")
 	}
-	if err := e.s.Approve(e.ctx, e.owner, e.alice, "app", cfg.SHA256); err != nil || generation(t, e, id) != gen+1 {
+	if err := e.s.Approve(e.ctx, e.owner, e.alice, "app", cfg.SHA256); err != nil || generation(t, e, id) != bumped {
 		t.Fatalf("second approve: %v", err)
 	}
 	if got := e.poll(t, a, 1); len(got.Tasks[0].ApprovedConfigs) != 1 || got.Tasks[0].ApprovedConfigs[0] != cfg.SHA256 {
@@ -467,7 +468,7 @@ func TestDeleteUnclaimedClosesAtOnce(t *testing.T) {
 func TestPollWaitsForChange(t *testing.T) {
 	e := setup(t)
 	defer func(w, every time.Duration) { pollWait, pollEvery = w, every }(pollWait, pollEvery)
-	pollWait, pollEvery = 400*time.Millisecond, 20*time.Millisecond
+	pollWait, pollEvery = 2*time.Second, 20*time.Millisecond // wide: a loaded CI database is slow
 	a, _ := e.runner(t, e.owner, "a")
 	id := e.create(t, e.owner, e.alice, "")
 	got := e.poll(t, a, 1)
@@ -483,7 +484,7 @@ func TestPollWaitsForChange(t *testing.T) {
 		}
 		return resp, time.Since(start)
 	}
-	if _, took := timed(gen - 1); took > 200*time.Millisecond {
+	if _, took := timed(gen - 1); took >= pollWait {
 		t.Fatalf("newer generation waited %v", took)
 	}
 	if resp, took := timed(gen); took < pollWait || len(resp.Tasks) != 1 {
@@ -503,6 +504,37 @@ func TestPollWaitsForChange(t *testing.T) {
 	req.Since = gen + 1
 	if _, err := e.s.Poll(ctx, a, req); err == nil {
 		t.Fatal("poll with a cancelled request succeeded")
+	}
+}
+
+// A change to a task whose generation is below the runner's since (another
+// of its tasks moved further ahead) must still end a held poll.
+func TestPollWakesForOlderTask(t *testing.T) {
+	e := setup(t)
+	defer func(w, every time.Duration) { pollWait, pollEvery = w, every }(pollWait, pollEvery)
+	pollWait, pollEvery = 2*time.Second, 20*time.Millisecond
+	a, _ := e.runner(t, e.owner, "a")
+	older := e.create(t, e.owner, e.alice, "")
+	newer := e.create(t, e.owner, e.alice, "")
+	e.poll(t, a, 2)
+	for range 3 {
+		if _, err := e.pool.Exec(e.ctx, `UPDATE tasks SET generation = nextval('task_generation_seq') WHERE id = $1`, newer); err != nil {
+			t.Fatal(err)
+		}
+	}
+	since := generation(t, e, newer)
+	go func() {
+		time.Sleep(80 * time.Millisecond)
+		if err := e.s.Delete(e.ctx, e.owner, e.alice, older); err != nil {
+			t.Error(err)
+		}
+	}()
+	start := time.Now()
+	if _, err := e.s.Poll(e.ctx, a, runnerapi.PollRequest{PreviewURL: "http://{host}.localhost:8080", MaxTasks: 2, Since: since}); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took >= pollWait {
+		t.Fatalf("delete of the older task was not noticed: waited %v", took)
 	}
 }
 

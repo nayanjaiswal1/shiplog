@@ -404,7 +404,7 @@ func (s *Service) Delete(ctx context.Context, cur workspaces.Current, userID, id
 		return nil
 	}
 	if _, err := tx.Exec(ctx,
-		`UPDATE tasks SET desired = 'deleted', generation = generation + 1, updated_at = now(),
+		`UPDATE tasks SET desired = 'deleted', generation = nextval('task_generation_seq'), updated_at = now(),
 		        state = CASE WHEN runner_id IS NULL THEN 'closed' ELSE state END,
 		        closed_at = CASE WHEN runner_id IS NULL THEN now() ELSE closed_at END
 		 WHERE id = $1`, id); err != nil {
@@ -493,7 +493,7 @@ func (s *Service) Approve(ctx context.Context, cur workspaces.Current, userID, s
 		return fmt.Errorf("tasks: approve: %w", err)
 	}
 	if _, err := tx.Exec(ctx,
-		`UPDATE tasks SET generation = generation + 1, updated_at = now() WHERE project_id = $1 AND state <> 'closed'`,
+		`UPDATE tasks SET generation = nextval('task_generation_seq'), updated_at = now() WHERE project_id = $1 AND state <> 'closed'`,
 		p.ID); err != nil {
 		return fmt.Errorf("tasks: wake tasks: %w", err)
 	}
