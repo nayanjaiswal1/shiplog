@@ -1,0 +1,26 @@
+# Example: every preview host goes to the runner's proxy, which finds the task by the first
+# label and checks the ticket or cookie. Replace preview.example.com with your preview domain
+# (a wildcard DNS record *.preview.example.com pointing at the ingress) and set
+# SHIPLOG_PREVIEW_URL=https://{host}.preview.example.com. The wildcard certificate needs a
+# DNS-01 issuer. Without a domain, use nip.io: host "*.<ingress IP>.nip.io", no tls block,
+# SHIPLOG_PREVIEW_URL=http://{host}.<ingress IP>.nip.io.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: shiplog-runner
+  namespace: shiplog-runner
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-dns
+    # Dev servers keep WebSockets (hot reload) open; nginx-based controllers close idle ones after 60s.
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-body-size: 100m
+spec:
+  tls:
+    - hosts: ["*.preview.example.com"]
+      secretName: shiplog-preview-tls
+  rules:
+    - host: "*.preview.example.com"
+      http:
+        paths:
+          - { path: /, pathType: Prefix, backend: { service: { name: shiplog-runner, port: { number: 8080 } } } }

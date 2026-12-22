@@ -1,0 +1,45 @@
+# What the runner may do, cluster-wide. Only the kinds a task namespace holds; no secrets,
+# configmaps, RBAC, exec or volumes. admission.yaml narrows every write to the runner's
+# own "sl-<instance>-" namespaces, so these cluster-wide rights cannot touch other apps.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: shiplog-runner
+  namespace: shiplog-runner
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: shiplog-runner
+rules:
+  - apiGroups: [""]
+    resources: [namespaces]
+    verbs: [get, list, watch, create, patch, delete]
+  - apiGroups: [""]
+    resources: [resourcequotas, limitranges, services]
+    verbs: [get, list, create, patch, delete]
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies]
+    verbs: [get, list, create, patch, delete]
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get, list, create, patch, delete]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, create, delete]
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: shiplog-runner
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: shiplog-runner
+subjects:
+  - kind: ServiceAccount
+    name: shiplog-runner
+    namespace: shiplog-runner

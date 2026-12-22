@@ -1,0 +1,64 @@
+# Kubernetes itself, not the runner's code, keeps the runner inside its own namespaces.
+# Every write by the runner's ServiceAccount is refused unless its namespace (for a
+# Namespace object: its name) starts with "sl-<instance>-". On top of that, the runner's
+# namespaces must enforce Pod Security "restricted" (so a runner bug or a stolen token cannot
+# start a privileged pod) and its Services must be ClusterIP (previews are reached only
+# through the runner's proxy, which checks the ticket).
+#
+# <instance> comes from the ConfigMap shiplog-runner-instance in namespace shiplog-runner
+# (key "instance", shown on the runner in the dashboard). The runner cannot edit it: it has
+# no rights on ConfigMaps. Without that ConfigMap every runner write is refused.
+# Needs Kubernetes 1.30 or later (admissionregistration.k8s.io/v1).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: shiplog-runner
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["*"]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE, DELETE, CONNECT]
+        resources: ["*", "*/*"]
+        scope: "*"
+  matchConditions:
+    - name: runner
+      expression: request.userInfo.username == 'system:serviceaccount:shiplog-runner:shiplog-runner'
+  variables:
+    - name: instance
+      expression: "has(params.data) && 'instance' in params.data ? params.data['instance'] : ''"
+    - name: isNamespace
+      expression: request.resource.group == '' && request.resource.resource == 'namespaces'
+    # Deletes carry no object, so a Namespace is named by request.name there.
+    - name: target
+      expression: "variables.isNamespace ? (object != null ? object.metadata.name : request.name) : request.namespace"
+  validations:
+    - expression: variables.instance.matches('^[a-z0-9]{1,20}$')
+      message: shiplog-runner-instance ConfigMap needs data.instance (lower-case letters and digits)
+    - expression: variables.target.startsWith('sl-' + variables.instance + '-')
+      messageExpression: "'shiplog-runner may only change namespaces starting with sl-' + variables.instance + '-, not \"' + variables.target + '\"'"
+    - expression: >-
+        !variables.isNamespace || request.subResource != '' || object == null ||
+        (has(object.metadata.labels) && 'pod-security.kubernetes.io/enforce' in object.metadata.labels &&
+        object.metadata.labels['pod-security.kubernetes.io/enforce'] == 'restricted')
+      message: shiplog-runner namespaces must carry pod-security.kubernetes.io/enforce=restricted
+    - expression: >-
+        request.resource.group != '' || request.resource.resource != 'services' || object == null ||
+        !has(object.spec.type) || object.spec.type == 'ClusterIP'
+      message: shiplog-runner may only create ClusterIP Services
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: shiplog-runner
+spec:
+  policyName: shiplog-runner
+  validationActions: [Deny]
+  paramRef:
+    name: shiplog-runner-instance
+    namespace: shiplog-runner
+    parameterNotFoundAction: Deny
