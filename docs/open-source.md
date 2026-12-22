@@ -1,0 +1,47 @@
+# Open-source checklist
+
+The repo stays private until every "must" is done. Building can continue meanwhile.
+
+## Must, before going public
+
+- [ ] **Decide what happens to `kit`.** shiplog and MindForge both depend on it, and it is private, so nobody else can build shiplog. Recommended: **make `kit` public** under the same licence. shiplog uses it throughout the backend and the UI, so copying it in would leave two versions to maintain.
+- [ ] **Remove MindForge data.** `backend/internal/core/testdata/lms.json` and `lms-CHANGELOG.md` hold real PR titles and file paths from the MindForge repo, and stay in git history after deletion. Replace them with made-up data. Check `docs/screenshots` too.
+- [ ] **Decide about history.** Publishing the current repo publishes all old commits and branches. Recommended: publish a fresh repo with a clean first commit and keep the old one private.
+- [ ] **Secret scan** of exactly what will be published, for shiplog and `kit`. First scan, 2026-12-21, gitleaks over all branches: 6 matches in shiplog and 2 in `kit`, all in `secrets_test.go` (test keys). Confirm those keys were never used anywhere, then add them to an allowlist. Run the scan in CI.
+- [ ] **Licence.** Recommended: Apache-2.0. Check that dependencies allow it.
+- [ ] **Two ways to install**: Kubernetes files for web, API, runner and Postgres, and one command with Docker Compose for people without a cluster. Today only Kubernetes files without the runner exist.
+- [ ] **Sign-in for self-hosters** without the maintainer's GitHub App: a guided way to create their own.
+- [ ] **Public images** on GHCR, or build locally by default.
+- [ ] **`SECURITY.md`**: how to report a problem, and what container isolation does not protect against.
+- [ ] **Move personal deployment files out**: `deploy/deploy-k3s.sh`, `deploy/k8s/k3s` (they name `shiplog.sadhaklab.in` and the ideapad) and the machine-specific `.claude/skills/repo-cleanup`.
+- [ ] **CI without private access**, so a contributor's PR can pass.
+- [ ] **Check provider terms** for running Claude Code and Codex with a user's own login.
+- [ ] **Check the name** "shiplog" for conflicts.
+
+## Should
+
+- [ ] `CONTRIBUTING.md`, issue templates, code of conduct
+- [ ] A small sample project that shows a full-stack preview
+- [ ] README: what it is, one picture, install, first task
+- [ ] Telemetry: none
+- [ ] How to add a coding agent or data service, with the contract tests
+
+## How a stranger will use it
+
+The goal. **None of this works yet.**
+
+1. Clone the repo and run one command. It needs only Docker. People with a Kubernetes cluster use the install files instead.
+2. Open `localhost`. A setup page creates their own GitHub App in a few clicks, using GitHub's app manifest flow, and signs them in.
+3. Add their own Claude or Codex key.
+4. Pick a repo. The AI drafts `.shiplog/preview.yml`; they approve it.
+5. Write the first task and open its preview. A sample project is there to try first.
+
+Their code, keys and data stay on their machine, apart from what goes to GitHub and to the AI provider they chose. They never need the maintainer's server.
+
+Blocking this today: `kit` is private, there is no licence, no one-command install and no guided GitHub setup, and the tasks feature is not built.
+
+## Decisions for the owner
+
+1. Make `kit` public, or copy it into shiplog?
+2. Fresh public history, or publish the existing one?
+3. Apache-2.0?

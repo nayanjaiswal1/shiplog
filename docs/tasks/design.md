@@ -1,0 +1,689 @@
+# Tasks: technical design
+
+Status: draft, waiting for approval. Product side: [spec.md](spec.md). Shiplog today: [../design.md](../design.md).
+
+Nothing here has been built or measured. Points marked **check** must be proved in the milestone named.
+
+## 1. What changes in shiplog
+
+| Today | With tasks |
+|---|---|
+| "Metadata only. Source code is never stored." | Still true for the server and its database, with one addition: chat events can quote code, so they are kept only as long as the task. Code itself lives on the runner's machine, in the task's volume. |
+| "No model cost" | Still true for shiplog: the user's own key or login pays |
+| GitHub App permissions are read-only | Tasks need write access to Contents, Pull requests and Deployments. Existing installs must approve it. Without it, everything except tasks keeps working. |
+| `opened` / `synchronize` PR webhooks change nothing (`ghsync/webhook.go`, `route()`) | They also create or update a preview |
+| "Agent" means the browser agent (`internal/agent`, `/agent`) | Unchanged. New code says **coding agent** (`internal/coding`). |
+
+## 2. Parts
+
+```
+ browser ──► web (Next.js) ──► API (shiplog serve) ──► Postgres (shiplog's own)
+    │                                ▲
+    │                                │ HTTPS, runner calls out with its own token
+    │                                │
+    └── preview links ─────► shiplog-runner ──► Kubernetes API (Docker: milestone 7)
+                               │  proxy, model gateway, cleanup
+                               │
+                               ├─ namespace task 12: agent · frontend · backend · redis
+                               ├─ namespace task 13: agent · frontend
+                               ├─ namespace shared data: postgres · minio
+                               └─ namespace shared backend, one for each project
+```
+
+| Part | Does | Never does |
+|---|---|---|
+| **web** | Screens | Talks to the runner directly |
+| **API** | Tasks, templates, settings, events, GitHub calls; owns the database | Touches the cluster; runs repo code |
+| **runner** | Containers, agents, data, proxy, cleanup | Accepts incoming control calls; talks to shiplog's database |
+
+- The runner is a new program, `backend/cmd/shiplog-runner`, in the same Go module and release. It runs as one pod in the cluster it controls.
+- It calls **out** to the API, so later machines or clusters need no open port.
+- Only the runner may change the cluster. The public web app and API never can.
+- The proxy is Go's standard `httputil.ReverseProxy` inside the runner, because it must know which previews sleep in order to wake them.
+
+### Kubernetes first, Docker second
+
+| | Kubernetes (first) | Docker (before the public release) |
+|---|---|---|
+| Why | Already running on the owner's server; limits, network rules and grouped delete are built in; grows to many machines | Most new users have Docker and no cluster |
+| One task is | a namespace | a network plus labelled containers |
+| Limits | `ResourceQuota`, `LimitRange` | set on each container |
+| Network rules | `NetworkPolicy` | firewall rules or a filtering proxy |
+| Many machines | the cluster places the pods | one runner for each machine |
+| Stronger isolation | `RuntimeClass` (gVisor, Kata) | not planned |
+
+**Preferred way for Docker users:** a small k3s inside Docker (milestone 7), so only the Kubernetes column is built. The Docker column is the fallback if that does not work well.
+
+If both are ever built, they sit behind the same `Runtime` interface and pass the same contract test. Everything outside `runtime/` must not know which one is used.
+
+### Why not something existing?
+
+| Option | Reason |
+|---|---|
+| The existing `dv` script | Right idea and a good source of settings, but it shares the server's home folder and logins with the pods, runs one preview at a time and knows only three projects |
+| Docker Compose for each task | Cannot decide shared or new data, sleep, or reuse waiting workspaces |
+| Helm or Argo CD for each task | More tools to install, and neither knows about agents, sleep or data |
+| Traefik alone | See the proxy point above. The cluster's ingress still stands in front of the runner. |
+| Building on sandboxd or Agor | See [spec.md](spec.md#4-what-already-exists) |
+
+## 3. Code layout
+
+```
+backend/cmd/shiplog-runner/     start-up and commands
+backend/internal/
+  tasks/          API side: tasks, templates, settings, events, permissions
+  runnerapi/      API side: endpoints the runner calls
+  gitprovider/    interface + github/
+  preview/
+    config/       read and check preview.yml
+    plan/         shared-or-new rules; settings merge; no side effects
+    runtime/      interface + kubernetes/, later docker/
+    data/         interface + postgres/ redis/ minio/
+    proxy/        host name → container, sleep, wake
+    ledger/       what was created, cleanup
+  coding/         interface + claude/ codex/, gateway/ for model keys
+frontend/app/(app)/tasks/
+```
+
+`plan` is pure: input in, decisions out. That makes the rules cheap to test and lets the "What will be created" screen use the same code as the runner.
+
+Generic parts belong in `kit` by the repo's rule 1. Reuse what is there: `secrets` (encryption), `authtoken` (runner tokens), `storage` (MinIO), `netguard` (address deny list), `pagination`, `httputil`.
+
+## 4. Plug-in points
+
+Each provider is one package plus one registration line. Shapes, not final code:
+
+```go
+// coding: one per agent CLI
+type Agent interface {
+    Name() string
+    Check(ctx context.Context, cred Credential) error           // is the login usable?
+    Command(t Turn) (Exec, error)                               // what to run for one message
+    Parse(line []byte) ([]Event, error)                         // CLI output → common events
+}
+
+// data: one per kind of service
+type Service interface {
+    Kind() string
+    Choose(need Need, shared Server) Choice                     // shared or new, with the reason
+    Create(ctx context.Context, c Choice, owner Owner) (Values, error)
+    Reset(ctx context.Context, owner Owner) error
+    Delete(ctx context.Context, owner Owner) error              // safe to repeat
+}
+
+// runtime: one per container system
+type Runtime interface {
+    Create(ctx context.Context, s Spec) (ID, error)
+    Start(ctx context.Context, id ID) error
+    Stop(ctx context.Context, id ID, grace time.Duration) error
+    Exec(ctx context.Context, id ID, e Exec) (Stream, error)
+    List(ctx context.Context, labels map[string]string) ([]Container, error)
+    Delete(ctx context.Context, id ID) error                    // safe to repeat
+}
+
+// gitprovider: one per host
+type Provider interface {
+    CloneToken(ctx context.Context, repo Repo) (Token, error)   // read-only, one repo
+    PushToken(ctx context.Context, repo Repo) (Token, error)    // write, one repo, short-lived
+    OpenPR(ctx context.Context, p PRInput) (PR, error)
+    UpsertComment(ctx context.Context, pr PR, marker, body string) error
+    ListOpenPRs(ctx context.Context, repo Repo, cursor string) ([]PR, string, error)
+    ParseWebhook(r *http.Request) (Event, error)
+}
+```
+
+- LMS already runs Docker and Kubernetes behind one `ContainerRuntime` (`mindforge/backend/internal/labs/runtime.go`). Take its shape and its lessons, not the code.
+- Each interface has **one shared contract test** that every provider must pass.
+- Do not add a method for a provider that does not exist yet.
+
+## 5. Life of a task
+
+```
+queued → preparing → working ⇄ needs_you
+                        │  ▲
+                        ▼  │ message
+                      ready → pr_open → closed
+any of these → failed | stopped → (continue) → working
+```
+
+The API stores what the user **wants** (`desired`: running, stopped, deleted). The runner reports what **is** (`state`). The runner repeatedly makes the second match the first. A lost message or a restart therefore repairs itself.
+
+| Step | Who | What |
+|---|---|---|
+| 1 | API | Check permission and limits, merge settings, save task and final settings |
+| 2 | Runner | Claim it with a 60-second lease, renewed every 20 seconds |
+| 3 | Runner | Take a waiting workspace or make one; fetch the base branch; create the task branch |
+| 4a | Runner | Start the agent |
+| 4b | Runner | At the same time: create data, start services, open the route |
+| 5 | Runner | Stream events and logs to the API |
+| 6 | Runner | On finish: run the checks, report changed files, set `ready` |
+| 7 | Runner + API | PR: runner pushes, API opens the PR and writes the comment |
+| 8 | Runner | On close or delete: clean up, then report `closed` |
+
+**A lost lease** does not start a second copy. A started task belongs to its runner, because its code and data are there. Only that runner can take it back, and it first looks for the containers that already exist. If the machine is gone, the task shows "Runner offline". Moving a task to another machine comes later.
+
+**Agent before data.** The agent can read and edit code at once. Until the database is ready, commands that need it fail, so the first message tells the agent that services are starting and a file `/run/shiplog/status` shows when they are ready.
+
+## 6. Settings and templates
+
+Merge, in `preview/plan`:
+
+```
+final = built_in
+for layer in [project_default, chosen_template, task_changes]:
+    for each field set in layer:
+        rules      → append
+        env        → merge by name, later wins
+        others     → replace
+        remember the source of the field
+limits = min(limits, instance ceiling)
+check: agent connected, model known, branch exists, types defined in the config
+```
+
+- Unknown fields are errors.
+- The result and the sources are stored on the task (`settings`, `sources`).
+- `POST /tasks/resolve` runs the same code without saving, for the preview panel.
+
+What the agent receives, in this order: shiplog's short system note (where services are, how to see logs, do not push), template and task rules, text before the prompt, the prompt, text after it. The repo's own `CLAUDE.md` or `AGENTS.md` is read by the CLI itself.
+
+## 7. Containers
+
+### 7.1 One namespace for each task
+
+- Name: `sl-<instance>-<task>`. Everything of the task is inside, so deleting the namespace deletes all of it.
+- Every task can use port 3000, because each service has its own address in its own namespace.
+- Services reach each other by name, such as `http://backend:8090`.
+- Nothing is opened to the outside except the runner's proxy, through one wildcard ingress.
+- Each namespace gets a `ResourceQuota`, a `LimitRange`, the network rules of 7.4 and the `restricted` Pod Security level **before** any pod starts.
+- Waiting workspaces are namespaces too. A namespace cannot be renamed, so its name is a random id and the task is a label on it.
+
+On Docker the same idea is one network for each task, with the runner joined to it.
+
+### 7.2 Containers of a full-stack task
+
+| Container (its own pod) | Image | Gets |
+|---|---|---|
+| `agent` | project image + agent CLI | code volume, the task's data values, gateway address |
+| `frontend`, `backend` | project image | code volume, own environment values |
+| `redis` | `redis:7-alpine` | nothing else |
+
+The agent can run tests because it has the project's tools and the task's own database. The services never see a model credential.
+
+All pods of a task share one code volume. The usual k3s volume type can be used from one node only, so a task's pods are kept on the same node.
+
+### 7.3 Hardening
+
+Non-root user, all capabilities dropped, no privilege escalation, default seccomp, limits on memory, CPU and processes, no host folders, no host network, and **no Kubernetes token in the pod**. Pod Security `restricted` refuses a pod that breaks most of these, even if the runner has a bug. The LMS lab pods already run in a similar way.
+
+**The runner's own rights.** It must create and delete namespaces, which is a strong right: on its own it could also delete unrelated ones. So:
+
+- Its role lists only the kinds it needs and leaves out cluster settings, nodes and other roles.
+- An admission policy in the cluster refuses any change by the runner outside namespaces that start with `sl-<instance>-`. This is checked by Kubernetes, not by our code (**check**, milestone 1).
+- The ideapad also runs real apps, so this must work before the runner is installed there for good.
+
+The k3s default volume type does not enforce a size. The runner checks volume sizes and stops a task that passes its limit (**check**, milestone 3).
+
+### 7.4 Outgoing traffic
+
+Public internet is allowed, since installs and docs need it. Blocked: private ranges, the server itself, the cloud metadata address, the Kubernetes API, shiplog's API and database, other tasks, every other app in the cluster. Allowed exceptions: cluster DNS, the shared data servers and the model gateway, on their ports only.
+
+This is a `NetworkPolicy` in each namespace. Things to prove (**check**, milestone 1):
+
+| Risk | Answer |
+|---|---|
+| The cluster ignores network policies (some do) | The runner tests it at start and refuses to run tasks if blocking does not work |
+| Rules start a moment after the pod | A first step in each pod waits until a blocked address really is blocked |
+| The server's own address may be treated differently | Tested by itself; if open, a firewall rule on the server closes it |
+| Private addresses outside the usual ranges, such as Tailscale's `100.64.0.0/10` | Listed explicitly |
+
+An admin can turn the protection off for a machine. The screen then shows it.
+
+### 7.5 Fast start
+
+Slow parts and the answer to each:
+
+| Slow part | Answer |
+|---|---|
+| Building the toolchain | The default image has Go, Node, Bun and Python. A project may name its own image. |
+| Installing packages | Done once in `prepare`; the result is kept for each project and copied into new tasks |
+| Cloning | A bare copy of the repo for each project on the runner; a task only fetches what is new |
+| Creating the workspace | A few waiting workspaces: pods started, code at a recent base commit |
+| Migrating and seeding | Copy a ready template database |
+| Building after each edit | Dev servers with live reload; no image build |
+
+- "Project image" below means the toolchain image plus the kept result of `prepare`. Milestone 1 uses ready-made images only. Building a project's own Dockerfile inside the cluster needs a separate build tool (BuildKit) and comes in milestone 6.
+- The project image is rebuilt when a file in `prepare.watch` changes on the base branch, or after 7 days. The old one is used until the new one works.
+- Waiting workspaces: 1 for each project used in the last day, by default. They count toward memory limits and are the first thing removed when memory is short.
+- A waiting workspace holds **no** secrets, credentials or task data. Those are added when it is assigned.
+- Caches are never shared between projects, or with fork PRs.
+
+### 7.6 Sleep and wake
+
+- No request for the idle time (default 30 minutes) and no working agent: scale the pods to zero. Volume and data stay.
+- An open live-reload connection does not count as a visit, or a forgotten tab would keep a preview awake.
+- A visit shows a "waking up" page that reloads itself, and starts the pods.
+- After 14 days asleep, the task's owner is asked whether to delete it. Nothing is deleted automatically except when a PR closes or a user deletes the task.
+
+### 7.7 The shared backend
+
+- One for each project, from the base branch, with its own data. Started by the first UI-only task, sleeping like any preview.
+- Updated when the base branch changes and no UI-only task is working.
+- UI-only tasks reach it through the runner's proxy, never by joining its network.
+
+**When a UI-only task leaves its folders:** the runner watches the changed files. Any change outside `types.ui` pauses backend routing, creates the task's data, starts its own backend and then points the frontend at it. The shared backend never runs a task's code.
+
+## 8. Proxy and links
+
+- On a server or cluster: `https://<name>.<your preview domain>`, with a wildcard DNS record and certificate, and a sign-in in front. One wildcard ingress sends all of them to the runner.
+- On a private network without a domain, a name service such as `nip.io` works, as `dv` does today with the server's Tailscale address. That service then sees the names people look up.
+- On one computer with Docker: `http://<name>.preview.localhost:<port>`.
+- Names are `<task number>-<project>`, plus random letters on public servers so they cannot be guessed.
+- WebSockets pass through, which live reload needs.
+- **Showing it inside the dashboard.** Many apps forbid being framed. For previews only, the proxy replaces `X-Frame-Options` and `frame-ancestors` with the dashboard's address. If an app still refuses, "open in new tab" works.
+- **Cookies.** Previews use another host name than the dashboard. The proxy also removes shiplog's own cookies from forwarded requests, and drops any `Set-Cookie` whose domain is wider than the preview's host.
+- Apps that check the host or origin need the preview address. For MindForge: `NEXT_ALLOWED_DEV_ORIGINS`, `FRONTEND_URL`, `CORS_EXTRA_ORIGINS`.
+
+## 9. Data
+
+### 9.1 Postgres
+
+Names: database and login are both `sl_<instance>_<task>`.
+
+Prepare a template once for each project and set of migrations:
+
+1. Create the database as administrator, and the extensions the config names. `pg_stat_statements`, which MindForge uses, needs an administrator; task logins must not be one.
+2. Run migrations and seed as a temporary login, `sl_<instance>_<project>_tpl`.
+3. Close it to connections. Postgres refuses to copy a database that is in use.
+
+For a task:
+
+```sql
+CREATE ROLE sl_x_12 LOGIN PASSWORD '…' CONNECTION LIMIT 40;
+CREATE DATABASE sl_x_12 TEMPLATE sl_x_mindforge_tpl;       -- owned by the administrator for now
+REVOKE CONNECT ON DATABASE sl_x_12 FROM PUBLIC;
+-- connected to sl_x_12:
+REASSIGN OWNED BY sl_x_mindforge_tpl TO sl_x_12;           -- copied tables keep their old owner
+-- then:
+ALTER DATABASE sl_x_12 OWNER TO sl_x_12;
+```
+
+- `REASSIGN OWNED` also moves databases owned by the old login. The template database must therefore belong to the administrator, never to the template login. This gets its own test.
+- Postgres lets every login connect to new databases by default, so the `REVOKE` is required on the template and on each copy.
+- Postgres 18 can clone files for near-instant copies on some disks. Use it when available; do not depend on it.
+- The template is keyed by a hash of the migration and seed files, so a change on the base branch makes a new one.
+- The task's own migrations run when its backend starts, on its own copy.
+- Delete: end connections, `DROP DATABASE … WITH (FORCE)`, `DROP ROLE`.
+
+### 9.2 Redis
+
+Its own container by default, 64 MB, no saving to disk. A shared Redis is safe only if the app puts a prefix on every key **and** channel. MindForge uses fixed names for keys and for its invalidation channel, and no prefix setting was found, so it gets its own.
+
+If the config sets `prefix_env`, the shared server is used with a login limited to that prefix (`~prefix:* &prefix:*`), so a missed prefix fails loudly instead of leaking.
+
+### 9.3 MinIO
+
+One bucket and one login for each task, with a policy for that bucket only. Seed files are copied in from a folder in the repo. Delete empties the bucket, then removes it and the login.
+
+### 9.4 Seeds
+
+Seeds must be made-up data. Copying production data is not supported.
+
+## 10. Coding agents
+
+### 10.1 How they run
+
+One process for each message, inside the `agent` container, printing one JSON event per line:
+
+| | Claude Code (2.1.353 checked) | Codex (0.147.0 checked) |
+|---|---|---|
+| Run | `claude -p --output-format stream-json --verbose` | `codex exec --json` |
+| Continue | `--resume <session>` | `codex exec resume <session>` |
+| Model | `--model`, `--effort` | `-m`, `-c` |
+| Extra rules | `--append-system-prompt` | written into the first message |
+| Permissions | `--permission-mode bypassPermissions` | `--dangerously-bypass-approvals-and-sandbox` |
+
+- The flags were read from each tool's help text. The runs themselves are a **check** for milestones 2 and 6.
+- Turning off the CLI's own prompts is acceptable only because the container is the boundary. It must never be done on the host.
+- One process for each message means a crash loses at most one turn, and switching agents is simple.
+- CLI versions are pinned in the agent image and updated by a normal PR with recorded output as test data.
+
+### 10.2 Common events
+
+`message`, `thinking` (only if the CLI gives it), `tool_started`, `tool_finished`, `file_changed`, `question`, `usage`, `turn_finished`, `error`. An unknown line is stored as `raw` and shown folded, never dropped and never fatal.
+
+Large tool output is cut to 16 KB for each event; the full text stays on the runner until the task is deleted.
+
+### 10.3 Switching agent
+
+Sessions cannot move between CLIs. The new agent gets the code as it is, plus a handover: the original prompt, later messages, the last summary and the list of changed files. The chat shows where the switch happened.
+
+### 10.4 Messages while it works
+
+They are queued and sent as the next turn. **Stop** ends the process, keeps the files and session, and the next message continues.
+
+## 11. Git
+
+- The workspace has a normal clone with **no** credentials. The agent may commit; it cannot push. At the end of each turn the runner commits anything left over, so no work is lost.
+- **Getting work out safely.** The agent controls the workspace's `.git` folder, and git runs programs named in its config and hooks. So a token must never be used there:
+  1. Inside the task's container, with no token: `git bundle create` for the task branch.
+  2. In a clean throwaway container: fetch from the bundle into a fresh clone.
+  3. Check that the branch name is the task's and the history starts from the known base commit.
+  4. Push with a short-lived token limited to that repo. Never force.
+- **The API** opens the PR and writes the comment, so the runner never holds a token that can do that.
+- PR title and body are drafted by the agent and shown for editing first. Automatic draft PRs skip that step.
+- Shiplog never merges or approves a PR.
+
+## 12. PR previews
+
+| Event | Result |
+|---|---|
+| Opened, reopened | Create preview; comment with the link |
+| New push | Update code in the same preview; same link, same data |
+| Closed, merged | Remove everything |
+| Marked with a "no preview" label | Remove, do not recreate |
+
+- Installs without a public address receive no webhooks, so the runner asks the API every minute and the API checks open PRs with a conditional request.
+- One comment for each PR, found by a hidden marker and edited in place, plus a GitHub deployment status.
+- Webhook handling keeps today's rules: verified, stored once by delivery id, queued in the same transaction.
+- **Fork PRs** wait for approval of **each new commit** and get no secrets.
+- A PR that changes `.shiplog/` uses the base branch's version until an admin approves the new one.
+- A `localhost` link works only on that machine, and the comment says so.
+
+## 13. Cleanup
+
+Leftovers are the most likely bug, so this is designed first.
+
+1. **Record before create.** `creating` is written, then the thing is made, then `created`.
+2. **Marks.** Namespaces, and Docker objects later, carry the labels `shiplog.instance` and `shiplog.task`. Databases, logins and buckets use the `sl_<instance>_<task>` name.
+3. **Fixed order**: close route → stop all pods → drop database, bucket and logins → delete the namespace and wait until it is gone → close record. The record comes last because a namespace can get stuck while deleting; the dashboard then says what holds it.
+4. **Every step can be repeated.** "Already gone" is success.
+5. **Repair loop** on start and every 5 minutes:
+
+| Record | Real thing | Action |
+|---|---|---|
+| yes, wanted | exists | nothing |
+| yes, wanted | missing | recreate, or mark the preview broken |
+| yes, being deleted | exists | continue deleting |
+| yes, being deleted | missing | close the record |
+| **no** | exists with our mark | **show to the user; do not delete** |
+
+6. It deletes only what has **both** a record and a matching mark.
+7. A step that fails 5 times is shown in the dashboard with the exact name of what is left.
+
+The runner keeps its records in a local file until it can report to the API, so cleanup works while the API is down.
+
+## 14. Tables
+
+Migration `008_tasks.sql`. All queries go through the project's workspace and the existing visibility check. Sketch:
+
+```sql
+CREATE TABLE runners (
+    id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    workspace_id UUID REFERENCES workspaces(id) ON DELETE CASCADE,   -- NULL: shared by the install
+    name         TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 100),
+    labels       TEXT[] NOT NULL DEFAULT '{}',         -- a project can ask for a label
+    token_hash   TEXT NOT NULL UNIQUE,
+    version      TEXT NOT NULL DEFAULT '',
+    capacity     JSONB NOT NULL DEFAULT '{}',        -- memory, cpu, limits, in use
+    last_seen_at TIMESTAMPTZ,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE preview_configs (
+    id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    repo_id     UUID NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+    sha256      TEXT NOT NULL,                       -- file plus the image or Dockerfile it names
+    parsed      JSONB NOT NULL,
+    approved_by UUID REFERENCES users(id) ON DELETE SET NULL,
+    approved_at TIMESTAMPTZ,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (repo_id, sha256)
+);
+
+CREATE TABLE project_secrets (
+    project_id UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    name       TEXT NOT NULL CHECK (name ~ '^[A-Z][A-Z0-9_]{0,99}$'),
+    value_enc  TEXT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (project_id, name)
+);
+
+CREATE TABLE task_templates (
+    id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    workspace_id UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    project_id   UUID REFERENCES projects(id) ON DELETE CASCADE,   -- NULL: whole workspace
+    name         TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 100),
+    settings     JSONB NOT NULL DEFAULT '{}',
+    is_default   BOOLEAN NOT NULL DEFAULT false,
+    created_by   UUID REFERENCES users(id) ON DELETE SET NULL,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (NOT is_default OR project_id IS NOT NULL)
+);
+CREATE UNIQUE INDEX task_templates_default_idx ON task_templates (project_id) WHERE is_default;
+
+CREATE TABLE tasks (
+    id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    project_id   UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    repo_id      UUID NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+    number       INT  NOT NULL,                      -- 1, 2, 3 within the project
+    kind         TEXT NOT NULL CHECK (kind IN ('task', 'pr_preview')),
+    title        TEXT NOT NULL,
+    prompt       TEXT NOT NULL DEFAULT '',
+    settings     JSONB NOT NULL,                     -- final, never changed by a template edit
+    sources      JSONB NOT NULL,
+    base_sha     TEXT NOT NULL DEFAULT '',
+    branch       TEXT NOT NULL,
+    pr_number    INT,
+    desired      TEXT NOT NULL DEFAULT 'running' CHECK (desired IN ('running', 'stopped', 'deleted')),
+    state        TEXT NOT NULL DEFAULT 'queued',
+    state_reason TEXT NOT NULL DEFAULT '',
+    preview      TEXT NOT NULL DEFAULT 'none',
+    preview_url  TEXT NOT NULL DEFAULT '',
+    runner_id    UUID REFERENCES runners(id) ON DELETE SET NULL,
+    lease_until  TIMESTAMPTZ,
+    created_by   UUID REFERENCES users(id) ON DELETE SET NULL,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (project_id, number)
+);
+CREATE UNIQUE INDEX tasks_open_pr_idx ON tasks (repo_id, pr_number)
+    WHERE pr_number IS NOT NULL AND state <> 'closed';
+CREATE INDEX tasks_due_idx ON tasks (created_at) WHERE state = 'queued';
+
+CREATE TABLE task_messages (
+    id         BIGSERIAL PRIMARY KEY,
+    task_id    UUID NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    user_id    UUID REFERENCES users(id) ON DELETE SET NULL,
+    body       TEXT NOT NULL,
+    settings   JSONB NOT NULL DEFAULT '{}',          -- agent, model or rules from here on
+    status     TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'sent', 'done', 'failed')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE task_events (
+    task_id    UUID NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    seq        BIGINT NOT NULL,                      -- given by the runner; repeats are ignored
+    kind       TEXT NOT NULL,
+    body       JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (task_id, seq)
+);
+
+CREATE TABLE task_resources (
+    task_id    UUID NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    kind       TEXT NOT NULL,                        -- container, network, volume, database, …
+    name       TEXT NOT NULL,
+    shared     BOOLEAN NOT NULL DEFAULT false,
+    reason     TEXT NOT NULL DEFAULT '',
+    state      TEXT NOT NULL CHECK (state IN ('creating', 'created', 'deleting', 'deleted')),
+    last_error TEXT NOT NULL DEFAULT '',
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (task_id, kind, name)
+);
+
+CREATE TABLE task_limits (                           -- no row: the install's defaults
+    workspace_id UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    user_id      UUID REFERENCES users(id) ON DELETE CASCADE,        -- NULL: whole workspace
+    max_awake    INT CHECK (max_awake > 0),
+    max_memory   BIGINT CHECK (max_memory > 0),
+    UNIQUE NULLS NOT DISTINCT (workspace_id, user_id)
+);
+
+CREATE TABLE workspace_agent_keys (                  -- API keys only, never CLI logins
+    id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    workspace_id UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    provider     TEXT NOT NULL,
+    name         TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 100),
+    value_enc    TEXT NOT NULL,
+    last4        TEXT NOT NULL,
+    paused_at    TIMESTAMPTZ,
+    limits       JSONB NOT NULL DEFAULT '{}',        -- tokens per task and day, models, requests a minute
+    project_ids  UUID[],                             -- NULL: every project
+    created_by   UUID REFERENCES users(id) ON DELETE SET NULL,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE agent_usage (                           -- written by the gateway, read for Usage and limits
+    task_id    UUID NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    key_ref    TEXT NOT NULL,                        -- which key, never its value
+    model      TEXT NOT NULL,
+    day        DATE NOT NULL,
+    requests   INT NOT NULL DEFAULT 0,
+    tokens_in  BIGINT NOT NULL DEFAULT 0,
+    tokens_out BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (task_id, key_ref, model, day)
+);
+
+CREATE TABLE agent_credentials (
+    user_id    UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    provider   TEXT NOT NULL,                        -- claude, codex
+    kind       TEXT NOT NULL CHECK (kind IN ('api_key', 'cli_login')),
+    value_enc  TEXT NOT NULL DEFAULT '',             -- empty for cli_login: it stays on the runner
+    last4      TEXT NOT NULL DEFAULT '',
+    paused_at  TIMESTAMPTZ,
+    limits     JSONB NOT NULL DEFAULT '{}',
+    checked_at TIMESTAMPTZ,
+    PRIMARY KEY (user_id, provider)
+);
+```
+
+**A trap to solve in the migration:** deleting a project or workspace cascades to its tasks, and the record of what to clean up would vanish with them. So deleting a project with live tasks is refused until those tasks are closed, and the runner's local record is a second line of defence.
+
+`users.anthropic_key_enc` already exists for the browser agent. Reuse it as the Claude API key instead of asking twice.
+
+## 15. API
+
+Same rules as today: session or MCP token, CSRF for browsers, keyset pages, `[]` not `null`.
+
+| Method and path | Purpose |
+|---|---|
+| `GET /api/tasks?project=&state=&agent=&cursor=` | list |
+| `POST /api/projects/{id}/tasks` | create; `Idempotency-Key` stops double clicks |
+| `POST /api/projects/{id}/tasks/resolve` | final settings, sources and data choices, without starting |
+| `GET /api/tasks/{id}` | detail with resources |
+| `POST /api/tasks/{id}/messages` | send a message; may change agent, model or rules |
+| `POST /api/tasks/{id}/stop`, `/continue`, `/restart`, `/reset-data` | actions |
+| `POST /api/tasks/{id}/pull-request` | title, body, draft |
+| `DELETE /api/tasks/{id}?discard=true` | delete; without `discard`, unpushed work gives `409` |
+| `GET /api/tasks/{id}/events` | live stream, continues from `Last-Event-ID` |
+| `GET /api/tasks/{id}/changes`, `/logs?service=` | changed files, logs; asked from the runner and not stored |
+| `GET/POST/PATCH/DELETE /api/task-templates` | templates |
+| `GET/PUT /api/projects/{id}/preview-config`, `POST …/approve` | config |
+| `PUT/DELETE /api/projects/{id}/secrets/{name}` | write-only secrets |
+
+The live stream follows the browser agent, which already uses server-sent events (`internal/agent/http.go`).
+
+**Runner endpoints**, with a runner token:
+
+| Path | Purpose |
+|---|---|
+| `POST /api/runner/hello` | version, capacity; gets limits |
+| `POST /api/runner/poll` | waits up to 25 seconds for work: tasks to match, messages, questions such as "send changes for task 12" |
+| `POST /api/runner/tasks/{id}/events` | batches of events and state, with sequence numbers |
+| `POST /api/runner/tasks/{id}/answers/{request}` | changes and logs that were asked for |
+| `POST /api/runner/tasks/{id}/tokens` | clone or push token for that task's repo only |
+| `POST /api/runner/tasks/{id}/secrets` | values that task's config names |
+
+A runner can ask only about tasks assigned to it. API and runner refuse to work together if their major versions differ, and say which one to update.
+
+MCP gets `create_task`, `task_status` and `send_task_message` once the screens work.
+
+## 16. Limits
+
+Starting values, corrected after milestone 1:
+
+| Limit | Default |
+|---|---|
+| Memory for a task | 4 GB |
+| Memory for all tasks | set by the admin; suggested: 60% of what is free when the runner is installed, so other apps keep their share |
+| Running previews | what fits in that memory, at most 5 |
+| Agent run time for a message | 60 minutes |
+| Idle before sleep | 30 minutes |
+| Processes in a container | 512 |
+| Volume for a task | 10 GB |
+| Waiting workspaces | 1 for each recently used project |
+| Tasks waiting for each user | 20 |
+
+A MindForge preview is allowed up to 4 GB today (2 GB for each of two services), and its build tools can use that. The ideapad had about 5.7 GB free of 11.7 GB on 2026-12-21. That is room for about one full-stack MindForge task plus one or two UI-only tasks awake, a guess until milestone 1 measures it. UI-only tasks and sleep therefore matter.
+
+### 16.1 Many users: who goes next
+
+Limits apply at four levels, and all must have room: machine, workspace, person, task.
+
+When there is room, the next task is chosen like this:
+
+1. Leave out tasks whose workspace or person is at a limit.
+2. Take the workspace with the least memory in use, then the person in it with the least.
+3. Take that person's oldest task.
+4. Put it on a machine the project may use, with enough free memory. Prefer one that already has the project's image.
+
+So a person with 20 waiting tasks does not block someone with one. The choice is made in one database transaction, so two machines cannot take the same task or pass a limit together.
+
+### 16.2 Many machines
+
+- **Kubernetes:** one runner for each cluster. Adding a server to the cluster is enough; Kubernetes places the pods. Runners in other clusters can be added too.
+- **Docker:** one runner for each machine.
+- "Machine" below means whatever one runner controls. Each has its own token, its own shared Postgres and MinIO, and its own template databases and images.
+- Preview links must reach the right machine. Each runner has its own preview domain, such as `*.m1.preview.example.com`, so no central router is needed.
+- Adding a machine: create a token in Settings, start the runner. Removing one: stop giving it tasks, close or delete its tasks, then remove it.
+
+### 16.3 Between workspaces
+
+- Images, caches and template databases belong to a project and are never shared with another.
+- Shared Postgres and MinIO use a login for each task. A workspace can choose its own servers instead.
+- Every event, log, file and token request is checked against the task's workspace, on the API side.
+- `runtime_class` on a runner selects stronger isolation, such as gVisor or Kata. A public service must also give each workspace its own data servers. Sign-up by strangers stays off until both exist and are tested.
+
+## 17. Seeing what happens
+
+- Runner logs are structured and carry the task number. Secrets are replaced before writing.
+- Each preparation step records its time, shown in Details and used for the speed goals.
+- `shiplog-runner doctor` checks the cluster or Docker, rights, memory, disk, network rules, API connection and leftovers.
+- No telemetry is sent anywhere.
+
+## 18. Tests
+
+| Level | Covers |
+|---|---|
+| Unit | config errors, settings merge, shared-or-new rules, who goes next, event parsing from recorded CLI output |
+| Contract | every provider of each interface |
+| Real cluster (a small k3s in CI), later real Docker too | start, isolation, kill at each step of create and delete, sleep and wake |
+| Real Postgres / MinIO / Redis | one task cannot open another's data; `REASSIGN OWNED` case |
+| Two workspaces | every endpoint refuses the other workspace; limits hold when two runners ask at once |
+| Fake agent | a small program that prints recorded events, so CI needs no model key |
+| Browser | create, message, preview, delete; 375px; light and dark |
+| By hand before release | real Claude and Codex, real GitHub PR and fork |
+
+## 19. Main risks
+
+| Risk | Answer |
+|---|---|
+| Memory | UI-only tasks, sleep, limits; measured in milestone 1 |
+| Runner could harm other apps in the cluster | Admission policy and quota, proved in milestone 1 before a lasting install |
+| Network rules not enforced | First thing to prove in milestone 1; the runner refuses to work without them |
+| Two runtimes to maintain | One interface, one contract test; Docker starts only when Kubernetes works end to end |
+| Projects that cannot run from one file | Try MindForge, shiplog and FMS before release |
+| Containers are not a full wall | Said plainly in [security.md](security.md); trusted teams only until stronger isolation exists |
+| Agent CLIs change their output | Pinned versions, unknown lines tolerated, recorded tests |
+| Provider login rules change | API keys always work; terms checked again before release |
+| Scope: shiplog is already large | Tasks stay hidden until a runner is connected; milestones can stop at any point |

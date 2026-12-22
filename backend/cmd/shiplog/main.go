@@ -96,6 +96,9 @@ func run(worker bool) error {
 		WriteTimeout:      2 * time.Minute,
 		IdleTimeout:       2 * time.Minute,
 	}
+	// Shutdown does not cancel request contexts; runner long polls would
+	// outlive its budget, so they are answered as soon as it starts.
+	srv.RegisterOnShutdown(app.tasks.StopPolls)
 	errc := make(chan error, 1)
 	go func() {
 		slog.Info("shiplog listening", "addr", app.cfg.Addr, "worker", worker, "version", version,
