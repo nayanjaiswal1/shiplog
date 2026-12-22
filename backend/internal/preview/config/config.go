@@ -37,30 +37,6 @@ const (
 	maxReadyPathLen = 1024
 )
 
-// Config is a parsed preview.yml.
-type Config struct {
-	Version  int
-	Image    string
-	Services []Service // sorted by Name
-}
-
-// Service is one long-running process.
-type Service struct {
-	Name, Dir, Run string
-	Port           int
-	Public         bool
-	Ready          string            // "" = TCP check
-	ReadyTimeout   time.Duration     // default 120s
-	MemoryMiB      int               // default 1024
-	Env            map[string]string // raw, may hold ${...}
-}
-
-// Values fill the ${...} references of a task.
-type Values struct {
-	PreviewURL, PreviewHost string
-	Key                     []byte // task preview key, for ${random.*}
-}
-
 var (
 	// RFC 1035 label: a Kubernetes Service name and a DNS host in the task.
 	serviceRE = regexp.MustCompile(`^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$`)

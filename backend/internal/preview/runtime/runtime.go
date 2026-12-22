@@ -24,9 +24,17 @@ type Spec struct {
 	// CodeURL is fetched by each pod's first container and unpacked (gzip
 	// tar, one top-level folder stripped) into /code. Reachable only from
 	// inside the cluster.
-	CodeURL  string
-	Services []Service
-	Limits   Limits
+	CodeURL string
+	// PreparedURL, when set, is a gzip tar with top folders "code/" and
+	// "home/" (the kept result of prepare). Every pod except a Job with
+	// UploadURL unpacks it into /code and $HOME before the code itself.
+	PreparedURL string
+	Services    []Service
+	// Jobs run once each, before or beside the services. A Job is created
+	// once by name and never changed; Ensure deletes this task's Jobs (and
+	// their Secrets) that are not in the list.
+	Jobs   []Job
+	Limits Limits
 }
 
 // Service is one long-running process of the preview.
@@ -40,6 +48,35 @@ type Service struct {
 	ReadySecs int               // how long a start may take before it fails
 	Env       map[string]string // final values, no ${...} left
 	MemoryMiB int
+	// NoCode skips the code and prepared downloads and their volumes, for
+	// data containers such as the task's Redis.
+	NoCode bool
+}
+
+// Job is a command that runs to completion in the task's namespace: the
+// project's prepare, or the migrate and seed of a database template.
+type Job struct {
+	Name  string // DNS label, unique in the task, at most 40 characters
+	Image string
+	Run   string // shell script, run with sh -ec in /code
+	Env   map[string]string
+	// SecretEnv is kept in a Secret named after the Job, given only to the
+	// container that runs Run, and deleted with the Job.
+	SecretEnv map[string]string
+	// UploadURL, when set: after Run succeeds, a second container (the
+	// runtime's tool image, which has curl) packs every file under /code
+	// that the code archive did not contain, as "code/...", and all of
+	// $HOME, as "home/...", into a gzip tar and POSTs it here.
+	UploadURL   string
+	MemoryMiB   int
+	TimeoutSecs int // the Job fails after this long
+}
+
+// JobStatus is one Job's outcome.
+type JobStatus struct {
+	Done    bool   // finished successfully
+	Failed  bool   // finished with an error or ran past TimeoutSecs
+	Message string // on failure: the last lines of its output (not redacted)
 }
 
 // Limits of the whole namespace.
@@ -60,6 +97,9 @@ type Status struct {
 	// a registry refused once ("web: ImagePullBackOff: node:22"); they matter
 	// only when a service is still not ready after its ready_timeout.
 	Waiting []string
+	// Jobs are the task's Jobs by name; a Job that is still running has a
+	// zero JobStatus, one that does not exist has no entry.
+	Jobs map[string]JobStatus
 }
 
 // Found is a namespace with this runner's labels, used by the repair loop.

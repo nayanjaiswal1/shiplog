@@ -31,6 +31,8 @@ const (
 	PathPoll  = "/api/runner/poll"             // POST PollRequest → PollResponse
 	PathState = "/api/runner/tasks/{id}/state" // POST StateReport → 204
 	PathCode  = "/api/runner/tasks/{id}/code"  // GET → application/gzip tar of the task's commit
+	// PathSecrets: POST SecretsRequest → SecretsResponse (milestone 1b).
+	PathSecrets = "/api/runner/tasks/{id}/secrets"
 )
 
 // Desired states, set by users through the API.
@@ -94,7 +96,12 @@ type Task struct {
 	Desired    string `json:"desired"`
 	State      string `json:"state"`
 	Repo       string `json:"repo"`   // owner/name, lower case
+	Ref        string `json:"ref"`    // branch or tag the task was started from
 	Commit     string `json:"commit"` // 40 hex
+	// Project is the project's id; "" once the project was deleted (the
+	// task can then only be deleted). It keys the project image and the
+	// database template, so tasks of one project share them.
+	Project string `json:"project"`
 	// PreviewHost is the first DNS label of the preview link.
 	PreviewHost string `json:"preview_host"`
 	// PreviewKey (base64, 32 bytes) signs preview tickets and derives the
@@ -167,3 +174,30 @@ func CheckPreviewURL(tmpl string) error {
 	}
 	return nil
 }
+
+// SecretsRequest asks for the project secrets a task's approved preview.yml
+// names. The API answers 409 unless ConfigSHA256 is approved for the task's
+// project and the task is desired running and not closed, and 400 when a
+// name is not one the config names (prepare.secrets or ${secrets.NAME}).
+type SecretsRequest struct {
+	ConfigSHA256 string   `json:"config_sha256"`
+	Names        []string `json:"names"` // 1..MaxSecrets, each ValidSecretName
+}
+
+// SecretsResponse holds the values found; Missing lists requested names the
+// project has no value for, sorted. Values is never null.
+type SecretsResponse struct {
+	Values  map[string]string `json:"values"`
+	Missing []string          `json:"missing"`
+}
+
+// Bounds of project secrets, shared by the user API and the runner.
+const (
+	MaxSecrets     = 100      // per project
+	MaxSecretValue = 16 << 10 // bytes
+)
+
+var secretNameRe = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,99}$`)
+
+// ValidSecretName reports whether n is a valid project secret name.
+func ValidSecretName(n string) bool { return secretNameRe.MatchString(n) }
