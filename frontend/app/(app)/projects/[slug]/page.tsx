@@ -1,14 +1,15 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { ArrowLeft, FileText, FlaskConical, GitCompareArrows, GitMerge, Radio, Tag } from "lucide-react";
+import { ArrowLeft, FileText, FlaskConical, GitCompareArrows, GitMerge, KeyRound, Play, Radio, Tag } from "lucide-react";
 import { apiGet } from "@nayanjaiswal1/kit/api/server";
 import { Button } from "@nayanjaiswal1/kit/ui/button";
 import { Card } from "@nayanjaiswal1/kit/ui/card";
 import { EmptyState } from "@nayanjaiswal1/kit/ui/empty-state";
 import { PageHeader } from "@nayanjaiswal1/kit/ui/page-header";
 import { RelativeTime } from "@/components/relative-time";
-import type { ProjectDetail } from "@/lib/types";
+import type { Page, ProjectDetail, Runner } from "@/lib/types";
 import { activeWorkspace, canManage } from "@/lib/workspace";
+import { StartPreview } from "../../tasks/start-preview";
 import { AddRepoForm } from "./add-repo-form";
 import { RemoveRepoButton } from "./remove-repo-button";
 import { SyncPanel } from "./sync-panel";
@@ -25,7 +26,12 @@ const dateFmt = new Intl.DateTimeFormat("en", { day: "numeric", month: "short", 
 
 export default async function ProjectPage({ params }: Params) {
   const { slug } = await params;
-  const [{ project, versions, unreleased }, ws] = await Promise.all([apiGet<ProjectDetail>(`/api/projects/${encodeURIComponent(slug)}`), activeWorkspace()]);
+  // Runners: only the first page, to know whether one exists.
+  const [{ project, versions, unreleased }, ws, runners] = await Promise.all([
+    apiGet<ProjectDetail>(`/api/projects/${encodeURIComponent(slug)}`),
+    activeWorkspace(),
+    apiGet<Page<Runner>>("/api/runners"),
+  ]);
   const manage = canManage(ws);
   const [latest, previous] = versions;
   const compareHref = (from: string, to: string) =>
@@ -53,6 +59,12 @@ export default async function ProjectPage({ params }: Params) {
             Tests
           </Link>
         </Button>
+        <Button variant="outline" asChild>
+          <Link href={`/projects/${project.slug}/secrets`} className="hover:no-underline">
+            <KeyRound aria-hidden />
+            Secrets
+          </Link>
+        </Button>
         {latest && previous ? (
           <Button asChild>
             <Link href={compareHref(previous.name, latest.name)} className="hover:no-underline">
@@ -61,6 +73,19 @@ export default async function ProjectPage({ params }: Params) {
             </Link>
           </Button>
         ) : null}
+        {runners.items.length ? (
+          <StartPreview project={{ slug: project.slug, name: project.name }} />
+        ) : (
+          <span className="flex flex-col items-start gap-1">
+            <Button disabled aria-describedby="no-runner-hint">
+              <Play aria-hidden />
+              Start preview
+            </Button>
+            <span id="no-runner-hint" className="text-xs text-muted-foreground">
+              Needs a runner. <Link href="/settings/runners">{manage ? "Add a runner" : "See runners"}</Link>
+            </span>
+          </span>
+        )}
       </PageHeader>
 
       <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_20rem]">

@@ -442,3 +442,6 @@ export interface Runner {
   open_tasks: number;
   created_at: string;
 }
+
+/** GET /api/projects/{slug}/secrets item. Values are never sent back. */
+export type ProjectSecret = { name: string; updated_at: string; updated_by: { login: string } | null };
