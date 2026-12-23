@@ -3,10 +3,11 @@
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { apiAction, type ActionResult } from "@nayanjaiswal1/kit/api/server";
-import type { Page, ProjectDetail, Runner, TaskDetail, TaskMessage } from "@/lib/types";
-import { SLUG_PATTERN } from "@/lib/validation";
+import type { Page, ProjectDetail, ResolveResult, Runner, TaskDetail, TaskMessage } from "@/lib/types";
+import { REPO_PATTERN, SLUG_PATTERN } from "@/lib/validation";
 import { MODEL_PATTERN, promptError } from "../settings/coding-agents/rules";
 import { SHA256, UUID } from "./ids";
+import { settingsInputSchema, type SettingsInput } from "./settings-form";
 
 function taskPath(id: string): string {
   if (!UUID.test(id)) throw new Error("invalid task id");
@@ -29,15 +30,55 @@ export async function projectRepos(slug: string): Promise<ActionResult<{ full_na
 }
 
 // ponytail: no Idempotency-Key header; kit apiAction cannot send headers. The form blocks double submits; add the header once kit takes one.
-export async function createTask(input: { project: string; repo: string; ref: string; title: string; prompt?: string; key?: string }): Promise<ActionResult> {
+export async function createTask(input: {
+  project: string;
+  repo: string;
+  ref: string;
+  title: string;
+  prompt?: string;
+  key?: string;
+  settings?: SettingsInput;
+}): Promise<ActionResult> {
   if (!SLUG_PATTERN.test(input.project)) return { error: "Pick a project.", fieldErrors: { project: "Pick a project." } };
-  const { prompt, key, ...rest } = input;
+  const { prompt, key, settings, ...rest } = input;
   const agent = agentFields({ body: prompt ?? "", key }, true);
   if (!("ok" in agent)) return agent;
-  const res = await apiAction<TaskDetail>("POST", "/api/tasks", { ...rest, ...(prompt?.trim() ? { prompt, key: agent.key } : {}) });
+  const parsed = parseSettings(settings);
+  if (!parsed.ok) return parsed.invalid;
+  const res = await apiAction<TaskDetail>("POST", "/api/tasks", {
+    ...rest,
+    ...(prompt?.trim() ? { prompt, key: agent.key } : {}),
+    ...(parsed.settings ? { settings: parsed.settings } : {}),
+  });
   if (!res.ok || !res.data) return { error: res.error ?? "Could not start the preview.", fieldErrors: res.fieldErrors, status: res.status };
   revalidatePath("/tasks");
   redirect(`/tasks/${res.data.id}`);
+}
+
+function parseSettings(settings: unknown): { ok: true; settings?: SettingsInput } | { ok: false; invalid: Invalid } {
+  if (settings === undefined) return { ok: true };
+  const parsed = settingsInputSchema.safeParse(settings);
+  if (parsed.success) return { ok: true, settings: parsed.data };
+  const message = "These settings cannot be used. Check them and try again.";
+  return { ok: false, invalid: { error: message, fieldErrors: { settings: message }, status: 422 } };
+}
+
+/** Final settings, their sources and what will be created, before a task starts (contracts m3 §5.6). */
+export async function resolveTask(input: { project: string; repo: string; ref: string; settings?: SettingsInput }): Promise<ActionResult<ResolveResult>> {
+  if (!SLUG_PATTERN.test(input.project) || !REPO_PATTERN.test(input.repo) || !input.ref.trim() || input.ref.length > 255) {
+    return { error: "Pick a project, a repo and a branch first." };
+  }
+  const parsed = parseSettings(input.settings);
+  if (!parsed.ok) return parsed.invalid;
+  const res = await apiAction<ResolveResult>("POST", "/api/tasks/resolve", {
+    project: input.project,
+    repo: input.repo,
+    ref: input.ref.trim(),
+    ...(parsed.settings ? { settings: parsed.settings } : {}),
+  });
+  if (!res.ok || !res.data) return res;
+  // The API returns [] for lists; guard anyway so the panel never maps null.
+  return { ok: true, data: { ...res.data, choices: res.data.choices ?? [], problems: res.data.problems ?? [] } };
 }
 
 /** Checks a prompt, model and key at the boundary; optional allows an empty prompt (Start preview without Claude). */
