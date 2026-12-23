@@ -57,6 +57,23 @@ func Run(t *testing.T, newEnv func(t *testing.T) Env) {
 		}
 	})
 
+	t.Run("clone token", func(t *testing.T) {
+		e := newEnv(t)
+		tok, err := e.Provider.CloneToken(ctx, e.Repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u, err := url.Parse(tok.Remote)
+		if tok.Token == "" || tok.Username == "" || !tok.ExpiresAt.After(time.Now()) || err != nil || u.Scheme != "https" || !strings.Contains(u.Path, e.Repo) {
+			t.Fatalf("clone token %+v", tok)
+		}
+		// Deny takes write permissions only: reading still works.
+		e.Deny()
+		if _, err := e.Provider.CloneToken(ctx, e.Repo); err != nil {
+			t.Fatalf("clone token after deny: %v", err)
+		}
+	})
+
 	t.Run("denied", func(t *testing.T) {
 		e := newEnv(t)
 		pr(e, 7, gitprovider.PROpen, false)

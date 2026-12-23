@@ -118,8 +118,8 @@ func commentState(t commentTask) string {
 		return "waiting for an admin to approve commit " + t.head[:7]
 	case t.state == runnerapi.StateNeedsApproval:
 		return "waiting for approval of the new preview config"
-	case t.state == runnerapi.StateReady:
-		return "live"
+	case t.state == runnerapi.StateReady || t.state == runnerapi.StateAsleep:
+		return "live" // opening the link wakes a sleeping preview
 	case t.state == runnerapi.StateFailed:
 		line, _, _ := strings.Cut(strings.TrimSpace(t.detail), "\n")
 		if line == "" {

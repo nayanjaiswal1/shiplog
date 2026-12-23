@@ -107,12 +107,22 @@ func mapErr(err error) error {
 // PushToken implements gitprovider.Provider. The token is never cached: the
 // runner revokes it after the push.
 func (p *provider) PushToken(ctx context.Context, repo string) (gitprovider.PushToken, error) {
+	return p.repoToken(ctx, repo, "write")
+}
+
+// CloneToken implements gitprovider.Provider: contents read, this repo only,
+// never cached.
+func (p *provider) CloneToken(ctx context.Context, repo string) (gitprovider.PushToken, error) {
+	return p.repoToken(ctx, repo, "read")
+}
+
+func (p *provider) repoToken(ctx context.Context, repo, level string) (gitprovider.PushToken, error) {
 	if err := checkRepo(repo); err != nil {
 		return gitprovider.PushToken{}, err
 	}
-	tok, exp, err := p.app.ScopedToken(ctx, p.inst, repo, map[string]string{"contents": "write"})
+	tok, exp, err := p.app.ScopedToken(ctx, p.inst, repo, map[string]string{"contents": level})
 	if err != nil {
-		return gitprovider.PushToken{}, fmt.Errorf("ghprovider: push token: %w", err)
+		return gitprovider.PushToken{}, fmt.Errorf("ghprovider: contents %s token: %w", level, err)
 	}
 	return gitprovider.PushToken{Token: tok, ExpiresAt: exp, Username: "x-access-token",
 		Remote: p.webURL + "/" + repo + ".git", RevokeURL: p.app.BaseURL() + "/installation/token"}, nil

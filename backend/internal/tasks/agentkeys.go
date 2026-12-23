@@ -54,9 +54,25 @@ func writeAPIError(w http.ResponseWriter, err error) bool {
 var (
 	errKeyName     = apiError{status: http.StatusConflict, msg: "A key with this name exists."}
 	errTooManyKeys = apiError{status: http.StatusConflict, msg: "At most 20 keys of each kind are allowed."}
-	errKeyRefused  = apiError{status: http.StatusUnprocessableEntity, field: "value", msg: "Anthropic refused this key."}
-	errKeyCheck    = apiError{status: http.StatusBadGateway, msg: "Could not reach Anthropic to check the key. Try again."}
 )
+
+// agentInfo is what the API says about each agent of plan.Agents: its
+// name, the company whose API keys it uses, their prefix, and the sentence
+// of a task that has no key for it.
+var agentInfo = map[string]struct{ label, company, prefix, noKey string }{
+	"claude": {"Claude Code", "Anthropic", "sk-ant-", "Choose a Claude API key, or add one in Settings → Coding agents."},
+	"codex":  {"Codex", "OpenAI", "sk-", "Choose an OpenAI API key for Codex, or add one in Settings → Coding agents."},
+}
+
+// keyRefused is the provider's refusal of a key value.
+func keyRefused(provider string) error {
+	return apiError{status: http.StatusUnprocessableEntity, field: "value", msg: agentInfo[provider].company + " refused this key."}
+}
+
+// keyCheckFailed: the provider could not be asked about a key.
+func keyCheckFailed(provider string) error {
+	return apiError{status: http.StatusBadGateway, msg: "Could not reach " + agentInfo[provider].company + " to check the key. Try again."}
+}
 
 // Agent key bounds (contracts §4.1).
 const (
@@ -209,8 +225,8 @@ func keyValueProblem(provider, v string) string {
 			return "The key has characters a key cannot have."
 		}
 	}
-	if provider == "claude" && !strings.HasPrefix(v, "sk-ant-") {
-		return "An Anthropic API key starts with sk-ant-."
+	if a, ok := agentInfo[provider]; ok && !strings.HasPrefix(v, a.prefix) {
+		return "An " + a.company + " API key starts with " + a.prefix + "."
 	}
 	return ""
 }
@@ -295,9 +311,9 @@ func (s *Service) checkKey(ctx context.Context, provider, value string) error {
 	err := a.Check(ctx, value)
 	switch {
 	case errors.Is(err, coding.ErrKeyRefused):
-		return errKeyRefused
+		return keyRefused(provider)
 	case err != nil:
-		return errKeyCheck
+		return keyCheckFailed(provider)
 	}
 	return nil
 }

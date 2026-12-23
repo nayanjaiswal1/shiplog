@@ -37,6 +37,9 @@ func TestCreateInput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if a, _ := createInput(json.RawMessage(`{"project":"app","prompt":"x","agent":"codex"}`)); a.Settings.Agent == nil || *a.Settings.Agent != "codex" {
+		t.Fatalf("agent not set: %+v", a.Settings)
+	}
 	if in.Project != "app" || in.Ref != "feat/x" || in.Template != "builtin:ui-change" || in.IdempotencyKey != "k1" ||
 		in.Message == nil || in.Message.Body != "fix it" || in.Settings.Type == nil || *in.Settings.Type != "ui" || len(in.Settings.Rules) != 1 {
 		t.Fatalf("input = %+v", in)
@@ -51,6 +54,10 @@ func TestCreateInput(t *testing.T) {
 		{`{"project":"app","prompt":"x","idempotency_key":"` + strings.Repeat("k", 101) + `"}`, "idempotency_key:"},
 		{`{"project":"app","prompt":"x","settings":{"colour":"red"}}`, "settings: "},
 		{`{"project":"app","prompt":"x","settings":{"type":"huge"}}`, ""}, // values are checked by Merge in Create
+		{`{"project":"app","prompt":"x","agent":"codex"}`, ""},
+		{`{"project":"app","prompt":"x","agent":"codex","settings":{"agent":"codex"}}`, ""},
+		{`{"project":"app","prompt":"x","agent":"gpt"}`, "agent: Choose claude or codex."},
+		{`{"project":"app","prompt":"x","agent":"codex","settings":{"agent":"claude"}}`, "agent: settings.agent names another agent"},
 	} {
 		_, err := createInput(json.RawMessage(c.args))
 		if c.want == "" {
@@ -151,7 +158,7 @@ func TestTaskToolsDB(t *testing.T) {
 	us := users.New(pool, vault, gh.URL)
 	ws := workspaces.New(pool, us, nil)
 	store := projects.NewStore(pool)
-	inst := plan.Instance{MemoryMiB: 1024, MaxMemoryMiB: 8192, DiskMiB: 10240, MaxDiskMiB: 20480}
+	inst := plan.Instance{MemoryMiB: 1024, MaxMemoryMiB: 8192, DiskMiB: 10240, MaxDiskMiB: 20480, IdleMinutes: 30}
 	ts := tasks.New(pool, vault, ws, store, nil, tasks.Options{Instance: inst, MaxQueued: 20})
 	alice, err := us.UpsertFromToken(ctx, "tok-alice")
 	if err != nil {

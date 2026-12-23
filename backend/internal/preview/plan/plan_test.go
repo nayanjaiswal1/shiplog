@@ -10,7 +10,7 @@ import (
 	"github.com/nayanjaiswal1/shiplog/backend/internal/runnerapi"
 )
 
-var inst = Instance{MemoryMiB: 4096, MaxMemoryMiB: 6144, DiskMiB: 10240, MaxDiskMiB: 20480}
+var inst = Instance{MemoryMiB: 4096, MaxMemoryMiB: 6144, DiskMiB: 10240, MaxDiskMiB: 20480, IdleMinutes: 30}
 
 func ptr[T any](v T) *T { return &v }
 
@@ -68,6 +68,9 @@ func TestMergeRefuses(t *testing.T) {
 		{Partial{Env: map[string]string{"X": "a\x00"}}, "settings.env.X"},
 		{Partial{MemoryMiB: ptr(10)}, "settings.memory_mib"},
 		{Partial{DiskMiB: ptr(10)}, "settings.disk_mib"},
+		{Partial{IdleMinutes: ptr(4)}, "settings.idle_minutes"},
+		{Partial{IdleMinutes: ptr(1441)}, "settings.idle_minutes"},
+		{Partial{Agent: ptr("gpt")}, "settings.agent"},
 		// Each value passes alone, but together they would not fit tasks.settings.
 		{Partial{Env: bigEnv(20, 4000, "a")}, "settings.env"},
 		// Control characters grow 6x as JSON.
@@ -220,7 +223,7 @@ func TestMergeM4Refuses(t *testing.T) {
 		layers []Layer
 		field  string
 	}{
-		{[]Layer{{SourceTask, Partial{Agent: ptr("codex")}}}, "settings.agent"},
+		{[]Layer{{SourceTask, Partial{Agent: ptr("gpt")}}}, "settings.agent"},
 		{[]Layer{{SourceTask, Partial{Model: ptr("a b")}}}, "settings.model"},
 		{[]Layer{{SourceTask, Partial{Rules: []string{"  "}}}}, "settings.rules"},
 		{[]Layer{{SourceTask, Partial{Rules: []string{strings.Repeat("x", MaxRule+1)}}}}, "settings.rules"},
@@ -241,5 +244,26 @@ func TestMergeM4Refuses(t *testing.T) {
 		if !errors.As(err, &fe) || fe.Field != tc.field {
 			t.Errorf("%+v: err = %v, want field %s", tc.layers, err, tc.field)
 		}
+	}
+}
+
+func TestMergeIdleMinutes(t *testing.T) {
+	s, src, err := Merge(inst)
+	if err != nil || s.IdleMinutes != 30 || src["idle_minutes"] != SourceBuiltIn {
+		t.Fatalf("built-in: %d from %q, %v", s.IdleMinutes, src["idle_minutes"], err)
+	}
+	s, src, err = Merge(inst,
+		Layer{Source: SourceProject, Partial: Partial{IdleMinutes: ptr(5), Agent: ptr("codex")}},
+		Layer{Source: SourceTask, Partial: Partial{IdleMinutes: ptr(1440)}})
+	if err != nil || s.IdleMinutes != 1440 || src["idle_minutes"] != SourceTask || s.Agent != "codex" {
+		t.Fatalf("layers: %d from %q agent %q, %v", s.IdleMinutes, src["idle_minutes"], s.Agent, err)
+	}
+	bad := inst
+	bad.IdleMinutes = 4
+	if bad.Check() == nil {
+		t.Error("Check accepted 4 idle minutes")
+	}
+	if inst.Check() != nil {
+		t.Error("Check refused the test instance")
 	}
 }

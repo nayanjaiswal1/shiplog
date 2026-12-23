@@ -223,8 +223,8 @@ func TestTemplateMerge(t *testing.T) {
 		t.Fatalf("retry after template delete: %q %v, want %q", again, err, keyedID)
 	}
 	// A stored layer that no longer passes is the user's to fix.
-	dbtest.Exec(t, e.pool, `UPDATE task_templates SET settings = '{"agent": "codex"}' WHERE id = $1`, def.ID)
-	if _, err := e.s.Create(e.ctx, e.owner, e.alice, CreateInput{Project: "app", Repo: "acme/app", Ref: "main"}); fieldOf(err) != "settings.agent" {
+	dbtest.Exec(t, e.pool, `UPDATE task_templates SET settings = '{"idle_minutes": 2}' WHERE id = $1`, def.ID)
+	if _, err := e.s.Create(e.ctx, e.owner, e.alice, CreateInput{Project: "app", Repo: "acme/app", Ref: "main"}); fieldOf(err) != "settings.idle_minutes" {
 		t.Fatalf("stale default: %v", err)
 	}
 }

@@ -430,3 +430,18 @@ func TestToPRDeletedForkIsFork(t *testing.T) {
 		t.Fatalf("%+v", got)
 	}
 }
+
+func TestCloneTokenReadsOnly(t *testing.T) {
+	f, srv := newFakeGitHub(t)
+	p := New(testApp(t, srv.URL), inst, "https://github.com")
+	tok, err := p.CloneToken(context.Background(), "acme/web")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tok.Remote != "https://github.com/acme/web.git" || tok.Username != "x-access-token" {
+		t.Fatalf("clone token %+v", tok)
+	}
+	if len(f.mints) != 1 || fmt.Sprint(f.mints[0]) != fmt.Sprint(map[string]string{"contents": "read"}) {
+		t.Fatalf("token requests %v, want one contents:read", f.mints)
+	}
+}

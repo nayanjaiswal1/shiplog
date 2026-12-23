@@ -366,6 +366,18 @@ func badReport(format string, args ...any) error { return errBadReport{fmt.Sprin
 // ErrBadClose means a runner reported closed for a task still wanted.
 var ErrBadClose = errors.New("tasks: closed reported while desired is running")
 
+// cacheOrEmpty gives a runner from before milestone 6, which sends no
+// cache, an empty one.
+func cacheOrEmpty(c runnerapi.CacheReport) runnerapi.CacheReport {
+	if c.Images == nil {
+		c.Images = []runnerapi.ProjectImage{}
+	}
+	if c.Pool == nil {
+		c.Pool = []runnerapi.PoolWorkspace{}
+	}
+	return c
+}
+
 func validatePoll(req runnerapi.PollRequest) error {
 	if len(req.RunnerVersion) > maxVersionLen {
 		return badReport("runner_version is longer than %d characters", maxVersionLen)
@@ -392,6 +404,9 @@ func validatePoll(req runnerapi.PollRequest) error {
 		if !extensionRE.MatchString(e) {
 			return badReport("servers.postgres_extensions: %q is not an extension name", e)
 		}
+	}
+	if !runnerapi.ValidCacheReport(cacheOrEmpty(req.Cache)) {
+		return badReport("cache: at most %d images and %d pool workspaces, each with a project id and a key or commit", runnerapi.MaxCacheItems, runnerapi.MaxCacheItems)
 	}
 	if len(req.Leftovers) > runnerapi.MaxLeftovers {
 		return badReport("at most %d leftovers", runnerapi.MaxLeftovers)
@@ -453,6 +468,13 @@ func (s *Service) Poll(ctx context.Context, c caller, req runnerapi.PollRequest)
 	defer deadline.Stop()
 	tick := time.NewTicker(pollEvery)
 	defer tick.Stop()
+	answer := func(resp runnerapi.PollResponse) (runnerapi.PollResponse, error) {
+		var err error
+		if resp.Pool, err = s.poolTargets(context.WithoutCancel(ctx), c); err != nil {
+			return runnerapi.PollResponse{}, err
+		}
+		return resp, nil
+	}
 	for {
 		tasks, newest, err := s.runnerTasks(ctx, c.ID)
 		if err != nil {
@@ -460,15 +482,15 @@ func (s *Service) Poll(ctx context.Context, c caller, req runnerapi.PollRequest)
 		}
 		resp := runnerapi.PollResponse{Instance: c.Instance, Tasks: tasks}
 		if claimed > 0 || req.Since == 0 || newest > req.Since {
-			return resp, nil
+			return answer(resp)
 		}
 		select {
 		case <-ctx.Done():
-			return resp, nil
+			return answer(resp)
 		case <-s.stopPolls:
-			return resp, nil
+			return answer(resp)
 		case <-deadline.C:
-			return resp, nil
+			return answer(resp)
 		case <-tick.C:
 		}
 		if len(tasks) < req.MaxTasks {
@@ -520,6 +542,7 @@ func (s *Service) claim(ctx context.Context, c caller, req runnerapi.PollRequest
 	if leftovers == nil {
 		leftovers = []runnerapi.Leftover{}
 	}
+	cache := cacheOrEmpty(req.Cache)
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("tasks: begin poll: %w", err)
@@ -531,9 +554,9 @@ func (s *Service) claim(ctx context.Context, c caller, req runnerapi.PollRequest
 	var labels []string
 	if err := tx.QueryRow(ctx,
 		`UPDATE runners SET last_seen_at = now(), version = $2, preview_url = $3, max_tasks = $4,
-		        max_memory_mib = $5, task_memory_mib = $6, servers = $7, leftovers = $8
+		        max_memory_mib = $5, task_memory_mib = $6, servers = $7, leftovers = $8, cache = $9
 		 WHERE id = $1 RETURNING accepting, labels`,
-		c.ID, req.RunnerVersion, req.PreviewURL, req.MaxTasks, req.MaxMemoryMiB, req.TaskMemoryMiB, servers, leftovers,
+		c.ID, req.RunnerVersion, req.PreviewURL, req.MaxTasks, req.MaxMemoryMiB, req.TaskMemoryMiB, servers, leftovers, cache,
 	).Scan(&accepting, &labels); err != nil {
 		return 0, fmt.Errorf("tasks: runner seen: %w", err)
 	}
@@ -647,7 +670,8 @@ func (s *Service) runnerTasks(ctx context.Context, runnerID string) ([]runnerapi
 		        t.preview_host, t.preview_key_enc,
 		        COALESCE((SELECT array_agg(c.sha256 ORDER BY c.sha256) FROM preview_configs c
 		                  WHERE c.project_id = t.project_id AND c.approved_at IS NOT NULL), '{}'),
-		        t.kind, t.settings, COALESCE(t.backend_task_id::text, ''), t.pr_fork, tp.id, tp.status, tp.branch, t.pushed_sha = ''
+		        t.kind, t.settings, COALESCE(t.backend_task_id::text, ''), t.pr_fork, tp.id, tp.status, tp.branch, t.pushed_sha = '',
+		        t.namespace
 		 FROM tasks t
 		 LEFT JOIN task_pushes tp ON tp.task_id = t.id AND tp.status IN ('queued', 'running') AND t.desired = 'running'
 		 WHERE t.runner_id = $1 AND t.state <> 'closed' ORDER BY t.created_at, t.id`, runnerID)
@@ -667,7 +691,8 @@ func (s *Service) runnerTasks(ctx context.Context, runnerID string) ([]runnerapi
 		var x row
 		if err := r.Scan(&x.t.ID, &x.t.Number, &x.t.Generation, &x.t.Desired, &x.t.State, &x.t.Repo, &x.t.Ref, &x.t.Commit,
 			&x.t.Project, &x.t.BaseBranch, &x.t.PreviewHost, &x.enc, &x.t.ApprovedConfigs,
-			&x.t.Kind, &x.t.Settings, &x.t.BackendID, &x.t.Fork, &x.pushID, &x.pushStatus, &x.pushBranch, &x.newBranch); err != nil {
+			&x.t.Kind, &x.t.Settings, &x.t.BackendID, &x.t.Fork, &x.pushID, &x.pushStatus, &x.pushBranch, &x.newBranch,
+			&x.t.Namespace); err != nil {
 			return x, err
 		}
 		if x.pushID != nil {
@@ -740,6 +765,9 @@ func validateReport(rep *runnerapi.StateReport) error {
 			return badReport("a choice reason must be 1 to %d characters of text", maxReason)
 		}
 	}
+	if rep.Namespace != "" && !runnerapi.ValidNamespace(rep.Namespace) {
+		return badReport("namespace %q is not a namespace name", cutBytes(rep.Namespace, 100))
+	}
 	if rep.DiskUsedMiB != nil && *rep.DiskUsedMiB < 0 {
 		return badReport("disk_used_mib must not be negative")
 	}
@@ -765,12 +793,12 @@ func (s *Service) Report(ctx context.Context, c caller, taskID string, rep runne
 		return fmt.Errorf("tasks: begin report: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
-	var state, desired string
+	var state, desired, namespace string
 	var projectID *string
 	var hasPR bool
 	err = tx.QueryRow(ctx,
-		`SELECT state, desired, project_id::text, pr_number IS NOT NULL FROM tasks WHERE id = $1 AND runner_id = $2 FOR UPDATE`,
-		taskID, c.ID).Scan(&state, &desired, &projectID, &hasPR)
+		`SELECT state, desired, project_id::text, pr_number IS NOT NULL, namespace FROM tasks WHERE id = $1 AND runner_id = $2 FOR UPDATE`,
+		taskID, c.ID).Scan(&state, &desired, &projectID, &hasPR, &namespace)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -787,6 +815,18 @@ func (s *Service) Report(ctx context.Context, c caller, taskID string, rep runne
 	// task only moves towards closed from here.
 	if desired == runnerapi.DesiredDeleted && rep.State != runnerapi.StateDeleting && rep.State != runnerapi.StateClosed {
 		return nil
+	}
+	// A namespace is adopted once, before the task starts (contracts m6
+	// §5.3), so a restarted runner finds the task where it put it.
+	if rep.Namespace != "" {
+		switch state {
+		case runnerapi.StateQueued, runnerapi.StatePreparing, runnerapi.StateNeedsApproval:
+		default:
+			return badReport("a namespace is reported only before the task starts")
+		}
+		if namespace != "" && namespace != rep.Namespace {
+			return badReport("the task already has the namespace %s", namespace)
+		}
 	}
 	cfgSHA := ""
 	// A task whose project was deleted has nowhere to keep its config; it can
@@ -812,11 +852,15 @@ func (s *Service) Report(ctx context.Context, c caller, taskID string, rep runne
 		`UPDATE tasks SET state = $2, detail = $3, updated_at = now(),
 		        config_sha256 = CASE WHEN $4 = '' THEN config_sha256 ELSE $4 END,
 		        closed_at = CASE WHEN $2 = 'closed' THEN now() ELSE closed_at END,
-		        choices = COALESCE($5::jsonb, choices), disk_used_mib = COALESCE($6::int, disk_used_mib)
-		 WHERE id = $1`, taskID, rep.State, rep.Detail, cfgSHA, choices, disk); err != nil {
+		        choices = COALESCE($5::jsonb, choices), disk_used_mib = COALESCE($6::int, disk_used_mib),
+		        asleep_since = CASE WHEN $2 = 'asleep' THEN COALESCE(asleep_since, now()) END,
+		        namespace = CASE WHEN $7 = '' THEN namespace ELSE $7 END
+		 WHERE id = $1`, taskID, rep.State, rep.Detail, cfgSHA, choices, disk, rep.Namespace); err != nil {
 		return fmt.Errorf("tasks: update state: %w", err)
 	}
-	if hasPR && rep.State != state && commentStates[rep.State] {
+	// Sleeping and waking keep the link working: the comment stays "live".
+	wake := state == runnerapi.StateAsleep && rep.State == runnerapi.StateReady
+	if hasPR && rep.State != state && commentStates[rep.State] && !wake {
 		if err := enqueueComment(ctx, tx, taskID); err != nil {
 			return err
 		}

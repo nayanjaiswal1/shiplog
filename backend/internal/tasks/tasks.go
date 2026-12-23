@@ -152,6 +152,8 @@ type Summary struct {
 	PRNumber *int   `json:"pr_number"`
 	PRURL    string `json:"pr_url"`
 	PRState  string `json:"pr_state"`
+	// Milestone 6: when the task last fell asleep; nil unless asleep.
+	AsleepSince *time.Time `json:"asleep_since"`
 }
 
 // RunnerRef is the runner a task is assigned to.
@@ -207,6 +209,9 @@ type Detail struct {
 	Unpushed         bool         `json:"unpushed"`
 	CanPush          bool         `json:"can_push"`
 	CanApproveCommit bool         `json:"can_approve_commit"`
+
+	// Milestone 6: asleep for runnerapi.AskDeleteAfter and CanDelete.
+	AskDelete bool `json:"ask_delete"`
 }
 
 // PullRequest is Detail.pull_request.
@@ -251,7 +256,7 @@ const visibleTask = `t.workspace_id = $1 AND (
 
 const summaryCols = `t.id::text, t.number, t.title, p.slug, p.name, t.repo, t.ref, t.commit_sha,
 	t.desired, t.state, t.detail, u.login, t.created_at, t.updated_at, t.kind, t.type, t.agent, t.memory_mib,
-	t.pr_number, t.pr_url, t.pr_state`
+	t.pr_number, t.pr_url, t.pr_state, t.asleep_since`
 
 const summaryFrom = `FROM tasks t
 	LEFT JOIN projects p ON p.id = t.project_id
@@ -262,7 +267,7 @@ func scanSummary(row pgx.Row, extra ...any) (Summary, error) {
 	var slug, name, login *string
 	dest := append([]any{&s.ID, &s.Number, &s.Title, &slug, &name, &s.Repo, &s.Ref, &s.Commit,
 		&s.Desired, &s.State, &s.Detail, &login, &s.CreatedAt, &s.UpdatedAt, &s.Kind, &s.Type, &s.AgentName, &s.MemoryMiB,
-		&s.PRNumber, &s.PRURL, &s.PRState}, extra...)
+		&s.PRNumber, &s.PRURL, &s.PRState, &s.AsleepSince}, extra...)
 	if err := row.Scan(dest...); err != nil {
 		return s, err
 	}
@@ -386,7 +391,7 @@ func (s *Service) Get(ctx context.Context, cur workspaces.Current, userID, id st
 		d.Runner = &RunnerRef{ID: *runnerID, Name: *runnerName, Online: runnerOnline != nil && *runnerOnline}
 		// A shared backend has no public link (contract §5.2): the runner
 		// registers no route for it.
-		if sum.State == runnerapi.StateReady && sum.Kind != runnerapi.KindBackend && *previewTmpl != "" {
+		if openable(sum.State) && sum.Kind != runnerapi.KindBackend && *previewTmpl != "" {
 			d.PreviewURL = previewURL(*previewTmpl, previewHost)
 		}
 	}
@@ -394,6 +399,7 @@ func (s *Service) Get(ctx context.Context, cur workspaces.Current, userID, id st
 		d.Config = &ConfigView{SHA256: cfgSHA, Body: *cfgBody, Approved: cfgApproved}
 	}
 	d.CanDelete = cur.CanManage() || (createdBy != nil && *createdBy == userID)
+	d.AskDelete = askDelete(sum.AsleepSince, d.CanDelete, time.Now())
 	d.CanApprove = cur.CanManage() && d.Config != nil && !d.Config.Approved && sum.Project != nil
 	d.CanMessage = canMessage(cur, userID, sum.Kind, createdBy)
 	if sum.PRNumber != nil {
@@ -430,20 +436,29 @@ func (s *Service) Get(ctx context.Context, cur workspaces.Current, userID, id st
 }
 
 // fillM4Defaults gives tasks stored before milestone 4 the agent they ran
-// (the built-in one, as loadTask assumes) and built_in sources for the
+// (the built-in one, as loadTask assumes), tasks from before milestone 6
+// the idle time the runner applies to them, and built_in sources for the
 // fields they lack, so the API agrees with the runner and Compare.
 func fillM4Defaults(st *runnerapi.Settings, src plan.Sources) {
 	if st.Agent == "" {
 		st.Agent = plan.Agents[0]
 	}
+	if st.IdleMinutes == 0 {
+		st.IdleMinutes = runnerapi.DefaultIdleMinutes
+	}
 	if src == nil {
 		return
 	}
-	for _, k := range []string{"agent", "model", "prompt_before", "prompt_after", "labels"} {
+	for _, k := range []string{"agent", "model", "prompt_before", "prompt_after", "labels", "idle_minutes"} {
 		if _, ok := src[k]; !ok {
 			src[k] = plan.SourceBuiltIn
 		}
 	}
+}
+
+// openable: the preview has a link; a sleeping one wakes when opened.
+func openable(state string) bool {
+	return state == runnerapi.StateReady || state == runnerapi.StateAsleep
 }
 
 // previewURL fills a runner's link template with a task's host.
@@ -581,7 +596,7 @@ func (s *Service) Create(ctx context.Context, cur workspaces.Current, userID str
 		return "", err
 	}
 	if msg != nil {
-		if _, err := startAgent(ctx, tx, cur.ID, userID, id, &p.ID, settings.Agent, "", settings.Model, *msg, false); err != nil {
+		if _, err := startAgent(ctx, tx, cur.ID, userID, id, &p.ID, settings.Agent, "", settings.Model, *msg, "", false); err != nil {
 			return "", err
 		}
 	}
@@ -954,7 +969,7 @@ func (s *Service) Open(ctx context.Context, cur workspaces.Current, userID, id s
 	if err != nil {
 		return "", fmt.Errorf("tasks: load for open: %w", err)
 	}
-	if kind == runnerapi.KindBackend || state != runnerapi.StateReady || desired != runnerapi.DesiredRunning || tmpl == nil || *tmpl == "" {
+	if kind == runnerapi.KindBackend || !openable(state) || desired != runnerapi.DesiredRunning || tmpl == nil || *tmpl == "" {
 		return "", ErrNotReady
 	}
 	key, err := s.previewKey(keyEnc)
