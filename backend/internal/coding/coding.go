@@ -36,13 +36,22 @@ var ErrKeyRefused = errors.New("coding: the provider refused the key")
 
 // Upstream describes the provider's API for the gateway and the container.
 type Upstream struct {
-	BaseURL   string   // e.g. "https://api.anthropic.com"; nothing else is ever called
-	KeyHeader string   // request header that carries the key, e.g. "x-api-key"
+	BaseURL   string // e.g. "https://api.anthropic.com"; nothing else is ever called
+	KeyHeader string // request header that carries the key, e.g. "x-api-key"
+	// KeyPrefix comes before the key (and the pass) in KeyHeader, e.g.
+	// "Bearer " for "Authorization: Bearer <key>"; "" = the bare key.
+	KeyPrefix string
 	Paths     []string // the only POST paths the gateway forwards
+	// Headers are the request headers the gateway forwards besides
+	// Content-Type and Accept, canonical form; every other one is dropped.
+	Headers []string
 	// BaseURLEnv and KeyEnv are the CLI's settings for another API address
 	// and the key: the container gets the gateway address and the turn's
 	// pass in them, never the real key.
 	BaseURLEnv, KeyEnv string
+	// BaseURLPath is appended to the gateway address in BaseURLEnv, for a
+	// CLI whose base URL includes the API version (Codex: "/v1"); "" none.
+	BaseURLPath string
 }
 
 // Turn is one message to the agent.

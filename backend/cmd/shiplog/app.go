@@ -30,8 +30,7 @@ import (
 	"github.com/nayanjaiswal1/kit/secrets"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/agent"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/api"
-	"github.com/nayanjaiswal1/shiplog/backend/internal/coding"
-	"github.com/nayanjaiswal1/shiplog/backend/internal/coding/claude"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/coding/agents"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/config"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/ghsync"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/github"
@@ -132,7 +131,7 @@ func newApp(ctx context.Context) (*app, error) {
 	})
 	notes.Register(queue)
 	mcpAuth := mcpauth.New(pool, cfg.PublicURL)
-	taskService := tasks.New(pool, vault, ws, store, map[string]coding.Agent{claude.Name: claude.New("")},
+	taskService := tasks.New(pool, vault, ws, store, agents.All(),
 		tasks.Options{Instance: cfg.TaskInstance, MaxQueued: cfg.TaskMaxQueued, InstallAdmins: cfg.InstallAdmins,
 			Git: ghprovider.NewFactory(ghApp, ws.Installation, cfg.GitHubWebURL()), PublicURL: cfg.PublicURL})
 	taskService.Register(queue)

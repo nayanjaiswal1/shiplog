@@ -5,7 +5,10 @@ package runtime
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base32"
 	"io"
+	"strings"
 )
 
 // Labels on every object the runner makes. Cleanup deletes only what has
@@ -15,15 +18,27 @@ const (
 	LabelInstance  = "shiplog.dev/instance"
 	LabelTask      = "shiplog.dev/task"    // task id
 	LabelService   = "shiplog.dev/service" // service name
-	ManagedBy      = "shiplog-runner"
+	// LabelPool marks a waiting workspace (milestone 6) with its project id;
+	// it never carries LabelTask. Taking it for a task swaps the label.
+	LabelPool = "shiplog.dev/pool"
+	ManagedBy = "shiplog-runner"
 )
 
 // Spec is everything needed to run one task. Ensure makes the cluster match
 // it and may be called again with the same Spec at any time.
 type Spec struct {
-	Instance  string // runner instance; namespaces start with "sl-<instance>-"
-	TaskID    string
-	Namespace string // from Namespace(instance, taskID)
+	Instance string // runner instance; namespaces start with "sl-<instance>-"
+	// TaskID and Pool: exactly one is set. Pool (milestone 6) is the
+	// project id of a waiting workspace: no secret, key, login or task data
+	// may be in its Spec. Ensure with TaskID on a namespace that carries
+	// LabelPool takes it for the task: the namespace and every object get
+	// LabelTask and lose LabelPool.
+	TaskID string
+	Pool   string
+	// Namespace is Namespace(instance, taskID), or, for a waiting
+	// workspace and a task that took one, PoolNamespace's name. It must
+	// start with "sl-<instance>-".
+	Namespace string
 	// CodeURL is fetched by each pod's first container and unpacked (gzip
 	// tar, one top-level folder stripped) into /code. Reachable only from
 	// inside the cluster.
@@ -44,6 +59,11 @@ type Spec struct {
 	// their Secrets) that are not in the list.
 	Jobs   []Job
 	Limits Limits
+	// Asleep (milestone 6) scales every service except NoCode ones (data
+	// containers, whose data lives in the pod) to zero; the code volume,
+	// Jobs, Services and network rules stay. Status.Ready is false for the
+	// scaled services. Ensure with Asleep false starts them again.
+	Asleep bool
 }
 
 // Service is one long-running process of the preview.
@@ -134,6 +154,7 @@ type Status struct {
 type Found struct {
 	Namespace string
 	TaskID    string
+	Pool      string // LabelPool's project id; "" for a task's namespace
 	Deleting  bool
 }
 
@@ -184,4 +205,14 @@ func Namespace(instance, taskID string) string {
 		}
 	}
 	return "sl-" + instance + "-" + string(id)
+}
+
+// PoolNamespace returns a new random name for a waiting workspace:
+// "sl-<instance>-w" and 31 characters of [a-z2-7] (milestone 6). A
+// namespace cannot be renamed, so a task that takes the workspace keeps
+// this name (runnerapi.Task.Namespace).
+func PoolNamespace(instance string) string {
+	b := make([]byte, 20)
+	_, _ = rand.Read(b) // never fails since Go 1.24
+	return "sl-" + instance + "-w" + strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(b))[:31]
 }

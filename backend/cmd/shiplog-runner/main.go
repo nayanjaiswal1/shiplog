@@ -22,8 +22,7 @@ import (
 	"github.com/nayanjaiswal1/kit/envconf"
 	"k8s.io/apimachinery/pkg/util/validation"
 
-	"github.com/nayanjaiswal1/shiplog/backend/internal/coding"
-	"github.com/nayanjaiswal1/shiplog/backend/internal/coding/claude"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/coding/agents"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/coding/gateway"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/data"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/proxy"
@@ -259,7 +258,7 @@ func run() error {
 		Postgres:      pg,
 		MinIO:         mn,
 		// The registry of coding agents, by provider name.
-		Agents:         map[string]coding.Agent{claude.Name: claude.New("")},
+		Agents:         agents.All(),
 		Gateway:        gw,
 		GatewayBase:    fmt.Sprintf("http://%s.%s.svc:%d", s.service, s.namespace, s.gatewayPort),
 		AgentImage:     s.agentImage,

@@ -56,7 +56,7 @@ const (
 // ValidRunnerState reports whether a runner may report s.
 func ValidRunnerState(s string) bool {
 	switch s {
-	case StatePreparing, StateNeedsApproval, StateStarting, StateReady, StateFailed, StateDeleting, StateClosed:
+	case StatePreparing, StateNeedsApproval, StateStarting, StateReady, StateAsleep, StateFailed, StateDeleting, StateClosed:
 		return true
 	}
 	return false
@@ -86,6 +86,9 @@ type PollRequest struct {
 	// Leftovers is the last repair pass's list, at most MaxLeftovers; it
 	// replaces the stored one. Never nil.
 	Leftovers []Leftover `json:"leftovers"`
+	// Milestone 6. Cache is what the runner keeps to start tasks fast;
+	// it replaces the stored one (ValidCacheReport, 400 otherwise).
+	Cache CacheReport `json:"cache"`
 }
 
 // PollResponse lists every task assigned to the runner that is not closed,
@@ -94,6 +97,9 @@ type PollRequest struct {
 type PollResponse struct {
 	Instance string `json:"instance"`
 	Tasks    []Task `json:"tasks"`
+	// Pool lists the projects to keep waiting workspaces for (milestone
+	// 6), at most MaxPoolTargets; never nil.
+	Pool []PoolTarget `json:"pool"`
 }
 
 // Task is what the runner needs to make the cluster match the API.
@@ -138,6 +144,9 @@ type Task struct {
 	// gives every ${secrets.*} the empty value.
 	Push *PushRequest `json:"push"`
 	Fork bool         `json:"fork"`
+	// Milestone 6. Namespace is the one the runner reported for the task
+	// (an adopted waiting workspace); "" = runtime.Namespace(instance, ID).
+	Namespace string `json:"namespace"`
 }
 
 // StateReport is sent by the runner whenever a task's state changes or it
@@ -154,6 +163,11 @@ type StateReport struct {
 	// its code volume (nil = unchanged).
 	Choices     []Choice `json:"choices,omitempty"`
 	DiskUsedMiB *int     `json:"disk_used_mib,omitempty"`
+	// Milestone 6. Namespace, when set, is the namespace that now holds
+	// the task (a waiting workspace it took; ValidNamespace). The API
+	// stores it only while the task's stored one is "" or the same, and
+	// only before the task's first StateStarting (400 otherwise).
+	Namespace string `json:"namespace,omitempty"`
 }
 
 // Config is a preview.yml body and its sha256 (hex).

@@ -60,6 +60,12 @@ type Settings struct {
 	PromptAfter  string `json:"prompt_after"`
 	// Labels a runner must all have to claim the task; sorted, never nil.
 	Labels []string `json:"labels"`
+
+	// Milestone 6 (openspec/changes/m6/contracts.md). IdleMinutes is how
+	// long the preview may go without a visit before it sleeps,
+	// MinIdleMinutes..MaxIdleMinutes; 0 (stored before milestone 6) means
+	// DefaultIdleMinutes.
+	IdleMinutes int `json:"idle_minutes"`
 }
 
 // Normalize makes nil lists and maps empty, so the JSON shows [] and {}

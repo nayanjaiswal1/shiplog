@@ -37,6 +37,14 @@ func Run(t *testing.T, newAgent func(baseURL string) coding.Agent, rec Recording
 		if !strings.HasPrefix(u.BaseURL, "https://") || u.KeyHeader == "" || len(u.Paths) == 0 || u.BaseURLEnv == "" || u.KeyEnv == "" {
 			t.Fatalf("incomplete upstream: %+v", u)
 		}
+		if u.BaseURLPath != "" && (!strings.HasPrefix(u.BaseURLPath, "/") || strings.HasSuffix(u.BaseURLPath, "/")) {
+			t.Fatalf("BaseURLPath must start and not end with /: %q", u.BaseURLPath)
+		}
+		for _, p := range u.Paths {
+			if !strings.HasPrefix(p, u.BaseURLPath+"/") {
+				t.Fatalf("path %q is not under BaseURLPath %q", p, u.BaseURLPath)
+			}
+		}
 	})
 
 	t.Run("command", func(t *testing.T) {
@@ -96,8 +104,10 @@ func Run(t *testing.T, newAgent func(baseURL string) coding.Agent, rec Recording
 			t.Errorf("first event must be started with session %q, got %+v", rec.Session, all[0])
 		}
 		last := all[len(all)-1]
-		if last.Kind != coding.KindTurnFinished || last.Session != rec.Session || last.Usage == nil {
-			t.Errorf("last event must be turn_finished with session and usage, got %+v", last)
+		// A CLI that names the session only at the start leaves it out here;
+		// the runner keeps the started event's.
+		if last.Kind != coding.KindTurnFinished || (last.Session != "" && last.Session != rec.Session) || last.Usage == nil {
+			t.Errorf("last event must be turn_finished with usage (and the session, if any), got %+v", last)
 		}
 		if !slices.ContainsFunc(all, func(e coding.Event) bool { return e.Kind == coding.KindFileChanged && e.Path == rec.EditedPath }) {
 			t.Errorf("no file_changed for %s", rec.EditedPath)
@@ -113,7 +123,12 @@ func Run(t *testing.T, newAgent func(baseURL string) coding.Agent, rec Recording
 
 	t.Run("check", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch r.Header.Get(a.Upstream().KeyHeader) {
+			up := a.Upstream()
+			v, ok := strings.CutPrefix(r.Header.Get(up.KeyHeader), up.KeyPrefix)
+			if !ok {
+				v = ""
+			}
+			switch v {
 			case "good":
 				_, _ = w.Write([]byte(`{"data":[]}`))
 			case "bad":

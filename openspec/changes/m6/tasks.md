@@ -1,0 +1,54 @@
+# Tasks
+
+Built against [contracts.md](contracts.md). A box is ticked only after its check was run and its output seen. Cluster checks cannot run on the build machine; they stay open until CI or the owner runs them.
+
+## 0. Contract
+- [x] 0.1 Migration `016_tasks_m6.sql` (applied by the tasks DB tests)
+- [x] 0.2 `runnerapi/m6.go` with validators and tests; `Cache`, `Pool`, `Namespace`, `StateAsleep`, `Handover`, `IdleMinutes`
+- [x] 0.3 `coding.Upstream` `KeyPrefix`, `Headers`, `BaseURLPath`; contract test updated; `coding/agents` registry used by both binaries
+- [x] 0.4 `runtime.Spec.Pool`, `Spec.Asleep`, `Found.Pool`, `LabelPool`, `PoolNamespace` with its test
+- [x] 0.5 `go build ./...`, `go vet ./...` and `go vet -tags=cluster ./...` pass
+
+## 1. Agents (`internal/coding/codex`, `internal/coding/gateway`, `coding/agents`, `deploy/agent`, docs)
+- [ ] 1.1 Codex adapter (`Upstream`, `Check`, `Command`, `Parse`) passing `codingtest.Run` with its recording
+- [ ] 1.2 Gateway: key prefix, per-upstream headers, Responses usage; tests of contracts §11
+- [ ] 1.3 `agents.All()` adds Codex; agent image pins `@openai/codex@0.147.0`
+- [ ] 1.4 Docs: design §7.5/§7.6/§10/§13 as built, security §5 for Codex, spec states, roadmap status of milestone 6
+
+## 2. API (`internal/tasks`, `plan`, `gitprovider`, `github`, `mcptools`, `config`, `cmd/shiplog`)
+- [ ] 2.1 Codex keys; `plan.Agents`; agent filter; needs-you sentence per provider; MCP `agent`
+- [ ] 2.2 Agent switch with handover; `agent` on messages; poll `Handover`
+- [ ] 2.3 `idle_minutes` setting and `SHIPLOG_TASK_IDLE_MINUTES`
+- [ ] 2.4 Asleep state, `asleep_since`, `ask_delete`, `POST …/keep`, no comment on wake
+- [ ] 2.5 `CloneToken` in gitprovider (GitHub, Fake, contract test) and `PathCloneToken`
+- [ ] 2.6 Poll `Pool` targets, `Cache` stored, `GET /api/projects/{slug}/preview-cache`, `StateReport.Namespace`, `Task.Namespace`
+- [ ] 2.7 DB tests of contracts §11
+
+## 3. Cluster (`internal/preview/runtime/kubernetes`, `deploy/runner` policy)
+- [ ] 3.1 `Spec.Pool` namespaces and taking one for a task (label swap); validator
+- [ ] 3.2 `Spec.Asleep` scaling; `Status` while asleep; `List` with `Found.Pool`
+- [ ] 3.3 Admission policy and `check-policy.sh` allow the label swap; cluster tests compile (`go vet -tags=cluster ./...`)
+
+## 4. Runner (`internal/preview/runner`, `proxy`, `data`, `config`, `cmd/shiplog-runner`, `deploy/runner`, `backend/Dockerfile`)
+- [ ] 4.1 Proxy visits, asleep routes, waking page
+- [ ] 4.2 Sleep after idle and wake (visit, message, push, backend proxy); restart keeps asleep
+- [ ] 4.3 Bare repo cache with clone token, fallback to `PathCode`; runner image with git
+- [ ] 4.4 Project image rebuild by age; `CacheReport.Images`
+- [ ] 4.5 Waiting workspaces: make, take (namespace reported first), refresh, memory, repair; `CacheReport.Pool`
+- [ ] 4.6 Agent env for every agent; session per provider; handover in the note; Codex wired through `agents.All()`
+- [ ] 4.7 Ready event with the start path and time; env vars documented
+- [ ] 4.8 Unit tests of contracts §11
+
+## 5. Dashboard (`frontend`)
+- [ ] 5.1 Types and API calls; agent choice with Codex; Codex keys
+- [ ] 5.2 Agent switch in the composer; chat divider
+- [ ] 5.3 Asleep and waking states; 14-day banner with Keep; Sleep after setting
+- [ ] 5.4 Project → Preview "Fast start" section
+- [ ] 5.5 Typecheck, lint, tests; 375 px and both themes (browser check open until someone runs it)
+
+## 6. Real checks (owner or CI)
+- [ ] 6.1 Codex runs a turn and resumes through the gateway; no OpenAI key readable in the agent container (needs a key and a cluster); record its real output into `coding/codex/testdata`
+- [ ] 6.2 Switching a task from Claude to Codex keeps the code, the preview and a readable history (spec §15.6)
+- [ ] 6.3 Speed goals of spec §15 measured on MindForge with a waiting workspace and a project image, written into the spec
+- [ ] 6.4 A preview sleeps after its idle time with a live-reload tab open, wakes on a visit within 30 s, and keeps its files and data
+- [ ] 6.5 A waiting workspace holds no secret (inspect its namespace) and is taken by a new task

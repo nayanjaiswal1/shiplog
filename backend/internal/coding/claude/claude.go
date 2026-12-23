@@ -49,6 +49,7 @@ func (a *Agent) Upstream() coding.Upstream {
 		BaseURL:    a.baseURL,
 		KeyHeader:  "x-api-key",
 		Paths:      []string{"/v1/messages", "/v1/messages/count_tokens"},
+		Headers:    []string{"Anthropic-Version", "Anthropic-Beta"},
 		BaseURLEnv: "ANTHROPIC_BASE_URL",
 		KeyEnv:     "ANTHROPIC_API_KEY",
 	}

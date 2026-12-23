@@ -78,7 +78,15 @@ type AgentMessage struct {
 	// at: one more than the highest stored (0 when none), so a run after a
 	// runner restart does not collide with the first run's events.
 	Events int `json:"events"`
+	// Handover (milestone 6) is set on the first message after the task
+	// switched agent: what happened so far, at most MaxHandover bytes. The
+	// runner appends it to the turn's system note when the turn starts a
+	// new session.
+	Handover string `json:"handover"`
 }
+
+// MaxHandover bounds AgentMessage.Handover.
+const MaxHandover = 8 << 10
 
 // AgentKeyRequest asks for the task's key. The API answers 409 unless
 // KeyID is the task's current key, it is not paused and the task is
