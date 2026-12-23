@@ -125,10 +125,15 @@ func (r *Runner) agentNote(t task, svcs []runtime.Service) string {
 			parts = append(parts, fmt.Sprintf("%s at http://%s:%d", s.Name, s.Name, s.Port))
 		}
 	}
-	return coding.Cut(fmt.Sprintf("You are working in /code, a checkout of %s at %s for shiplog task #%d. "+
+	note := fmt.Sprintf("You are working in /code, a checkout of %s at %s for shiplog task #%d. "+
 		"The app's services run in other containers and reload when files change: %s. The preview is at %s. "+
 		"You cannot push or open pull requests; shiplog does that. Do not print secrets or environment values.",
-		t.Repo, t.Ref, t.Number, strings.Join(parts, ", "), strings.ReplaceAll(r.opt.PreviewURL, "{host}", t.PreviewHost)), coding.MaxField)
+		t.Repo, t.Ref, t.Number, strings.Join(parts, ", "), strings.ReplaceAll(r.opt.PreviewURL, "{host}", t.PreviewHost))
+	if len(t.Settings.Rules) > 0 {
+		// The base note comes first, so a cut only ever shortens the rules.
+		note += "\n\nRules for this task:\n- " + strings.Join(t.Settings.Rules, "\n- ")
+	}
+	return coding.Cut(note, coding.MaxField)
 }
 
 // setAgent records what reconcile saw of the agent service and starts a

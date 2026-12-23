@@ -642,10 +642,22 @@ So a person with 20 waiting tasks does not block someone with one. The choice is
 ### 16.2 Many machines
 
 - **Kubernetes:** one runner for each cluster. Adding a server to the cluster is enough; Kubernetes places the pods. Runners in other clusters can be added too.
-- **Docker:** one runner for each machine.
+- **Docker:** one runner for each machine (not built yet).
 - "Machine" below means whatever one runner controls. Each has its own token, its own shared Postgres and MinIO, and its own template databases and images.
-- Preview links must reach the right machine. Each runner has its own preview domain, such as `*.m1.preview.example.com`, so no central router is needed.
-- Adding a machine: create a token in Settings, start the runner. Removing one: stop giving it tasks, close or delete its tasks, then remove it.
+- Preview links must reach the right machine. Each runner has its own preview domain, such as `*.m2.preview.example.com`, so no central router is needed.
+- Adding a machine: create a runner in Settings → Runners, start it with its token. Removing one: "Stop new tasks", wait for or delete its tasks, then delete the runner. [deploy/runner/README.md](../../deploy/runner/README.md) "Many machines" has the steps.
+
+Built in milestone 4:
+
+- **Labels.** Each runner has labels, set in Settings → Runners. A task's `settings.labels` pick runners: a runner claims a task only when it has all of them.
+- **Draining.** "Stop new tasks" (`accepting` false) makes a runner claim nothing new; it keeps the tasks it has.
+- **Install runners.** A runner with no workspace, made by an install admin (`SHIPLOG_INSTALL_ADMINS`), takes tasks of every workspace that allows install runners (on by default, a switch in Settings → Task limits). Every runner route checks that the task is assigned to the calling runner and uses the task's own workspace.
+- **One claim lock.** All claims of the install take one database lock, so a workspace runner and an install runner cannot pass a limit together. Its ceiling is claim throughput across workspaces; per-workspace locks taken in id order would lift it.
+
+Not built:
+
+- Preferring a runner that already has the project's image (step 4 of 16.1 takes any runner that fits).
+- Moving a task between runners. A task stays on the runner that claimed it until it closes.
 
 ### 16.3 Between workspaces
 
