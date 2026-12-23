@@ -32,11 +32,11 @@ const (
 // among its arguments, input or environment.
 func (r *Runner) gitExec(ctx context.Context, t task, d time.Duration, stdout, stderr io.Writer, args ...string) (int, error) {
 	r.mu.Lock()
-	rt, inst := r.rt, r.instance
+	rt, ns := r.rt, r.nsOf(t)
 	r.mu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, d)
 	defer cancel()
-	code, err := rt.Exec(ctx, runtime.Namespace(inst, t.ID), agentService, runtime.Exec{
+	code, err := rt.Exec(ctx, ns, agentService, runtime.Exec{
 		Command: append([]string{"sh", "-c", gitScript, "shiplog-git", "/code"}, args...), Stdout: stdout, Stderr: stderr,
 	})
 	if err == nil && code != 0 {

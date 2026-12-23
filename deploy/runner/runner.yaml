@@ -11,6 +11,14 @@
 #                           (default postgres:{version}-bookworm).
 #   SHIPLOG_MINIO_IMAGE     image of a task's own MinIO container
 #                           (default quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z).
+# Milestone 6 settings in the ConfigMap, all optional:
+#   SHIPLOG_REPO_CACHE_MIB  size of the bare repo cache in the data volume, in MiB (default
+#                           4096, at least 256); keep it plus SHIPLOG_CODE_CACHE_MIB below the
+#                           data volume's sizeLimit.
+#   SHIPLOG_POOL_SIZE       waiting workspaces per project (default 1; 0 turns them off; at most 3).
+#   SHIPLOG_POOL_MAX        waiting workspaces in all (default 4; 0 to 20). Each counts
+#                           SHIPLOG_AGENT_MEMORY_MIB against SHIPLOG_MAX_MEMORY_MIB.
+#   SHIPLOG_IMAGE_MAX_AGE   project images older than this are rebuilt (default 168h, at least 1h).
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -85,11 +93,13 @@ spec:
         # prepared archives (running previews keep serving meanwhile). Use a PVC if restarts
         # become frequent. The runner keeps code and prepared archives within
         # SHIPLOG_CODE_CACHE_MIB (default 6144), below this limit: going over it would evict
-        # the pod. Raise both together. It also holds the cleanup ledger (ledger.json): a
+        # the pod. Raise both together. The bare repo cache (SHIPLOG_REPO_CACHE_MIB, default
+        # 4096) lives here too, with a fresh empty HOME per git command. It also holds the cleanup ledger (ledger.json): a
         # restart loses the records not yet reported to shiplog, so their resources show up as
         # leftovers on /readyz instead of being deleted.
         - name: data
-          emptyDir: { sizeLimit: 8Gi }
+          emptyDir: { sizeLimit: 12Gi }
+
         - name: tmp
           emptyDir: { sizeLimit: 256Mi }
 ---

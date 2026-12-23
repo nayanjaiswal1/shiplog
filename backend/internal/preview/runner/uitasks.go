@@ -124,7 +124,7 @@ func (r *Runner) plan(ctx context.Context, t task, ts *taskState, cfg *config.Co
 // waitBackend holds a UI-only task in starting until its shared backend is
 // ready; false while it waits (a recheck is set).
 func (r *Runner) waitBackend(ctx context.Context, t task, ts *taskState) bool {
-	if !isUI(t) || ts.state == runnerapi.StateReady {
+	if !isUI(t) || live(ts.state) {
 		return true
 	}
 	r.mu.Lock()

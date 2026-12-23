@@ -294,7 +294,9 @@ func (r *Runner) ensure(ctx context.Context, rt runtime.Runtime, t task, ts *tas
 			return err
 		}
 	}
+	s.Asleep = ts.asleep // milestone 6: every Ensure keeps a sleeping task asleep
 	if err := rt.Ensure(ctx, s); err != nil {
+
 		r.recordFailed(t, ts, runnerapi.ResourceNamespace, s.Namespace, false, runnerapi.ResourceCreating, err)
 		return err
 	}

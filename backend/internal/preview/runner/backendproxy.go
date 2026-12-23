@@ -43,19 +43,25 @@ func (r *Runner) serveBackend(w http.ResponseWriter, req *http.Request) {
 	valid := ok && ts != nil && isUI(t) &&
 		subtle.ConstantTimeCompare([]byte(secret), []byte(runnerapi.Derive(t.key, "backend"))) == 1
 	var (
-		paused, ready, planned bool
-		port                   int
-		rt                     runtime.Runtime
-		ns                     string
+		paused, ready, planned, asleep bool
+		port                           int
+		rt                             runtime.Runtime
+		ns, backendHost                string
 	)
 	if valid {
 		paused = ts.paused
+		b := r.latest[t.BackendID]
+		b.ID = t.BackendID
 		if bs := r.states[t.BackendID]; bs != nil {
 			ready = bs.shown == runnerapi.StateReady
+			asleep = bs.shown == runnerapi.StateAsleep
 			planned = bs.ports != nil
 			port = bs.ports[service]
+			if asleep && !paused {
+				bs.wakeReq = true // milestone 6: a request wakes a sleeping backend
+			}
 		}
-		rt, ns = r.rt, runtime.Namespace(r.instance, t.BackendID)
+		rt, ns, backendHost = r.rt, r.nsOf(b), b.PreviewHost
 	}
 	r.mu.Unlock()
 
@@ -66,10 +72,18 @@ func (r *Runner) serveBackend(w http.ResponseWriter, req *http.Request) {
 	case paused:
 		http.Error(w, "This task is becoming full stack: the agent changed a file outside types.ui. Its own backend starts soon.", http.StatusServiceUnavailable)
 		return
+	case asleep:
+		r.kick(r.wakeCtx(), t.BackendID)
+		w.Header().Set("Retry-After", "3")
+		http.Error(w, "The shared backend was asleep and is starting again.", http.StatusServiceUnavailable)
+		return
 	case !ready || !planned:
 		http.Error(w, "The shared backend is not ready yet.", http.StatusServiceUnavailable)
 		return
 	}
+	// A request through the route is a visit of the backend (milestone 6).
+	r.opt.Routes.Visit(backendHost)
+
 	// Dev servers stream and WebSockets stay open: no write deadline.
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	target := rt.Address(ns, service, port)

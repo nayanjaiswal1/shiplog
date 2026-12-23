@@ -281,3 +281,21 @@ func (c *Client) PushToken(ctx context.Context, taskID string, pushID int64) (ru
 	}
 	return out, nil
 }
+
+// CloneToken fetches a read-only token for the bare repo cache (milestone
+// 6). A 409 *StatusError with Reason "no_app" means the workspace has no
+// GitHub App: the caller downloads PathCode instead.
+func (c *Client) CloneToken(ctx context.Context, req runnerapi.CloneTokenRequest) (runnerapi.CloneToken, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	var out runnerapi.CloneToken
+	res, err := c.do(ctx, http.MethodPost, runnerapi.PathCloneToken, req)
+	if err != nil {
+		return out, fmt.Errorf("clone token: %w", err)
+	}
+	defer res.Body.Close()
+	if err := json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&out); err != nil {
+		return out, fmt.Errorf("clone token: decode answer: %w", err)
+	}
+	return out, nil
+}

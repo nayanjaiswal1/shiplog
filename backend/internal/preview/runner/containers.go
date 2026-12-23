@@ -97,7 +97,7 @@ func (r *Runner) startData(ctx context.Context, rt runtime.Runtime, t task, ts *
 		r.fail(ctx, t, ts, strings.Join(append(late, st.Waiting...), "; "))
 		return false
 	case waiting:
-		if ts.state != runnerapi.StateReady && r.reportStep(ctx, t, ts, "Starting the data containers", "") {
+		if !live(ts.state) && r.reportStep(ctx, t, ts, "Starting the data containers", "") {
 			return false
 		}
 		r.after(ctx, r.startRecheck, t.ID, ts)
