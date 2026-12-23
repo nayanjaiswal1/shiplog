@@ -37,10 +37,10 @@ Built against [contracts.md](contracts.md). A box is ticked only after its check
 - [ ] 4.5 Typecheck, lint, tests (pass: tsc, vp lint, vitest 8 files / 87 tests); 375 px and both themes (browser check open until someone runs it against an API with the m5 routes)
 
 ## 5. Deploy and docs (`deploy/data`, `.github`, `docs`, `LICENSE`)
-- [ ] 5.1 MinIO pin with its `ponytail:` upgrade note; NetworkPolicy keeps it cluster-internal
-- [ ] 5.2 `LICENSE` (Apache-2.0); headers only where the docs require
-- [ ] 5.3 Toolchain image name and tags (`:main`, `:sha-<short>`) in CI and docs; `KIT_READ_TOKEN` documented for MindForge
-- [ ] 5.4 Docs: App permissions and webhook events, design §11/§12/§14/§15 as built, security §4 rows, roadmap status of milestone 5
+- [x] 5.1 MinIO pin with its `ponytail:` upgrade note; NetworkPolicy keeps it cluster-internal
+- [x] 5.2 `LICENSE` (Apache-2.0); headers only where the docs require
+- [x] 5.3 Toolchain image name and tags (`:main`, `:sha-<short>`) in CI and docs; `KIT_READ_TOKEN` documented for MindForge
+- [x] 5.4 Docs: App permissions and webhook events, design §11/§12/§14/§15 as built, security §4 rows, roadmap status of milestone 5
 
 ## 6. Real checks (owner or CI)
 - [ ] 6.1 Open, push, close and fork on a test repo

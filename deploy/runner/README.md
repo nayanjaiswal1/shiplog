@@ -67,7 +67,7 @@ A `preview.yml` without `image` runs its services, `prepare` and database templa
 `SHIPLOG_DEFAULT_IMAGE`, by default `ghcr.io/nayanjaiswal1/shiplog-toolchain:main`
 (`deploy/toolchain/Dockerfile`: Go, Node 22, Bun, Python 3, git, `psql`, curl). The runner also
 uses it for the step that sends a `prepare` result back, so it must have `sh`, `tar`, `gzip`
-and `curl`. Pin a `sha-<commit>` tag for repeatable previews.
+and `curl`. Pin a `sha-<short>` tag for repeatable previews.
 
 ### Data servers (optional)
 
@@ -134,7 +134,7 @@ requests in flight at once, then ends the CLI.
 | Setting | Default | Meaning |
 |---|---|---|
 | `SHIPLOG_GATEWAY_ADDR` | `:8083` | the gateway's listener; keep the port in `runner.yaml` (container, Service, NetworkPolicy) in step |
-| `SHIPLOG_AGENT_IMAGE` | `ghcr.io/nayanjaiswal1/shiplog-agent:main` | the agent container's image; pin a `sha-<commit>` tag for repeatable runs |
+| `SHIPLOG_AGENT_IMAGE` | `ghcr.io/nayanjaiswal1/shiplog-agent:main` | the agent container's image; pin a `sha-<short>` tag for repeatable runs |
 | `SHIPLOG_AGENT_MEMORY_MIB` | 1536 | the agent container's memory, counted in `SHIPLOG_TASK_MEMORY_MIB` |
 | `SHIPLOG_TURN_TIMEOUT` | `60m` | the longest one message may run, at most `4h`; the message then fails |
 | `SHIPLOG_STORAGE_CLASS` | cluster default | storage class of each task's code volume |
@@ -177,7 +177,7 @@ both for task pods only) and a NetworkPolicy. To pin a release instead of `main`
 # kustomization.yaml in your own folder
 resources: [<path to>/deploy/runner]
 images:
-  - { name: ghcr.io/nayanjaiswal1/shiplog-runner, newTag: sha-<commit> }
+  - { name: ghcr.io/nayanjaiswal1/shiplog-runner, newTag: sha-<short> }
 ```
 
 ## 4. Preview links

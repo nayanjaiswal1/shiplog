@@ -604,7 +604,7 @@ func (p *parser) postgres(f field, key string) *Postgres {
 		}
 	}
 	if f.val.Kind == yaml.MappingNode && !hasVersion {
-		p.fail(f.key.Line, key+".version", "is required, such as 16")
+		p.fail(f.key.Line, key+".version", "is required, such as 17")
 	}
 	return out
 }

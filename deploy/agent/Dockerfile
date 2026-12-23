@@ -6,7 +6,7 @@
 # `shiplog-base`) the agent may commit to, but no GitHub token ever enters this container, so it
 # cannot push. The runner commits what is left after each turn and pushes from a separate Job.
 # The pinned version is the one coding/claude's parser is written against; bump both together.
-# Built by CI after the toolchain image as ghcr.io/<owner>/shiplog-agent:{main,sha-<commit>}.
+# Built by CI after the toolchain image as ghcr.io/<owner>/shiplog-agent:{main,sha-<short>}.
 ARG BASE=ghcr.io/nayanjaiswal1/shiplog-toolchain:main
 FROM ${BASE}
 USER root

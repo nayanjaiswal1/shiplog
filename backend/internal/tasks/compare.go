@@ -19,7 +19,8 @@ import (
 const maxCompareFiles = 500
 
 // ChangedFile is a file the agent changed: with the runner's work report
-// (milestone 5) Changes is its added plus removed lines, for older tasks how
+// (milestone 5) Changes is its added plus removed lines (at least 1, so a
+// binary file shows as changed), for older tasks how
 // many times the agent changed it.
 type ChangedFile struct {
 	Path    string `json:"path"`
@@ -66,7 +67,7 @@ func (s *Service) compareSide(ctx context.Context, cur workspaces.Current, userI
 				side.FilesMore = true
 				break
 			}
-			side.Files = append(side.Files, ChangedFile{Path: c.Path, Changes: c.Added + c.Removed})
+			side.Files = append(side.Files, ChangedFile{Path: c.Path, Changes: max(c.Added+c.Removed, 1)})
 		}
 		return side, s.agentTime(ctx, id, &side)
 	}

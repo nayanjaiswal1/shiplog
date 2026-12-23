@@ -499,7 +499,7 @@ func TestMindForgeExample(t *testing.T) {
 		t.Fatalf("services %+v", c.Services)
 	}
 	pg := c.Data.Postgres
-	if pg == nil || pg.Version != 16 || strings.Join(pg.Extensions, ",") != "btree_gist,citext,pg_stat_statements,pg_trgm,pgcrypto" ||
+	if pg == nil || pg.Version != 17 || strings.Join(pg.Extensions, ",") != "btree_gist,citext,pg_stat_statements,pg_trgm,pgcrypto" ||
 		pg.Migrate == "" || strings.Join(pg.SeedFiles, ",") != "backend/db/fixtures/dev_seed.sql" || strings.Join(pg.Watch, ",") != "backend/db" {
 		t.Fatalf("postgres %+v", pg)
 	}
