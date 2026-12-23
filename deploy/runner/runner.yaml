@@ -4,6 +4,13 @@
 # Settings: the shiplog-runner ConfigMap (SHIPLOG_URL, SHIPLOG_PREVIEW_URL, optional limits)
 # and the shiplog-runner Secret (SHIPLOG_RUNNER_TOKEN); optionally the shiplog-runner-data
 # Secret (shared Postgres and MinIO logins); see README.md.
+# Milestone 3 settings in the ConfigMap, all optional:
+#   SHIPLOG_MAX_MEMORY_MIB  memory all tasks of this runner may use, in MiB (default 0: no limit
+#                           but SHIPLOG_MAX_TASKS); shiplog hands out no task that would go over it.
+#   SHIPLOG_POSTGRES_IMAGE  image of a task's own Postgres container; must contain {version}
+#                           (default postgres:{version}-bookworm).
+#   SHIPLOG_MINIO_IMAGE     image of a task's own MinIO container
+#                           (default quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z).
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -37,8 +44,8 @@ spec:
           envFrom:
             - configMapRef: { name: shiplog-runner }
             # SHIPLOG_POSTGRES_ADMIN_URL, SHIPLOG_MINIO_URL, SHIPLOG_MINIO_ACCESS_KEY and
-            # SHIPLOG_MINIO_SECRET_KEY; without it, configs asking for data.postgres or
-            # data.minio fail with a message naming the setting.
+            # SHIPLOG_MINIO_SECRET_KEY; without it, data.postgres and data.minio run as
+            # containers inside each task.
             - secretRef: { name: shiplog-runner-data, optional: true }
           env:
             - name: SHIPLOG_RUNNER_TOKEN
@@ -78,7 +85,9 @@ spec:
         # prepared archives (running previews keep serving meanwhile). Use a PVC if restarts
         # become frequent. The runner keeps code and prepared archives within
         # SHIPLOG_CODE_CACHE_MIB (default 6144), below this limit: going over it would evict
-        # the pod. Raise both together.
+        # the pod. Raise both together. It also holds the cleanup ledger (ledger.json): a
+        # restart loses the records not yet reported to shiplog, so their resources show up as
+        # leftovers on /readyz instead of being deleted.
         - name: data
           emptyDir: { sizeLimit: 8Gi }
         - name: tmp

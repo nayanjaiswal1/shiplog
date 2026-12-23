@@ -606,6 +606,13 @@ type reporter struct {
 
 // add redacts, clips and queues events.
 func (p *reporter) add(evs []coding.Event) {
+	// A changed file outside types.ui grows a UI-only task (milestone 3);
+	// checked on the raw path, outside p.mu.
+	for _, e := range evs {
+		if e.Kind == coding.KindFileChanged {
+			p.r.fileChanged(p.ctx, p.task, e.Path)
+		}
+	}
 	now := time.Now().UTC()
 	p.mu.Lock()
 	defer p.mu.Unlock()

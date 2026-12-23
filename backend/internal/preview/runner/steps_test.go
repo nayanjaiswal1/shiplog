@@ -43,6 +43,9 @@ type fakePG struct {
 func newFakePG() *fakePG { return &fakePG{ready: map[string]bool{}, tasks: map[string]bool{}} }
 
 func (f *fakePG) Check(context.Context) (int, error) { return 16, nil }
+func (f *fakePG) Extensions(context.Context) ([]string, error) {
+	return []string{"pgcrypto", "uuid-ossp"}, nil
+}
 func (f *fakePG) TemplateReady(_ context.Context, name string) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -157,7 +160,7 @@ func dataRunner(t *testing.T, mod func(*config.Config)) (*Runner, *fakeAPI, *fak
 	r, api, rt := setup(t, code)
 	api.secrets = map[string]string{"KIT": secretVal}
 	pg, mn := newFakePG(), &fakeMinIO{buckets: map[string]bool{}}
-	r.opt.Postgres, r.opt.MinIO, r.pgMajor = pg, mn, 16
+	r.opt.Postgres, r.opt.MinIO, r.pgMajor, r.pgExts, r.minioOK = pg, mn, 16, []string{"pgcrypto", "uuid-ossp"}, true
 	r.parse = func(b []byte) (*config.Config, error) {
 		c, err := config.Parse(b)
 		if err != nil {
@@ -246,11 +249,13 @@ func finishPrepare(t *testing.T, r *Runner, rt *fakeRuntime, id string) runtime.
 func lastState(api *fakeAPI, id string) runnerapi.StateReport {
 	api.mu.Lock()
 	defer api.mu.Unlock()
-	rs := api.byTask[id]
-	if len(rs) == 0 {
-		return runnerapi.StateReport{}
+	// Reports carrying only choices or disk use change nothing.
+	for i := len(api.byTask[id]) - 1; i >= 0; i-- {
+		if rep := api.byTask[id][i]; len(rep.Events) > 0 {
+			return rep
+		}
 	}
-	return rs[len(rs)-1]
+	return runnerapi.StateReport{}
 }
 
 func waitState(t *testing.T, api *fakeAPI, id, state string) runnerapi.StateReport {
@@ -476,8 +481,8 @@ func TestRepairData(t *testing.T) {
 	res := httptest.NewRecorder()
 	r.HealthHandler().ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/readyz", nil))
 	b := res.Body.String()
-	unknown := "database sl_" + inst + "_99999999222233334444555555555555"
-	if !strings.Contains(b, `"unknown_data":["`+unknown+`"]`) {
+	leftover := `"leftovers":[{"kind":"database","name":"sl_` + inst + `_99999999222233334444555555555555","task_id":"99999999-2222-3333-4444-555555555555"}]`
+	if !strings.Contains(b, leftover) {
 		t.Fatalf("readyz %s", b)
 	}
 }
@@ -570,12 +575,6 @@ func TestSecretsAndServers(t *testing.T) {
 	}{
 		"missing secrets": {withPrepare, func(_ *Runner, a *fakeAPI) { a.secrets = map[string]string{} },
 			"missing project secrets: KIT. Add them on the project's Secrets page."},
-		"no postgres": {withPostgres, func(r *Runner, _ *fakeAPI) { r.opt.Postgres = nil },
-			"this runner has no shared Postgres; set SHIPLOG_POSTGRES_ADMIN_URL"},
-		"postgres version": {withPostgres, func(r *Runner, _ *fakeAPI) { r.pgMajor = 17 },
-			"data.postgres.version is 16, but the runner's shared Postgres runs 17"},
-		"no minio": {func(c *config.Config) { c.Data.MinIO = &config.MinIO{} }, func(r *Runner, _ *fakeAPI) { r.opt.MinIO = nil },
-			"this runner has no shared MinIO; set SHIPLOG_MINIO_URL"},
 		"seed copied": {func(c *config.Config) { c.Data.MinIO = &config.MinIO{Seed: "seed"} }, func(r *Runner, _ *fakeAPI) {},
 			""},
 		// The bucket exists after the failed pass; the retry still seeds it.

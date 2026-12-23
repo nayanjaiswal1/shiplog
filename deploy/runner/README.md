@@ -42,7 +42,11 @@ kubectl -n shiplog-runner create configmap shiplog-runner-instance \
 Optional settings go into the `shiplog-runner` ConfigMap too: `SHIPLOG_MAX_TASKS` (default 5),
 `SHIPLOG_TASK_MEMORY_MIB` (default 4096), `SHIPLOG_TASK_CPU_MILLI` (default 4000),
 `SHIPLOG_CODE_CACHE_MIB` (default 6144, at least 3048), `SHIPLOG_DEFAULT_IMAGE`,
-`SHIPLOG_DATA_NAMESPACE` and the coding agent settings (all below). After a change, run
+`SHIPLOG_DATA_NAMESPACE`, the data container images and the coding agent settings (all
+below), and `SHIPLOG_MAX_MEMORY_MIB` (default 0, no limit): the memory all tasks of this
+runner may use together; shiplog hands out no task whose memory setting would go over it. Each
+task's own memory and disk come from its settings in shiplog (`SHIPLOG_TASK_MEMORY_MIB` is
+the default shiplog is told about). After a change, run
 `kubectl -n shiplog-runner rollout restart deploy/shiplog-runner`.
 
 `SHIPLOG_PREVIEW_URL` must put `{host}` as the first label of the host name and nowhere else
@@ -86,17 +90,30 @@ kubectl -n shiplog-runner rollout restart deploy/shiplog-runner
 
 Either server may be left out. At start the runner checks each one it has (a superuser login
 for Postgres, a working admin login for MinIO) and, like the isolation check, takes no tasks
-until the checks pass; `/readyz` shows why under `data_servers`. A config asking for a server
-the runner does not have fails with a message naming the setting, and `data.postgres.version`
-must match the server's major version.
+until the checks pass; `/readyz` shows why under `data_servers`. It tells shiplog on each poll
+which servers it has, the Postgres major version and its installable extensions.
+
+Each task chooses, per server, shared or container (task settings, "auto" by default). Auto
+uses the shared server when the runner has it and it fits the config (version, extensions),
+and a container inside the task otherwise; the task page shows the choice and why. A
+container runs in the task's namespace, counted in its memory (Postgres 512 MiB, MinIO 256
+MiB), with no volume: its data lives as long as the pod.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `SHIPLOG_POSTGRES_IMAGE` | `postgres:{version}-bookworm` | a task's Postgres container; `{version}` is `data.postgres.version` and must appear |
+| `SHIPLOG_MINIO_IMAGE` | `quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z` | a task's MinIO container |
 
 Task pods reach the data servers through an egress rule to pods labelled
 `app.kubernetes.io/part-of=shiplog-data` in the namespace `SHIPLOG_DATA_NAMESPACE` (default
 `shiplog-data`), on ports 5432 and 9000 only. Set `SHIPLOG_DATA_NAMESPACE` to an empty value
 to drop that rule when you run no data servers.
 
-The runner never deletes databases, buckets or logins of previews shiplog does not list; it
-shows them under `unknown_data` on `/readyz`.
+The runner records each namespace, shared database, bucket and login in a cleanup ledger
+(`ledger.json` in its data volume) before it creates it, and reports the records to shiplog.
+It never deletes a namespace, database, bucket or login of a task shiplog does not list: it
+sends them to shiplog as leftovers on every poll and shows them under `leftovers` on
+`/readyz`.
 
 ### Coding agents
 

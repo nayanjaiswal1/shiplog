@@ -4,6 +4,7 @@
 package runner
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -12,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"regexp"
 	"slices"
@@ -27,6 +29,7 @@ import (
 	"github.com/nayanjaiswal1/shiplog/backend/internal/coding/gateway"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/config"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/data"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/plan"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/proxy"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/runtime"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/runnerapi"
@@ -45,8 +48,7 @@ const (
 	isolationMax   = 5 * time.Minute // longest wait between re-checks
 	maxDetail      = 2000
 	// Namespace limits not configurable in 1a.
-	taskPods    = 20
-	taskDiskMiB = 10 << 10 // ponytail: fixed 10 GiB per task; make it a setting when projects need more
+	taskPods = 20
 	// preparedMaxIdle: shared prepared archives unused this long are deleted.
 	// ponytail: the cache is not persistent, so a restart rebuilds them too.
 	preparedMaxIdle = 7 * 24 * time.Hour
@@ -62,8 +64,14 @@ type Options struct {
 	PreviewURL    string // template with {host}
 	MaxTasks      int
 	TaskMemoryMiB int
-	TaskCPUMilli  int
-	DataDir       string
+	// MaxMemoryMiB is the memory all tasks of this runner may use; 0 = no
+	// limit but MaxTasks (milestone 3, told to the API on each poll).
+	MaxMemoryMiB int
+	// PostgresImage ({version} replaced) and MinIOImage run a task's data
+	// containers; "" = DefaultPostgresImage, DefaultMinIOImage.
+	PostgresImage, MinIOImage string
+	TaskCPUMilli              int
+	DataDir                   string
 	// CodeCacheMiB bounds the code archives kept under DataDir; keep it below
 	// the data volume's size.
 	CodeCacheMiB int
@@ -114,6 +122,15 @@ type taskState struct {
 	hmu      sync.Mutex        // guards hidden: turns redact beside the worker
 	hidden   map[string]string // secret value → name, replaced in every report
 	dataGone bool              // the task's database and bucket are deleted
+
+	// Milestone 3. plan is the worker's; the rest is under Runner.mu, read
+	// by the backend route, the turns and other tasks' workers.
+	plan   *taskPlan
+	shown  string         // state, as last reported
+	cfg    *config.Config // the planned config
+	ports  map[string]int // a shared backend's services it serves, by name
+	paused bool           // growing: the backend route answers 503
+	grew   bool           // PathGrow was sent
 }
 
 // hide makes reports show value as "[secret name]", also where it appears
@@ -181,6 +198,11 @@ type Runner struct {
 	startRecheck, deleteRecheck, retryAfter, isolationRetry time.Duration
 	turnTimeout, reportEvery                                time.Duration
 	parse                                                   func([]byte) (*config.Config, error)
+	newPG                                                   func(context.Context, string) (data.Postgres, func(), error)
+	newMinIO                                                func(endpoint, accessKey, secretKey string) (data.MinIO, error)
+
+	ledger    *ledger
+	flushKick chan struct{}
 
 	mu        sync.Mutex
 	rt        runtime.Runtime
@@ -192,19 +214,21 @@ type Runner struct {
 	isolation error // nil once CheckIsolation passed
 	dataErr   error // nil once the shared data servers' checks passed
 	pgMajor   int   // the shared Postgres' major version
+	pgExts    []string
+	minioOK   bool  // the shared MinIO passed its check
 	checked   bool  // CheckIsolation has run
 	seen      int64 // largest generation in any poll answer
 	polled    bool
 	pollErr   string
-	unknown   []string
-	// unknownData are task data on the shared servers whose task the API
-	// did not list: shown, never deleted.
-	unknownData []string
-	locks       map[string]string  // build lock → task id holding it
-	uploads     map[string]*upload // task id → its running prepare's upload
-	prepared    map[string]string  // task id → its prepared archive
-	agents      map[string]*agentState
-	gwKeys      map[string]bool // key ids given to the gateway
+	// leftovers are what carries this runner's mark but no listed task
+	// explains: sent on every poll and shown, never deleted.
+	leftovers []runnerapi.Leftover
+	diskDue   map[string]bool    // tasks whose disk use the next pass measures
+	locks     map[string]string  // build lock → task id holding it
+	uploads   map[string]*upload // task id → its running prepare's upload
+	prepared  map[string]string  // task id → its prepared archive
+	agents    map[string]*agentState
+	gwKeys    map[string]bool // key ids given to the gateway
 }
 
 // New prepares a runner; Run starts it.
@@ -219,11 +243,22 @@ func New(opt Options) (*Runner, error) {
 	if opt.TurnTimeout == 0 {
 		opt.TurnTimeout = DefaultTurnTimeout
 	}
+	if opt.PostgresImage == "" {
+		opt.PostgresImage = DefaultPostgresImage
+	}
+	if opt.MinIOImage == "" {
+		opt.MinIOImage = DefaultMinIOImage
+	}
+	l, err := openLedger(opt.DataDir)
+	if err != nil {
+		return nil, err
+	}
 	return &Runner{
 		opt: opt, log: opt.Log, cache: c, sem: make(chan struct{}, concurrency),
 		startRecheck: startRecheck, deleteRecheck: deleteRecheck, retryAfter: retryAfter, isolationRetry: isolationRetry,
 		turnTimeout: opt.TurnTimeout, reportEvery: reportEvery,
-		parse:  config.Parse,
+		parse: config.Parse, newPG: newPostgres, newMinIO: newMinIO,
+		ledger: l, flushKick: make(chan struct{}, 1), leftovers: []runnerapi.Leftover{}, diskDue: map[string]bool{},
 		latest: map[string]task{}, states: map[string]*taskState{},
 		running: map[string]bool{}, dirty: map[string]bool{},
 		locks: map[string]string{}, uploads: map[string]*upload{}, prepared: map[string]string{},
@@ -237,7 +272,7 @@ var instanceRe = regexp.MustCompile(`^[a-z0-9]{1,8}$`)
 func (r *Runner) Run(ctx context.Context) error {
 	defer r.wg.Wait()
 	// The first poll takes no tasks; it tells the instance the runtime needs.
-	first, err := r.pollRetry(ctx, runnerapi.PollRequest{RunnerVersion: r.opt.Version, PreviewURL: r.opt.PreviewURL})
+	first, err := r.pollRetry(ctx, r.pollRequest(0, 0))
 	if err != nil {
 		return err
 	}
@@ -258,7 +293,8 @@ func (r *Runner) Run(ctx context.Context) error {
 	r.mu.Unlock()
 	r.handle(ctx, first)
 
-	r.wg.Add(2)
+	r.wg.Add(3)
+	go r.flusher(ctx)
 	go r.every(ctx, fullPass, false, r.kickAll)
 	go r.every(ctx, repairEvery, true, r.repair)
 	if iso != nil || dataErr != nil {
@@ -267,10 +303,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 
 	for ctx.Err() == nil {
-		resp, err := r.pollRetry(ctx, runnerapi.PollRequest{
-			RunnerVersion: r.opt.Version, PreviewURL: r.opt.PreviewURL,
-			MaxTasks: r.maxTasks(), Since: r.since(),
-		})
+		resp, err := r.pollRetry(ctx, r.pollRequest(r.maxTasks(), r.since()))
 		if err != nil {
 			break
 		}
@@ -280,6 +313,21 @@ func (r *Runner) Run(ctx context.Context) error {
 		r.handle(ctx, resp)
 	}
 	return nil
+}
+
+// pollRequest is one poll: this runner's limits, servers and leftovers.
+func (r *Runner) pollRequest(maxTasks int, since int64) runnerapi.PollRequest {
+	req := runnerapi.PollRequest{
+		RunnerVersion: r.opt.Version, PreviewURL: r.opt.PreviewURL, MaxTasks: maxTasks, Since: since,
+		MaxMemoryMiB: r.opt.MaxMemoryMiB, TaskMemoryMiB: r.opt.TaskMemoryMiB, Servers: r.servers(),
+	}
+	r.mu.Lock()
+	req.Leftovers = slices.Clone(r.leftovers)
+	r.mu.Unlock()
+	if req.Leftovers == nil {
+		req.Leftovers = []runnerapi.Leftover{}
+	}
+	return req
 }
 
 func (r *Runner) checkIsolation(ctx context.Context, rt runtime.Runtime) error {
@@ -298,18 +346,28 @@ func (r *Runner) checkData(ctx context.Context) error {
 	var errs []error
 	if r.opt.Postgres != nil {
 		major, err := r.opt.Postgres.Check(ctx)
+		var exts []string
+		if err == nil {
+			exts, err = r.opt.Postgres.Extensions(ctx)
+		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("shared Postgres: %w", err))
 		} else {
+			// plan.Data searches them in byte order.
+			slices.Sort(exts)
 			r.mu.Lock()
-			r.pgMajor = major
+			r.pgMajor, r.pgExts = major, exts
 			r.mu.Unlock()
 		}
 	}
 	if r.opt.MinIO != nil {
-		if err := r.opt.MinIO.Check(ctx); err != nil {
+		err := r.opt.MinIO.Check(ctx)
+		if err != nil {
 			errs = append(errs, fmt.Errorf("shared MinIO: %w", err))
 		}
+		r.mu.Lock()
+		r.minioOK = err == nil
+		r.mu.Unlock()
 	}
 	err := errors.Join(errs...)
 	if err != nil && ctx.Err() == nil {
@@ -448,6 +506,18 @@ func check(t runnerapi.Task) (task, error) {
 		return task{}, fmt.Errorf("bad preview host %q", t.PreviewHost)
 	case !commitRe.MatchString(t.Commit):
 		return task{}, errors.New("bad commit")
+	case t.Kind != runnerapi.KindTask && t.Kind != runnerapi.KindBackend:
+		return task{}, fmt.Errorf("bad kind %q", t.Kind)
+	case t.Settings.Type != runnerapi.TypeFull && t.Settings.Type != runnerapi.TypeUI,
+		t.Kind == runnerapi.KindBackend && t.Settings.Type != runnerapi.TypeFull:
+		return task{}, fmt.Errorf("bad type %q", t.Settings.Type)
+	case t.Settings.MemoryMiB < plan.MinMemoryMiB || t.Settings.DiskMiB < plan.MinDiskMiB:
+		return task{}, fmt.Errorf("bad memory %d or disk %d", t.Settings.MemoryMiB, t.Settings.DiskMiB)
+	case (t.Settings.Type == runnerapi.TypeUI) != (t.BackendID != "") || (t.BackendID != "" && !validID(t.BackendID)):
+		return task{}, fmt.Errorf("bad backend id %q", t.BackendID)
+	}
+	if t.Kind == runnerapi.KindBackend {
+		t.Agent = nil // a shared backend never runs an agent
 	}
 	key, err := base64.StdEncoding.DecodeString(t.PreviewKey)
 	if err != nil || len(key) != 32 {
@@ -487,7 +557,7 @@ func (r *Runner) handle(ctx context.Context, resp runnerapi.PollResponse) {
 	}
 	for id, t := range next {
 		if _, ok := r.states[id]; !ok {
-			r.states[id] = &taskState{state: t.State, jobGen: map[string]int64{}}
+			r.states[id] = &taskState{state: t.State, shown: t.State, jobGen: map[string]int64{}}
 		}
 	}
 	r.latest = next
@@ -681,6 +751,11 @@ func (r *Runner) reconcile(ctx context.Context, t task, ts *taskState) {
 		return
 	}
 
+	// 3b. The data plan, and a UI-only task's shared backend (milestone 3).
+	if !r.plan(ctx, t, ts, cfg) || !r.waitBackend(ctx, t, ts) {
+		return
+	}
+
 	// 4. Secrets, prepare and data (milestone 1b).
 	vals, ok := r.steps(ctx, rt, t, ts, cfg, hash, inst, ns)
 	if !ok {
@@ -688,7 +763,7 @@ func (r *Runner) reconcile(ctx context.Context, t task, ts *taskState) {
 	}
 
 	// 5. Ensure.
-	spec, public, err := r.spec(t, cfg, inst, ns, vals)
+	spec, public, err := r.spec(t, ts, cfg, inst, ns, vals)
 	if err != nil {
 		r.fail(ctx, t, ts, err.Error())
 		return
@@ -697,14 +772,16 @@ func (r *Runner) reconcile(ctx context.Context, t task, ts *taskState) {
 		if r.stale(t) {
 			return // deleted or changed meanwhile: create nothing for it
 		}
-		if err := rt.Ensure(ctx, spec); err != nil {
+		if err := r.ensure(ctx, rt, t, ts, spec); err != nil {
 			r.passing(ctx, t, ts, fmt.Errorf("create the preview: %w", err))
 			return
 		}
 		ts.ensuredGen, ts.startedAt, ts.services = t.Generation, time.Now(), spec.Services
 	}
-	ts.host = t.PreviewHost
-	r.opt.Routes.Put(t.PreviewHost, proxy.Route{Address: rt.Address(ns, public.Name, public.Port), Key: t.key})
+	if t.Kind != runnerapi.KindBackend { // a shared backend has no public link
+		ts.host = t.PreviewHost
+		r.opt.Routes.Put(t.PreviewHost, proxy.Route{Address: rt.Address(ns, public.Name, public.Port), Key: t.key})
+	}
 	if ts.state != runnerapi.StateReady && (ts.state != runnerapi.StateStarting || ts.detail != "") {
 		if !r.setState(ctx, t, ts, runnerapi.StateStarting, "", "Starting "+serviceNames(spec), nil) {
 			r.after(ctx, r.retryAfter, t.ID, ts)
@@ -756,6 +833,8 @@ func (r *Runner) reconcile(ctx context.Context, t task, ts *taskState) {
 		r.after(ctx, r.startRecheck, t.ID, ts)
 	case !r.setState(ctx, t, ts, runnerapi.StateReady, "", "Preview is ready", nil):
 		r.after(ctx, r.retryAfter, t.ID, ts)
+	default:
+		r.checkDisk(ctx, rt, t, ts, ns)
 	}
 }
 
@@ -772,8 +851,20 @@ func (r *Runner) reconcileDelete(ctx context.Context, rt runtime.Runtime, t task
 		r.after(ctx, r.deleteRecheck, t.ID, ts) // the turn is stopped before the namespace goes
 		return
 	}
+	nsEntry, nsListed := r.ledger.get(t.ID, runnerapi.ResourceNamespace, ns)
+	nsListed = nsListed && nsEntry.State != runnerapi.ResourceDeleted
+	if nsListed && nsEntry.State != runnerapi.ResourceDeleting {
+		if err := r.record(t, runnerapi.ResourceNamespace, ns, false, runnerapi.ResourceDeleting); err != nil {
+			r.log.Warn("record a delete in the cleanup ledger", "task", t.ID, "error", err)
+			r.after(ctx, r.deleteRecheck, t.ID, ts)
+			return
+		}
+	}
 	gone, err := rt.Delete(ctx, ns)
 	if err != nil {
+		if nsListed {
+			r.recordFailed(t, ts, runnerapi.ResourceNamespace, ns, false, runnerapi.ResourceDeleting, err)
+		}
 		r.log.Warn("delete preview", "task", t.ID, "namespace", ns, "error", err)
 		ts.failures++
 		if ts.failures >= maxFailures {
@@ -784,7 +875,7 @@ func (r *Runner) reconcileDelete(ctx context.Context, rt runtime.Runtime, t task
 		return
 	}
 	if !ts.dataGone {
-		if err := r.deleteData(ctx, inst, t.ID); err != nil {
+		if err := r.deleteData(ctx, t, ts, inst); err != nil {
 			r.log.Warn("delete the task's data", "task", t.ID, "error", err)
 			ts.failures++
 			if ts.failures >= maxFailures {
@@ -798,6 +889,13 @@ func (r *Runner) reconcileDelete(ctx context.Context, rt runtime.Runtime, t task
 	if !gone {
 		r.after(ctx, r.deleteRecheck, t.ID, ts)
 		return
+	}
+	if nsListed {
+		if err := r.record(t, runnerapi.ResourceNamespace, ns, false, runnerapi.ResourceDeleted); err != nil {
+			r.log.Warn("record a delete in the cleanup ledger", "task", t.ID, "error", err)
+			r.after(ctx, r.deleteRecheck, t.ID, ts)
+			return
+		}
 	}
 	if err := r.cache.remove(t.ID); err != nil {
 		r.log.Warn("remove cached code", "task", t.ID, "error", err)
@@ -901,16 +999,20 @@ func (r *Runner) setState(ctx context.Context, t task, ts *taskState, state, det
 	}
 	r.log.Info("task state", "task", t.ID, "state", state, "detail", detail)
 	ts.state, ts.detail = state, detail
+	r.mu.Lock()
+	ts.shown = state
+	r.mu.Unlock()
 	return true
 }
 
-// spec builds the runtime spec and returns the public service.
-func (r *Runner) spec(t task, cfg *config.Config, inst, ns string, vals config.Values) (runtime.Spec, config.Service, error) {
+// spec builds the runtime spec and returns the public service (none for a
+// shared backend).
+func (r *Runner) spec(t task, ts *taskState, cfg *config.Config, inst, ns string, vals config.Values) (runtime.Spec, config.Service, error) {
 	agentMiB := 0
 	if t.Agent != nil {
 		agentMiB = r.opt.AgentMemoryMiB
 	}
-	svcs, public, err := r.services(cfg, r.image(cfg), vals, agentMiB)
+	svcs, public, err := r.services(t, ts.plan, cfg, r.image(cfg), vals, agentMiB)
 	if err != nil {
 		return runtime.Spec{}, config.Service{}, err
 	}
@@ -933,7 +1035,7 @@ func (r *Runner) baseSpec(t task, cfg *config.Config, inst, ns string) runtime.S
 		TaskID:    t.ID,
 		Namespace: ns,
 		CodeURL:   r.opt.CodeBase + "/code/" + t.ID + "/" + runnerapi.Derive(t.key, "code"),
-		Limits:    runtime.Limits{MemoryMiB: r.opt.TaskMemoryMiB, CPUMilli: r.opt.TaskCPUMilli, Pods: taskPods, DiskMiB: taskDiskMiB},
+		Limits:    runtime.Limits{MemoryMiB: t.Settings.MemoryMiB, CPUMilli: r.opt.TaskCPUMilli, Pods: taskPods, DiskMiB: t.Settings.DiskMiB},
 	}
 	if cfg.Prepare != nil {
 		// Fixed per task, so pods do not change when the archive is
@@ -943,29 +1045,45 @@ func (r *Runner) baseSpec(t task, cfg *config.Config, inst, ns string) runtime.S
 	return s
 }
 
-// services are the config's services with their final env, plus the
-// task's Redis, and the public one. Their memory, with extraMiB (the
-// agent's), must fit the task's.
-func (r *Runner) services(cfg *config.Config, image string, vals config.Values, extraMiB int) ([]runtime.Service, config.Service, error) {
-	env, err := cfg.Env(vals)
+// services are the config services the task runs (by its plan) with their
+// final env and the task's extra env, then its Redis and data containers,
+// and the public one. Their memory, with extraMiB (the agent's), must fit
+// the task's.
+func (r *Runner) services(t task, p *taskPlan, cfg *config.Config, image string, vals config.Values, extraMiB int) ([]runtime.Service, config.Service, error) {
+	// Services the task does not run keep their port (for
+	// ${services.<name>.url}) but their env is not filled: it may need data
+	// this task does not have.
+	only := *cfg
+	only.Services = slices.Clone(cfg.Services)
+	for i := range only.Services {
+		if !p.run[only.Services[i].Name] {
+			only.Services[i].Env = nil
+		}
+	}
+	env, err := only.Env(vals)
 	if err != nil {
 		return nil, config.Service{}, err
 	}
 	var public config.Service
 	total := extraMiB
-	svcs := make([]runtime.Service, 0, len(cfg.Services)+1)
+	svcs := make([]runtime.Service, 0, len(cfg.Services)+3)
 	for _, s := range cfg.Services {
+		if !p.run[s.Name] {
+			continue
+		}
 		if s.Public {
 			public = s
 		}
+		e := env[s.Name]
+		maps.Copy(e, t.Settings.Env)
 		total += s.MemoryMiB
 		svcs = append(svcs, runtime.Service{
 			Name: s.Name, Image: image, Run: s.Run, Dir: s.Dir, Port: s.Port,
 			ReadyPath: s.Ready, ReadySecs: int(s.ReadyTimeout / time.Second),
-			Env: env[s.Name], MemoryMiB: s.MemoryMiB,
+			Env: e, MemoryMiB: s.MemoryMiB,
 		})
 	}
-	if rd := cfg.Data.Redis; rd != nil {
+	if rd := cfg.Data.Redis; rd != nil && p.mode(runnerapi.ChoiceRedis) == runnerapi.ModeContainer {
 		total += redisMemoryMiB
 		svcs = append(svcs, runtime.Service{
 			Name: "redis", Image: fmt.Sprintf("redis:%d-alpine", rd.Version), NoCode: true, Port: redisPort,
@@ -973,11 +1091,15 @@ func (r *Runner) services(cfg *config.Config, image string, vals config.Values, 
 			ReadySecs: redisReadySecs, Env: map[string]string{}, MemoryMiB: redisMemoryMiB,
 		})
 	}
-	if public.Name == "" {
+	for _, d := range r.dataContainers(t, cfg, p) {
+		total += d.MemoryMiB
+		svcs = append(svcs, d)
+	}
+	if public.Name == "" && t.Kind != runnerapi.KindBackend {
 		return nil, config.Service{}, errors.New(config.Path + ": no public service")
 	}
-	if total > r.opt.TaskMemoryMiB {
-		return nil, config.Service{}, fmt.Errorf("the services need %d MiB of memory; this runner allows %d MiB per preview", total, r.opt.TaskMemoryMiB)
+	if total > t.Settings.MemoryMiB {
+		return nil, config.Service{}, fmt.Errorf("the services need %d MiB of memory; the task's memory setting is %d MiB", total, t.Settings.MemoryMiB)
 	}
 	return svcs, public, nil
 }
@@ -990,14 +1112,16 @@ func serviceNames(s runtime.Spec) string {
 	return strings.Join(n, ", ")
 }
 
-// repair lists this instance's namespaces and reports those whose task the
-// API did not list. It never deletes them: only a record plus a mark allows
-// deleting.
+// repair lists what carries this instance's mark (namespaces, and data on
+// the shared servers) and keeps as leftovers what no listed task explains.
+// It never deletes them: only a record plus a mark allows deleting. It also
+// drops stale templates and archives, and has each ready task's disk use
+// measured.
 func (r *Runner) repair(ctx context.Context) {
 	r.mu.Lock()
 	rt, inst := r.rt, r.instance
 	r.mu.Unlock()
-	r.repairData(ctx, inst)
+	found := r.repairData(ctx, inst)
 	r.mu.Lock()
 	inUse := map[string]bool{}
 	for _, p := range r.prepared {
@@ -1008,35 +1132,66 @@ func (r *Runner) repair(ctx context.Context) {
 	if len(n) > 0 {
 		r.log.Info("repair: dropped prepared archives unused for 7 days", "archives", n)
 	}
-	found, err := rt.List(ctx, inst)
+	nss, err := rt.List(ctx, inst)
 	if err != nil {
 		if ctx.Err() == nil {
 			r.log.Warn("repair: list namespaces", "error", err)
 		}
-		return
+		found[runnerapi.ResourceNamespace] = nil
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	unknown := []string{}
-	for _, f := range found {
+	for _, f := range nss {
 		// Namespaces being deleted (closed tasks, the isolation probe) are
 		// on their way out, not leaks.
 		if f.Deleting || f.TaskID == runtime.ProbeTask {
 			continue
 		}
 		if _, ok := r.latest[f.TaskID]; !ok {
-			unknown = append(unknown, f.Namespace)
-			r.log.Warn("namespace unknown, not deleted", "namespace", f.Namespace, "task", f.TaskID)
+			found[runnerapi.ResourceNamespace] = append(found[runnerapi.ResourceNamespace], runnerapi.Leftover{
+				Kind: runnerapi.ResourceNamespace, Name: f.Namespace, TaskID: f.TaskID})
 		}
 	}
-	slices.Sort(unknown)
-	r.unknown = unknown
+	r.leftovers = mergeLeftovers(r.leftovers, found)
+	for _, l := range r.leftovers {
+		r.log.Warn("leftover with this runner's mark, not deleted", "kind", l.Kind, "name", l.Name, "task", l.TaskID)
+	}
+	ids := make([]string, 0, len(r.latest))
+	for id := range r.latest {
+		r.diskDue[id] = true
+		ids = append(ids, id)
+	}
+	r.mu.Unlock()
+	for _, id := range ids {
+		r.kick(ctx, id)
+	}
 }
 
-// repairData lists the task data on the shared servers: data of tasks the
-// API did not list is shown on /readyz, never deleted; stale templates
+// mergeLeftovers is the new leftovers list: each kind listed now (a
+// non-nil entry of found) replaces the old ones of that kind; a kind whose
+// listing failed (nil) or was not listed keeps them. Sorted by kind and
+// name, at most MaxLeftovers.
+func mergeLeftovers(old []runnerapi.Leftover, found map[string][]runnerapi.Leftover) []runnerapi.Leftover {
+	out := []runnerapi.Leftover{}
+	for _, l := range old {
+		if found[l.Kind] == nil {
+			out = append(out, l)
+		}
+	}
+	for _, ls := range found {
+		out = append(out, ls...)
+	}
+	slices.SortFunc(out, func(a, b runnerapi.Leftover) int {
+		return cmp.Or(strings.Compare(a.Kind, b.Kind), strings.Compare(a.Name, b.Name))
+	})
+	out = slices.CompactFunc(out, func(a, b runnerapi.Leftover) bool { return a.Kind == b.Kind && a.Name == b.Name })
+	return out[:min(len(out), runnerapi.MaxLeftovers)]
+}
+
+// repairData lists the task data on the shared servers and returns, by
+// kind, the data of tasks the API did not list (nil for a kind whose
+// listing failed; missing without that server). Stale templates
 // (data.Template.Stale) are dropped unless this runner is building them.
-func (r *Runner) repairData(ctx context.Context, inst string) {
+func (r *Runner) repairData(ctx context.Context, inst string) map[string][]runnerapi.Leftover {
 	r.mu.Lock()
 	known := map[string]bool{}
 	for id := range r.latest {
@@ -1044,19 +1199,20 @@ func (r *Runner) repairData(ctx context.Context, inst string) {
 		known[data.TaskAccessKey(inst, id)] = true
 	}
 	r.mu.Unlock()
-	unknown := []string{}
-	listed := true
+	found := map[string][]runnerapi.Leftover{runnerapi.ResourceNamespace: {}}
 	if pg := r.opt.Postgres; pg != nil {
 		ids, tpls, err := pg.List(ctx, inst)
-		if err != nil {
-			listed = false
-			r.log.Warn("repair: list databases", "error", err)
-		}
+		dbs := []runnerapi.Leftover{}
 		for _, id := range ids {
 			if !known[id] {
-				unknown = append(unknown, "database "+data.TaskDatabase(inst, id))
+				dbs = append(dbs, runnerapi.Leftover{Kind: runnerapi.ResourceDatabase, Name: data.TaskDatabase(inst, id), TaskID: id})
 			}
 		}
+		if err != nil {
+			dbs = nil
+			r.log.Warn("repair: list databases", "error", err)
+		}
+		found[runnerapi.ResourceDatabase] = dbs
 		now := time.Now()
 		for _, tpl := range tpls {
 			// Holding the build lock keeps a builder from starting while
@@ -1074,30 +1230,25 @@ func (r *Runner) repairData(ctx context.Context, inst string) {
 	}
 	if mn := r.opt.MinIO; mn != nil {
 		ids, keys, err := mn.List(ctx, inst)
-		if err != nil {
-			listed = false
-			r.log.Warn("repair: list buckets", "error", err)
-		}
+		buckets, logins := []runnerapi.Leftover{}, []runnerapi.Leftover{}
 		for _, id := range ids {
 			if !known[id] {
-				unknown = append(unknown, "bucket "+data.TaskBucket(inst, id))
+				buckets = append(buckets, runnerapi.Leftover{Kind: runnerapi.ResourceBucket, Name: data.TaskBucket(inst, id), TaskID: id})
 			}
 		}
 		for _, k := range keys {
 			if !known[k] {
-				unknown = append(unknown, "MinIO login "+k)
+				// A login carries only 10 hex of its task id.
+				logins = append(logins, runnerapi.Leftover{Kind: runnerapi.ResourceLogin, Name: k})
 			}
 		}
+		if err != nil {
+			buckets, logins = nil, nil
+			r.log.Warn("repair: list buckets", "error", err)
+		}
+		found[runnerapi.ResourceBucket], found[runnerapi.ResourceLogin] = buckets, logins
 	}
-	for _, u := range unknown {
-		r.log.Warn("task data unknown, not deleted", "data", u)
-	}
-	slices.Sort(unknown)
-	r.mu.Lock()
-	if listed || len(unknown) > 0 {
-		r.unknownData = unknown
-	}
-	r.mu.Unlock()
+	return found
 }
 
 // cut keeps s within the API's 2000-character limit, on a rune boundary,
@@ -1112,7 +1263,7 @@ func cut(s string) string {
 
 // CodeHandler serves cached code to task pods.
 func (r *Runner) CodeHandler() http.Handler {
-	return &codeServer{
+	code := &codeServer{
 		cache: r.cache,
 		key: func(id string) ([]byte, bool) {
 			r.mu.Lock()
@@ -1131,6 +1282,10 @@ func (r *Runner) CodeHandler() http.Handler {
 			return r.uploads[id]
 		},
 	}
+	mux := http.NewServeMux()
+	mux.Handle("/", code)
+	mux.Handle("/backend/", http.HandlerFunc(r.serveBackend))
+	return mux
 }
 
 // HealthHandler serves /livez and /readyz. Ready means the API answered and
@@ -1160,12 +1315,11 @@ func (r *Runner) HealthHandler() http.Handler {
 			dataCheck = "ok"
 		}
 		d := map[string]any{
-			"version":            r.opt.Version,
-			"isolation":          iso,
-			"data_servers":       dataCheck,
-			"last_poll_error":    r.pollErr,
-			"unknown_namespaces": append([]string{}, r.unknown...),
-			"unknown_data":       append([]string{}, r.unknownData...),
+			"version":         r.opt.Version,
+			"isolation":       iso,
+			"data_servers":    dataCheck,
+			"last_poll_error": r.pollErr,
+			"leftovers":       slices.Clone(r.leftovers),
 		}
 		ready := r.polled && r.checked && r.isolation == nil && r.dataErr == nil
 		r.mu.Unlock()
