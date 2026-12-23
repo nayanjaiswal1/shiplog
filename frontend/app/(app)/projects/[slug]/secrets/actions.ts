@@ -1,10 +1,13 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
-import { apiAction, type ActionResult } from "@nayanjaiswal1/kit/api/server";
-import { SLUG_PATTERN } from "@/lib/validation";
+import { apiAction, apiTry, type ActionResult } from "@nayanjaiswal1/kit/api/server";
+import type { Draft } from "@/lib/types";
+import { REPO_PATTERN, SLUG_PATTERN } from "@/lib/validation";
 import { SECRET_NAME, secretValueError } from "./names";
-import { apiWrite } from "../../../settings/coding-agents/request";
+import { apiWrite, type CodedResult } from "../../../settings/coding-agents/request";
+import { MODEL_PATTERN } from "../../../settings/coding-agents/rules";
+import { UUID } from "../../../tasks/ids";
 
 function secretPath(slug: string, name: string): string | null {
   if (!SLUG_PATTERN.test(slug) || !SECRET_NAME.test(name)) return null;
@@ -39,4 +42,24 @@ export async function setPrPreviews(slug: string, enabled: boolean): Promise<Act
     revalidatePath("/tasks");
   }
   return res;
+}
+
+/** The stored draft of one repo; data null when there is none (404). */
+export async function loadDraft(slug: string, repo: string): Promise<ActionResult<Draft | null>> {
+  if (!SLUG_PATTERN.test(slug) || !REPO_PATTERN.test(repo)) return { error: "Project not found." };
+  const res = await apiTry<Draft>(`/api/projects/${slug}/preview-config/draft?repo=${encodeURIComponent(repo)}`);
+  if (res.status === 404) return { ok: true, data: null };
+  return res;
+}
+
+/** Asks the model for a .shiplog/preview.yml (up to 100 s); the error's code and detail go back for draftError. */
+export async function draftConfig(slug: string, input: { repo: string; key_id: string; model: string }): Promise<CodedResult<Draft>> {
+  if (!SLUG_PATTERN.test(slug)) return { error: "Project not found.", status: 404 };
+  const model = input.model.trim();
+  const fields: Record<string, string> = {};
+  if (!REPO_PATTERN.test(input.repo)) fields.repo = "Pick a repo.";
+  if (!UUID.test(input.key_id)) fields.key_id = "Pick a key.";
+  if (model && !MODEL_PATTERN.test(model)) fields.model = "A model name has letters, digits and . _ - [ ] only.";
+  if (Object.keys(fields).length) return { error: Object.values(fields)[0], fieldErrors: fields, status: 422 };
+  return apiWrite<Draft>("POST", `/api/projects/${slug}/preview-config/draft`, { repo: input.repo, ref: "", key_id: input.key_id, model });
 }

@@ -8,7 +8,7 @@ import { DeleteButton } from "@/components/delete-button";
 import { Pagination } from "@/components/pagination";
 import { RelativeTime } from "@/components/relative-time";
 import { APP_URL } from "@/lib/app-url";
-import type { RunnerPage, RunnerServers } from "@/lib/types";
+import type { RunnerCheck, RunnerPage, RunnerServers } from "@/lib/types";
 import { activeWorkspace, canManage } from "@/lib/workspace";
 import { deleteRunner } from "../../tasks/actions";
 import { formatMiB, RESOURCE_LABEL } from "../../tasks/labels";
@@ -25,6 +25,28 @@ function serversText(s: RunnerServers | undefined): string {
   } else parts.push("No shared Postgres");
   parts.push(s?.minio ? "MinIO" : "no MinIO");
   return parts.join(", ");
+}
+
+const CHECK: Record<RunnerCheck["status"], { label: string; chip: string }> = {
+  "": { label: "Not reported", chip: "chip-muted" },
+  pending: { label: "Checking", chip: "chip-muted" },
+  ok: { label: "Works", chip: "chip-success" },
+  failed: { label: "Failed", chip: "chip-danger" },
+  skipped: { label: "Not used", chip: "chip-muted" },
+};
+
+/** One check the runner reports about itself (contracts m7 §5); the failure's detail under it. */
+function CheckLine({ name, check }: { name: string; check: RunnerCheck | undefined }) {
+  const c = CHECK[check?.status ?? ""] ?? CHECK[""];
+  return (
+    <span className="flex min-w-0 flex-col items-end gap-0.5 sm:items-start">
+      <span className="flex flex-wrap items-center justify-end gap-1.5 sm:justify-start">
+        <span className="text-xs text-muted-foreground">{name}</span>
+        <span className={`chip ${c.chip}`}>{c.label}</span>
+      </span>
+      {check?.status === "failed" && check.detail ? <span className="max-w-xs text-right text-xs break-words text-destructive sm:text-left">{check.detail}</span> : null}
+    </span>
+  );
 }
 
 export default async function RunnersPage({ searchParams }: { searchParams: Promise<{ cursor?: string }> }) {
@@ -60,6 +82,7 @@ export default async function RunnersPage({ searchParams }: { searchParams: Prom
               <tr>
                 <th scope="col">Runner</th>
                 <th scope="col">Status</th>
+                <th scope="col">Checks</th>
                 <th scope="col">Open tasks</th>
                 <th scope="col">Memory</th>
                 <th scope="col">Servers</th>
@@ -105,6 +128,12 @@ export default async function RunnersPage({ searchParams }: { searchParams: Prom
                         </span>
                       ) : null}
                       {r.version ? <span className="font-mono text-xs text-muted-foreground">{r.version}</span> : null}
+                    </span>
+                  </td>
+                  <td data-label="Checks">
+                    <span className="flex flex-col items-end gap-1.5 sm:items-start">
+                      <CheckLine name="Network blocking" check={r.checks?.isolation} />
+                      <CheckLine name="Data servers" check={r.checks?.data} />
                     </span>
                   </td>
                   <td data-label="Open tasks" className="tabular-nums">

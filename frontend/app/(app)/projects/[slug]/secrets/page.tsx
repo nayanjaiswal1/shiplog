@@ -1,17 +1,19 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { ArrowLeft, CircleAlert, GitPullRequest, KeyRound, Zap } from "lucide-react";
+import { ArrowLeft, CircleAlert, FileCode2, GitPullRequest, KeyRound, Zap } from "lucide-react";
 import { apiGet, apiTry } from "@nayanjaiswal1/kit/api/server";
 import { EmptyState } from "@nayanjaiswal1/kit/ui/empty-state";
 import { PageHeader } from "@nayanjaiswal1/kit/ui/page-header";
 import { DeleteButton } from "@/components/delete-button";
 import { RelativeTime } from "@/components/relative-time";
-import type { Page, PreviewCache, PrPreviews, ProjectDetail, ProjectSecret } from "@/lib/types";
+import type { AgentKey, Page, PreviewCache, PrPreviews, ProjectDetail, ProjectSecret } from "@/lib/types";
 import { formatMiB } from "../../../tasks/labels";
 import { SLUG_PATTERN } from "@/lib/validation";
 import { activeWorkspace, canManage } from "@/lib/workspace";
-import { deleteSecret } from "./actions";
+import { usableKeys } from "../../../settings/coding-agents/rules";
+import { deleteSecret, loadDraft } from "./actions";
+import { DraftPanel } from "./draft-panel";
 import { poolLines } from "./fast-start";
 import { PrPreviewsSwitch } from "./pr-previews-switch";
 import { SecretForm } from "./secret-form";
@@ -22,13 +24,17 @@ export default async function SecretsPage({ params }: { params: Promise<{ slug: 
   const { slug } = await params;
   if (!SLUG_PATTERN.test(slug)) notFound();
   // At most MaxSecrets (100) per project, so the API answers in one page.
-  const [{ project }, list, ws, previews, cache] = await Promise.all([
+  // Keys: the first page, as on Tasks; the draft panel lists the usable ones.
+  const [{ project }, list, ws, previews, cache, keys] = await Promise.all([
     apiGet<ProjectDetail>(`/api/projects/${slug}`),
     apiTry<Page<ProjectSecret>>(`/api/projects/${slug}/secrets`),
     activeWorkspace(),
     apiTry<PrPreviews>(`/api/projects/${slug}/pr-previews`),
     apiTry<PreviewCache>(`/api/projects/${slug}/preview-cache`),
+    apiTry<Page<AgentKey>>("/api/agent-keys"),
   ]);
+  const repos = project.repos.map((r) => r.full_name);
+  const draft = repos[0] ? await loadDraft(project.slug, repos[0]) : undefined;
   const manage = canManage(ws);
   const secrets = list.data?.items ?? [];
 
@@ -71,6 +77,25 @@ export default async function SecretsPage({ params }: { params: Promise<{ slug: 
             <PrPreviewsSwitch slug={project.slug} enabled={previews.data.enabled} />
           ) : null}
         </div>
+      </section>
+
+      <section aria-labelledby="draft-config" className="card-base mb-6 min-w-0">
+        <div className="card-header">
+          <h2 id="draft-config" className="flex items-center gap-2">
+            <FileCode2 aria-hidden className="size-4" />
+            Preview config
+          </h2>
+        </div>
+        <p className="px-4 pt-4 text-sm text-muted-foreground">
+          A preview runs what <code>.shiplog/preview.yml</code> in the repo says. No file yet? Let a coding agent draft one from the repo, check it, then commit it.
+        </p>
+        <DraftPanel
+          slug={project.slug}
+          repos={repos}
+          keys={keys.ok ? usableKeys(keys.data?.items ?? [], project.slug) : undefined}
+          keysError={keys.ok ? undefined : (keys.error ?? "Could not load your keys.")}
+          initial={{ repo: repos[0] ?? "", draft: draft?.ok ? (draft.data ?? null) : null, error: draft && !draft.ok ? (draft.error ?? "Could not load the stored draft.") : undefined }}
+        />
       </section>
 
       <FastStart cache={cache.ok ? cache.data : undefined} error={cache.ok ? undefined : (cache.error ?? "Could not load what the runners keep.")} branches={[...new Set(project.repos.map((r) => r.default_branch))]} />

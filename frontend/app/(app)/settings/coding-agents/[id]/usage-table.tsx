@@ -28,7 +28,7 @@ export function UsageTable({ id, initial }: { id: string; initial: Page<AgentKey
     return (
       <div className="card-base">
         <EmptyState icon={<BarChart3 />} title="No usage yet" action={<Button asChild variant="outline"><Link href="/tasks" className="hover:no-underline">Go to tasks</Link></Button>}>
-          Usage shows up here once a task sends its agent a message with this key.
+          Usage shows up here once a task sends its agent a message with this key, or someone drafts a preview config with it.
         </EmptyState>
       </div>
     );
@@ -72,10 +72,12 @@ export function UsageTable({ id, initial }: { id: string; initial: Page<AgentKey
           <tbody>
             {rows.map((u, i) => (
               // Rows have no id; (day, task, person, model) is the API's unique key.
-              <tr key={`${u.day}-${u.task?.id ?? "hidden"}-${u.user?.login ?? ""}-${u.model}-${i}`}>
+              <tr key={`${u.day}-${u.kind}-${u.task?.id ?? "hidden"}-${u.user?.login ?? ""}-${u.model}-${i}`}>
                 <td className="whitespace-nowrap">{day(u.day)}</td>
                 <td data-label="Task" className="min-w-0">
-                  {u.task ? (
+                  {u.kind === "draft" ? (
+                    <span>Config draft</span>
+                  ) : u.task ? (
                     <Link href={`/tasks/${u.task.id}`} className="flex min-w-0 items-baseline gap-1.5">
                       <span className="font-mono text-xs text-muted-foreground tabular-nums">#{u.task.number}</span>
                       <span className="truncate">{u.task.title}</span>
