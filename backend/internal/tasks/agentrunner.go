@@ -61,7 +61,7 @@ func (s *Service) fillAgents(ctx context.Context, runnerID string, list []runner
 		return nil
 	}
 	rows, err = s.pool.Query(ctx,
-		`SELECT task_id::text, id, body, model, status,
+		`SELECT task_id::text, id, body, model, status, handover,
 		        CASE WHEN status = 'running' THEN
 		          (SELECT coalesce(max(e.idx) + 1, 0) FROM task_agent_events e WHERE e.message_id = x.id) ELSE 0 END
 		 FROM (
@@ -73,7 +73,7 @@ func (s *Service) fillAgents(ctx context.Context, runnerID string, list []runner
 		return fmt.Errorf("tasks: runner messages: %w", err)
 	}
 	var m runnerapi.AgentMessage
-	if _, err := pgx.ForEachRow(rows, []any{&id, &m.ID, &m.Body, &m.Model, &m.Status, &m.Events}, func() error {
+	if _, err := pgx.ForEachRow(rows, []any{&id, &m.ID, &m.Body, &m.Model, &m.Status, &m.Handover, &m.Events}, func() error {
 		agents[id].Messages = append(agents[id].Messages, m)
 		return nil
 	}); err != nil {

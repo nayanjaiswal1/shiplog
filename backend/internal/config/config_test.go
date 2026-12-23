@@ -62,7 +62,7 @@ func TestPublicURLHostedNeedsHTTPS(t *testing.T) {
 }
 
 func TestTaskSettings(t *testing.T) {
-	ok := plan.Instance{MemoryMiB: 4096, MaxMemoryMiB: 8192, DiskMiB: 10240, MaxDiskMiB: 20480}
+	ok := plan.Instance{MemoryMiB: 4096, MaxMemoryMiB: 8192, DiskMiB: 10240, MaxDiskMiB: 20480, IdleMinutes: 30}
 	cases := []struct {
 		name   string
 		inst   plan.Instance
@@ -70,10 +70,12 @@ func TestTaskSettings(t *testing.T) {
 		ok     bool
 	}{
 		{"defaults", ok, 20, true},
-		{"default above ceiling", plan.Instance{MemoryMiB: 9000, MaxMemoryMiB: 8192, DiskMiB: 10240, MaxDiskMiB: 20480}, 20, false},
-		{"tiny disk", plan.Instance{MemoryMiB: 4096, MaxMemoryMiB: 8192, DiskMiB: 100, MaxDiskMiB: 20480}, 20, false},
-		{"memory over the table's check", plan.Instance{MemoryMiB: 4096, MaxMemoryMiB: taskMemoryCeiling + 1, DiskMiB: 10240, MaxDiskMiB: 20480}, 20, false},
+		{"default above ceiling", plan.Instance{MemoryMiB: 9000, MaxMemoryMiB: 8192, DiskMiB: 10240, MaxDiskMiB: 20480, IdleMinutes: 30}, 20, false},
+		{"tiny disk", plan.Instance{MemoryMiB: 4096, MaxMemoryMiB: 8192, DiskMiB: 100, MaxDiskMiB: 20480, IdleMinutes: 30}, 20, false},
+		{"memory over the table's check", plan.Instance{MemoryMiB: 4096, MaxMemoryMiB: taskMemoryCeiling + 1, DiskMiB: 10240, MaxDiskMiB: 20480, IdleMinutes: 30}, 20, false},
 		{"negative queue", ok, -1, false},
+		{"idle too short", plan.Instance{MemoryMiB: 4096, MaxMemoryMiB: 8192, DiskMiB: 10240, MaxDiskMiB: 20480, IdleMinutes: 4}, 20, false},
+		{"idle too long", plan.Instance{MemoryMiB: 4096, MaxMemoryMiB: 8192, DiskMiB: 10240, MaxDiskMiB: 20480, IdleMinutes: 1441}, 20, false},
 	}
 	for _, c := range cases {
 		var r envconf.Reader

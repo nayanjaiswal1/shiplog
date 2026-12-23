@@ -15,19 +15,20 @@ import (
 	"github.com/nayanjaiswal1/kit/httputil"
 	"github.com/nayanjaiswal1/kit/pagination"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/coding"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/plan"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/runnerapi"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/users"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/workspaces"
 )
 
-// agentProvider is the only coding agent of milestone 2.
-const agentProvider = "claude"
-
 var (
 	errTaskDeleting = apiError{status: http.StatusConflict, msg: "The task is being deleted."}
-	errNoAgent      = apiError{status: http.StatusConflict, msg: "A shared backend has no coding agent."}
-	errQueueFull    = apiError{status: http.StatusConflict, msg: fmt.Sprintf("At most %d messages can wait.", runnerapi.MaxQueuedMessages)}
-	errNoKey        = fieldError("key", "Choose a key you may use for this project.")
+	// errAgentBusy (milestone 6): an agent switch waits for the current
+	// agent's messages.
+	errAgentBusy = errors.New("tasks: agent busy")
+	errNoAgent   = apiError{status: http.StatusConflict, msg: "A shared backend has no coding agent."}
+	errQueueFull = apiError{status: http.StatusConflict, msg: fmt.Sprintf("At most %d messages can wait.", runnerapi.MaxQueuedMessages)}
+	errNoKey     = fieldError("key", "Choose a key you may use for this project.")
 )
 
 // TaskAgentKey names the key a task's agent uses.
@@ -56,6 +57,7 @@ type TaskMessage struct {
 	Status     string     `json:"status"`
 	Reason     string     `json:"reason"`
 	Detail     string     `json:"detail"`
+	Agent      string     `json:"agent"` // the provider that ran or will run it; "" before milestone 6
 	User       *UserRef   `json:"user"`
 	CreatedAt  time.Time  `json:"created_at"`
 	StartedAt  *time.Time `json:"started_at"`
@@ -63,14 +65,14 @@ type TaskMessage struct {
 	UpdatedAt  time.Time  `json:"updated_at"`
 }
 
-const messageCols = `m.id, m.body, m.model, m.status, m.reason, m.detail, u.login, m.created_at, m.started_at, m.finished_at, m.updated_at`
+const messageCols = `m.id, m.body, m.model, m.status, m.reason, m.detail, m.agent, u.login, m.created_at, m.started_at, m.finished_at, m.updated_at`
 
 const messageFrom = `FROM task_messages m LEFT JOIN users u ON u.id = m.user_id`
 
 func scanMessage(row pgx.Row) (TaskMessage, error) {
 	var m TaskMessage
 	var login *string
-	if err := row.Scan(&m.ID, &m.Body, &m.Model, &m.Status, &m.Reason, &m.Detail, &login,
+	if err := row.Scan(&m.ID, &m.Body, &m.Model, &m.Status, &m.Reason, &m.Detail, &m.Agent, &login,
 		&m.CreatedAt, &m.StartedAt, &m.FinishedAt, &m.UpdatedAt); err != nil {
 		return m, err
 	}
@@ -140,6 +142,9 @@ type MessageInput struct {
 	Body  string
 	Model string // "" = the task's
 	Key   string // key id, "" = choose
+	// Agent (milestone 6) is one of plan.Agents, "" = the task's. On a
+	// task with another agent it switches agent (contracts m6 §3.3).
+	Agent string
 }
 
 // messageProblems validates a message; it returns the field errors.
@@ -153,13 +158,16 @@ func messageProblems(in MessageInput, bodyField string, fields map[string]string
 	if in.Key != "" && !users.ValidUUID(in.Key) {
 		fields["key"] = "Choose a key."
 	}
+	if in.Agent != "" && !slices.Contains(plan.Agents, in.Agent) {
+		fields["agent"] = "Choose " + strings.Join(plan.Agents, " or ") + "."
+	}
 }
 
-// startAgent sets the task's agent, model and key and queues the message,
-// in the caller's transaction. agent is the task's settings.agent. It returns
-// the message id. With wake it bumps the task's generation; the caller then
-// holds lockGenerations.
-func startAgent(ctx context.Context, tx pgx.Tx, workspaceID, userID, taskID string, projectID *string, agent, current, taskModel string, in MessageInput, wake bool) (int64, error) {
+// startAgent sets the task's agent, model and key and queues the message
+// with handover, in the caller's transaction. agent is the task's
+// settings.agent. It returns the message id. With wake it bumps the task's
+// generation; the caller then holds lockGenerations.
+func startAgent(ctx context.Context, tx pgx.Tx, workspaceID, userID, taskID string, projectID *string, agent, current, taskModel string, in MessageInput, handover string, wake bool) (int64, error) {
 	k, err := chooseKey(ctx, tx, workspaceID, userID, projectID, agent, strings.ToLower(in.Key), current, in.Model, taskModel)
 	if err != nil {
 		return 0, err
@@ -173,8 +181,8 @@ func startAgent(ctx context.Context, tx pgx.Tx, workspaceID, userID, taskID stri
 	}
 	var id int64
 	if err := tx.QueryRow(ctx,
-		`INSERT INTO task_messages (task_id, user_id, body, model) VALUES ($1, $2, $3, $4) RETURNING id`,
-		taskID, userID, in.Body, in.Model).Scan(&id); err != nil {
+		`INSERT INTO task_messages (task_id, user_id, body, model, agent, handover) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
+		taskID, userID, in.Body, in.Model, agent, handover).Scan(&id); err != nil {
 		return 0, fmt.Errorf("tasks: insert message: %w", err)
 	}
 	return id, nil
@@ -214,7 +222,7 @@ func (s *Service) taskAgent(ctx context.Context, taskID string) (*TaskAgent, err
 	}
 	switch {
 	case a.Key == nil:
-		a.NeedsYou = "Choose a Claude API key, or add one in Settings → Coding agents."
+		a.NeedsYou = agentInfo[a.Provider].noKey
 	case *keyPaused:
 		a.NeedsYou = "The key " + a.Key.Name + " is paused."
 	case keyUsable == nil || !*keyUsable:
@@ -237,7 +245,8 @@ func (s *Service) taskAgent(ctx context.Context, taskID string) (*TaskAgent, err
 type taskRow struct {
 	createdBy, projectID, keyID *string
 	desired, state, model, kind string
-	agent                       string // settings.agent; agentProvider for rows from before milestone 4
+	agent                       string // settings.agent; plan.Agents[0] for rows from before milestone 4
+	running                     string // tasks.agent: the agent that ran it so far, "" = none yet
 }
 
 // loadTask loads a task the caller can see (ErrNotFound) and locks it when
@@ -245,14 +254,14 @@ type taskRow struct {
 func loadTask(ctx context.Context, q querier, cur workspaces.Current, userID, id string, lock bool) (taskRow, error) {
 	var t taskRow
 	sql := `SELECT t.created_by::text, t.project_id::text, t.agent_key_id::text, t.desired, t.state, t.agent_model, t.kind,
-		       COALESCE(t.settings->>'agent', '` + agentProvider + `')
+		       COALESCE(t.settings->>'agent', '` + plan.Agents[0] + `'), t.agent
 		FROM tasks t LEFT JOIN projects p ON p.id = t.project_id
 		WHERE ` + visibleTask + ` AND t.id = $4`
 	if lock {
 		sql += ` FOR UPDATE OF t`
 	}
 	err := q.QueryRow(ctx, sql, cur.ID, userID, cur.CanManage(), id).Scan(
-		&t.createdBy, &t.projectID, &t.keyID, &t.desired, &t.state, &t.model, &t.kind, &t.agent)
+		&t.createdBy, &t.projectID, &t.keyID, &t.desired, &t.state, &t.model, &t.kind, &t.agent, &t.running)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return t, ErrNotFound
 	}
@@ -326,11 +335,17 @@ func (s *Service) SendMessage(ctx context.Context, cur workspaces.Current, userI
 	if queued >= runnerapi.MaxQueuedMessages {
 		return TaskMessage{}, errQueueFull
 	}
-	current := ""
+	current, model, handover := "", t.model, ""
 	if t.keyID != nil {
 		current = *t.keyID
 	}
-	msgID, err := startAgent(ctx, tx, cur.ID, userID, id, t.projectID, t.agent, current, t.model, in, true)
+	if in.Agent != "" && in.Agent != t.agent {
+		if handover, err = switchAgent(ctx, tx, id, t.running, in.Agent); err != nil {
+			return TaskMessage{}, err
+		}
+		t.agent, current, model = in.Agent, "", ""
+	}
+	msgID, err := startAgent(ctx, tx, cur.ID, userID, id, t.projectID, t.agent, current, model, in, handover, true)
 	if err != nil {
 		return TaskMessage{}, err
 	}
@@ -407,11 +422,12 @@ func (s *Service) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		Body  string `json:"body"`
 		Model string `json:"model"`
 		Key   string `json:"key"`
+		Agent string `json:"agent"`
 	}
 	if !decodeStrict(w, r, &req) {
 		return
 	}
-	in := MessageInput{Body: req.Body, Model: req.Model, Key: req.Key}
+	in := MessageInput{Body: req.Body, Model: req.Model, Key: req.Key, Agent: req.Agent}
 	fields := map[string]string{}
 	messageProblems(in, "body", fields)
 	if len(fields) > 0 {

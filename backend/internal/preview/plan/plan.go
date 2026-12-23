@@ -53,9 +53,8 @@ const (
 )
 
 // Agents are the coding agents a task may use; the first is the built-in
-// default. ponytail: one agent until Codex arrives (milestone 6); then the
-// API passes the connected ones in Instance.
-var Agents = []string{"claude"}
+// default.
+var Agents = []string{"claude", "codex"}
 
 // ModelRE is a valid model name ("" = the CLI's default); the same rule as
 // tasks.agent_model.
@@ -68,6 +67,7 @@ var LabelRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$`)
 type Instance struct {
 	MemoryMiB, MaxMemoryMiB int // default and ceiling of Settings.MemoryMiB
 	DiskMiB, MaxDiskMiB     int // default and ceiling of Settings.DiskMiB
+	IdleMinutes             int // default of Settings.IdleMinutes (milestone 6)
 }
 
 // Check reports an Instance whose defaults are out of their bounds.
@@ -77,6 +77,9 @@ func (in Instance) Check() error {
 	}
 	if in.DiskMiB < MinDiskMiB || in.MaxDiskMiB < in.DiskMiB {
 		return fmt.Errorf("plan: task disk default %d MiB must be at least %d and at most the ceiling %d", in.DiskMiB, MinDiskMiB, in.MaxDiskMiB)
+	}
+	if in.IdleMinutes < runnerapi.MinIdleMinutes || in.IdleMinutes > runnerapi.MaxIdleMinutes {
+		return fmt.Errorf("plan: task idle time %d minutes must be %d to %d", in.IdleMinutes, runnerapi.MinIdleMinutes, runnerapi.MaxIdleMinutes)
 	}
 	return nil
 }
@@ -98,6 +101,9 @@ type Partial struct {
 	PromptBefore *string   `json:"prompt_before,omitempty"`
 	PromptAfter  *string   `json:"prompt_after,omitempty"`
 	Labels       *[]string `json:"labels,omitempty"`
+
+	// Milestone 6. IdleMinutes replaces the earlier layers' value.
+	IdleMinutes *int `json:"idle_minutes,omitempty"`
 }
 
 // PartialData are a layer's data choices.
@@ -148,8 +154,8 @@ func ParseLayer(raw []byte) (Partial, error) {
 
 // Sources maps each final field to its source: "type", "data.postgres",
 // "data.redis", "data.minio", "memory_mib", "disk_mib", "env.<NAME>",
-// "agent", "model", "prompt_before", "prompt_after", "labels" and
-// "rules.<index>" (index into the final Rules).
+// "agent", "model", "prompt_before", "prompt_after", "labels",
+// "idle_minutes" and "rules.<index>" (index into the final Rules).
 type Sources map[string]string
 
 // BuiltIn is the settings every task starts from.
@@ -158,7 +164,7 @@ func BuiltIn(in Instance) runnerapi.Settings {
 		Type: runnerapi.TypeFull,
 		Data: runnerapi.DataSettings{Postgres: runnerapi.DataAuto, Redis: runnerapi.DataAuto, MinIO: runnerapi.DataAuto},
 		Env:  map[string]string{}, MemoryMiB: in.MemoryMiB, DiskMiB: in.DiskMiB,
-		Agent: Agents[0], Rules: []string{}, Labels: []string{},
+		Agent: Agents[0], Rules: []string{}, Labels: []string{}, IdleMinutes: in.IdleMinutes,
 	}
 }
 
@@ -171,7 +177,8 @@ func Merge(in Instance, layers ...Layer) (runnerapi.Settings, Sources, error) {
 	s := BuiltIn(in)
 	src := Sources{"type": SourceBuiltIn, "data.postgres": SourceBuiltIn, "data.redis": SourceBuiltIn,
 		"data.minio": SourceBuiltIn, "memory_mib": SourceBuiltIn, "disk_mib": SourceBuiltIn,
-		"agent": SourceBuiltIn, "model": SourceBuiltIn, "prompt_before": SourceBuiltIn, "prompt_after": SourceBuiltIn, "labels": SourceBuiltIn}
+		"agent": SourceBuiltIn, "model": SourceBuiltIn, "prompt_before": SourceBuiltIn, "prompt_after": SourceBuiltIn, "labels": SourceBuiltIn,
+		"idle_minutes": SourceBuiltIn}
 	for _, l := range layers {
 		p := l.Partial
 		if p.Type != nil {
@@ -306,6 +313,12 @@ func mergeM4(s *runnerapi.Settings, src Sources, l Layer) error {
 			return fieldErr("settings.labels", "at most %d labels", MaxLabels)
 		}
 		s.Labels, src["labels"] = labels, l.Source
+	}
+	if p.IdleMinutes != nil {
+		if *p.IdleMinutes < runnerapi.MinIdleMinutes || *p.IdleMinutes > runnerapi.MaxIdleMinutes {
+			return fieldErr("settings.idle_minutes", "Use %d to %d minutes.", runnerapi.MinIdleMinutes, runnerapi.MaxIdleMinutes)
+		}
+		s.IdleMinutes, src["idle_minutes"] = *p.IdleMinutes, l.Source
 	}
 	return nil
 }

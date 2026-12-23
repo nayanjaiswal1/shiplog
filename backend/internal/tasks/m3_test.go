@@ -372,6 +372,9 @@ func TestPollValidation(t *testing.T) {
 		"extension":     func(r *runnerapi.PollRequest) { r.Servers.PostgresExtensions = []string{"Bad-Name"} },
 		"leftover kind": func(r *runnerapi.PollRequest) { r.Leftovers = []runnerapi.Leftover{{Kind: "pod", Name: "x"}} },
 		"leftover name": func(r *runnerapi.PollRequest) { r.Leftovers = []runnerapi.Leftover{{Kind: "bucket"}} },
+		"cache project": func(r *runnerapi.PollRequest) {
+			r.Cache = runnerapi.CacheReport{Images: []runnerapi.ProjectImage{}, Pool: []runnerapi.PoolWorkspace{{Project: "x", Commit: mainSHA}}}
+		},
 		"leftover task": func(r *runnerapi.PollRequest) {
 			r.Leftovers = []runnerapi.Leftover{{Kind: "bucket", Name: "x", TaskID: "nope"}}
 		},
@@ -587,7 +590,7 @@ func TestListFilters(t *testing.T) {
 	if page, _ := e.s.List(e.ctx, e.owner, e.alice, ListFilter{Type: "ui"}, all); page.Items[0].Type != "ui" || page.Items[0].Kind != "task" || page.Items[0].MemoryMiB != 1024 {
 		t.Errorf("summary fields: %+v", page.Items[0])
 	}
-	for q, field := range map[string]string{"state=gone": "state", "type=web": "type", "agent=codex": "agent", "project=Bad_Slug!": "project"} {
+	for q, field := range map[string]string{"state=gone": "state", "type=web": "type", "agent=gpt": "agent", "state=sleeping": "state", "project=Bad_Slug!": "project"} {
 		req := httptest.NewRequest(http.MethodGet, "/api/tasks?"+q, nil)
 		if _, fields := parseListFilter(req.URL.Query()); fields[field] == "" {
 			t.Errorf("%s: no field error", q)

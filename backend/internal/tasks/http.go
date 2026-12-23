@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -54,6 +55,9 @@ var errSpecs = map[error]httputil.ErrSpec{
 	errStale:                  {Status: http.StatusConflict, Code: "stale", Message: "This is no longer the PR's latest commit. Reload and approve the new one."},
 	gitprovider.ErrNoApp:      {Status: http.StatusConflict, Code: "no_app", Message: noAppMessage},
 	gitprovider.ErrPermission: {Status: http.StatusConflict, Code: "app_permissions", Message: permissionMessage},
+	// Milestone 6 (contracts m6 §7).
+	errAgentBusy: {Status: http.StatusConflict, Code: "agent_busy", Message: "Wait for the agent to finish, or stop it, before switching agent."},
+	errNotAsleep: {Status: http.StatusConflict, Code: "not_asleep", Message: "This preview is not asleep."},
 }
 
 var writeErr = httputil.DomainErrorWriter(errSpecs, "Something went wrong. Try again.", writeAPIError, writeSettingsError)
@@ -119,6 +123,7 @@ func (s *Service) Routes(r chi.Router) {
 		r.Post("/{id}/push", s.handlePush)
 		r.Get("/{id}/changes", s.handleChanges)
 		r.Post("/{id}/approve-commit", s.handleApproveCommit)
+		r.Post("/{id}/keep", s.handleKeep)
 	})
 	r.Route("/agent-keys", s.agentKeyRoutes)
 	r.Route("/task-limits", s.limitRoutes)
@@ -141,6 +146,7 @@ func (s *Service) ProjectRoutes(r chi.Router) {
 	r.Delete("/{slug}/secrets/{name}", s.handleDeleteSecret)
 	r.Get("/{slug}/pr-previews", s.handleGetPRPreviews)
 	r.Put("/{slug}/pr-previews", s.handlePutPRPreviews)
+	r.Get("/{slug}/preview-cache", s.handlePreviewCache)
 }
 
 func uid(r *http.Request) string { id, _ := auth.UserID(r.Context()); return id }
@@ -185,7 +191,7 @@ func parseListFilter(q url.Values) (ListFilter, map[string]string) {
 	}
 	switch f.State {
 	case "", "open", runnerapi.StateQueued, runnerapi.StatePreparing, runnerapi.StateNeedsApproval, runnerapi.StateStarting,
-		runnerapi.StateReady, runnerapi.StateFailed, runnerapi.StateDeleting, runnerapi.StateClosed:
+		runnerapi.StateReady, runnerapi.StateAsleep, runnerapi.StateFailed, runnerapi.StateDeleting, runnerapi.StateClosed:
 	default:
 		fields["state"] = "Choose a task state, or open."
 	}
@@ -194,10 +200,8 @@ func parseListFilter(q url.Values) (ListFilter, map[string]string) {
 	default:
 		fields["type"] = "Choose full, ui or backend."
 	}
-	switch f.Agent {
-	case "", agentProvider, "none":
-	default:
-		fields["agent"] = "Choose claude or none."
+	if f.Agent != "" && f.Agent != "none" && !slices.Contains(plan.Agents, f.Agent) {
+		fields["agent"] = "Choose " + strings.Join(plan.Agents, ", ") + " or none."
 	}
 	return f, fields
 }
@@ -469,6 +473,7 @@ func (s *Service) RunnerRoutes(r chi.Router) {
 	r.Post(runnerapi.PathPushToken, s.handleRunnerPushToken)
 	r.Post(runnerapi.PathPush, s.handleRunnerPush)
 	r.Post(runnerapi.PathWork, s.handleRunnerWork)
+	r.Post(runnerapi.PathCloneToken, s.handleRunnerCloneToken)
 }
 
 // requireRunner authenticates "Authorization: Bearer slr_..." (401) and

@@ -92,7 +92,7 @@ func setup(t *testing.T) *env {
 	us := users.New(pool, vault, gh.URL)
 	ws := workspaces.New(pool, us, nil)
 	store := projects.NewStore(pool)
-	e.s = New(pool, vault, ws, store, map[string]coding.Agent{"claude": fakeAgent{}}, Options{Instance: testInstance, MaxQueued: 20})
+	e.s = New(pool, vault, ws, store, map[string]coding.Agent{"claude": fakeAgent{}, "codex": fakeAgent{name: "codex"}}, Options{Instance: testInstance, MaxQueued: 20})
 	for _, u := range []*string{&e.alice, &e.bob, &e.carol} {
 		login := map[*string]string{&e.alice: "alice", &e.bob: "bob", &e.carol: "carol"}[u]
 		if *u, err = us.UpsertFromToken(ctx, "tok-"+login); err != nil {
@@ -150,7 +150,7 @@ func (e *env) poll(t *testing.T, c caller, maxTasks int) runnerapi.PollResponse 
 	return resp
 }
 
-var testInstance = plan.Instance{MemoryMiB: 1024, MaxMemoryMiB: 8192, DiskMiB: 10240, MaxDiskMiB: 20480}
+var testInstance = plan.Instance{MemoryMiB: 1024, MaxMemoryMiB: 8192, DiskMiB: 10240, MaxDiskMiB: 20480, IdleMinutes: 30}
 
 var hostRE = regexp.MustCompile(`^\d+-app-[a-z2-7]{10}$`)
 

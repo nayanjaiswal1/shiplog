@@ -70,6 +70,10 @@ type PRInput struct {
 type Provider interface {
 	// PushToken mints a token that can write repo's contents only.
 	PushToken(ctx context.Context, repo string) (PushToken, error)
+	// CloneToken (milestone 6) mints a token that can only read repo's
+	// contents, for the runner's bare repo cache. RevokeURL is set as for
+	// PushToken; the token is never logged or stored.
+	CloneToken(ctx context.Context, repo string) (PushToken, error)
 	// OpenPR opens a PR. Idempotent: when an open PR from in.Head to
 	// in.Base exists, it returns that one unchanged.
 	OpenPR(ctx context.Context, in PRInput) (PR, error)

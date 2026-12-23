@@ -119,6 +119,7 @@ func Load() (*Config, error) {
 			MaxMemoryMiB: r.Int("SHIPLOG_TASK_MAX_MEMORY_MIB", 8192),
 			DiskMiB:      r.Int("SHIPLOG_TASK_DEFAULT_DISK_MIB", 10240),
 			MaxDiskMiB:   r.Int("SHIPLOG_TASK_MAX_DISK_MIB", 20480),
+			IdleMinutes:  r.Int("SHIPLOG_TASK_IDLE_MINUTES", 30),
 		},
 		TaskMaxQueued:   r.Int("SHIPLOG_TASK_MAX_QUEUED", 20),
 		InstallAdmins:   installAdmins(&r, r.String("SHIPLOG_INSTALL_ADMINS", "")),
@@ -228,7 +229,7 @@ const taskMemoryCeiling = 16777216
 // API at start.
 func (c *Config) validateTasks(r *envconf.Reader) {
 	if err := c.TaskInstance.Check(); err != nil {
-		r.Fail("SHIPLOG_TASK_DEFAULT_MEMORY_MIB, _MAX_MEMORY_MIB, _DEFAULT_DISK_MIB, _MAX_DISK_MIB: %v", err)
+		r.Fail("SHIPLOG_TASK_DEFAULT_MEMORY_MIB, _MAX_MEMORY_MIB, _DEFAULT_DISK_MIB, _MAX_DISK_MIB, _IDLE_MINUTES: %v", err)
 	}
 	if c.TaskInstance.MaxMemoryMiB > taskMemoryCeiling {
 		r.Fail("SHIPLOG_TASK_MAX_MEMORY_MIB must be at most %d", taskMemoryCeiling)

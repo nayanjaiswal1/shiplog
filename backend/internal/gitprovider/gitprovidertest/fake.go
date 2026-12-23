@@ -80,7 +80,7 @@ func (f *Fake) DeleteComment(repo string, number int, id int64) {
 	f.mu.Unlock()
 }
 
-// Tokens lists the repos push tokens were minted for.
+// Tokens lists the repos push and clone tokens were minted for.
 func (f *Fake) Tokens() []string { f.mu.Lock(); defer f.mu.Unlock(); return slices.Clone(f.tokens) }
 
 func key(repo string, n int) string { return repo + "#" + strconv.Itoa(n) }
@@ -107,6 +107,21 @@ func (f *Fake) PushToken(_ context.Context, repo string) (gitprovider.PushToken,
 	f.tokens = append(f.tokens, repo)
 	return gitprovider.PushToken{
 		Token: "fake-token-" + strconv.Itoa(len(f.tokens)), ExpiresAt: time.Now().Add(time.Hour), Username: "x-access-token",
+		Remote: "https://git.example.com/" + repo + ".git", RevokeURL: "https://api.example.com/installation/token",
+	}, nil
+}
+
+// CloneToken implements gitprovider.Provider; a denied repo can still be
+// read.
+func (f *Fake) CloneToken(_ context.Context, repo string) (gitprovider.PushToken, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.check(repo, false); err != nil {
+		return gitprovider.PushToken{}, err
+	}
+	f.tokens = append(f.tokens, repo)
+	return gitprovider.PushToken{
+		Token: "fake-read-token-" + strconv.Itoa(len(f.tokens)), ExpiresAt: time.Now().Add(time.Hour), Username: "x-access-token",
 		Remote: "https://git.example.com/" + repo + ".git", RevokeURL: "https://api.example.com/installation/token",
 	}, nil
 }

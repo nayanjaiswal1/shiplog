@@ -14,10 +14,15 @@ import (
 )
 
 // fakeAgent refuses keys containing "refused" and cannot be reached for
-// keys containing "down".
-type fakeAgent struct{}
+// keys containing "down". Its name is "claude" unless set.
+type fakeAgent struct{ name string }
 
-func (fakeAgent) Name() string              { return "claude" }
+func (a fakeAgent) Name() string {
+	if a.name == "" {
+		return "claude"
+	}
+	return a.name
+}
 func (fakeAgent) Upstream() coding.Upstream { return coding.Upstream{} }
 func (fakeAgent) Command(coding.Turn) (coding.Exec, error) {
 	return coding.Exec{}, errors.New("fake agent runs nothing")
@@ -75,8 +80,8 @@ func TestAgentKeysRolesAndScopes(t *testing.T) {
 		want error
 	}{
 		"duplicate name": {e.owner, e.alice, KeyInput{Name: "team", Provider: "claude", Workspace: true, Value: keyValue("aaaa")}, errKeyName},
-		"refused":        {e.owner, e.alice, KeyInput{Name: "r", Provider: "claude", Value: keyValue("refused")}, errKeyRefused},
-		"unreachable":    {e.owner, e.alice, KeyInput{Name: "d", Provider: "claude", Value: keyValue("down")}, errKeyCheck},
+		"refused":        {e.owner, e.alice, KeyInput{Name: "r", Provider: "claude", Value: keyValue("refused")}, keyRefused("claude")},
+		"unreachable":    {e.owner, e.alice, KeyInput{Name: "d", Provider: "claude", Value: keyValue("down")}, keyCheckFailed("claude")},
 		// bob cannot read acme/app, so he cannot name the project.
 		"hidden project": {e.member, e.bob, KeyInput{Name: "p", Provider: "claude", Value: keyValue("pppp"), Projects: []string{"app"}}, fieldError("projects", "No such project.")},
 	} {
@@ -183,7 +188,7 @@ func TestAgentKeyWritesBumpVersionAndGenerations(t *testing.T) {
 		return err
 	}, true, true)
 	step("replace", func() error { _, err := e.s.ReplaceKey(e.ctx, e.owner, e.alice, k.ID, keyValue("newv")); return err }, true, true)
-	if _, err := e.s.ReplaceKey(e.ctx, e.owner, e.alice, k.ID, keyValue("refused")); !errors.Is(err, errKeyRefused) {
+	if _, err := e.s.ReplaceKey(e.ctx, e.owner, e.alice, k.ID, keyValue("refused")); !errors.Is(err, keyRefused("claude")) {
 		t.Fatalf("refused replacement: %v", err)
 	}
 	got, err := e.s.GetKey(e.ctx, e.owner, e.alice, k.ID)

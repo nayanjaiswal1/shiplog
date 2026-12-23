@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -97,6 +98,15 @@ func validTemplate(s string) bool {
 	return ok && manifest.ValidSlug(slug)
 }
 
+// agentArg checks an agent argument ("" = none given) the way the HTTP API
+// does.
+func agentArg(agent string) error {
+	if agent != "" && !slices.Contains(plan.Agents, agent) {
+		return mcp.Errorf("agent: Choose " + strings.Join(plan.Agents, " or ") + ".")
+	}
+	return nil
+}
+
 // message checks a message body and model the way the HTTP API does.
 func message(field, body, model string) (*tasks.MessageInput, error) {
 	if body == "" || len(body) > coding.MaxPrompt || !utf8.ValidString(body) || strings.ContainsRune(body, 0) {
@@ -117,6 +127,7 @@ type createArgs struct {
 	Template       string          `json:"template"`
 	Settings       json.RawMessage `json:"settings"`
 	IdempotencyKey string          `json:"idempotency_key"`
+	Agent          string          `json:"agent"`
 }
 
 // createInput checks create_task's arguments; repo and ref may still be
@@ -151,6 +162,15 @@ func createInput(raw json.RawMessage) (tasks.CreateInput, error) {
 	in.Message = msg
 	if in.Settings, err = plan.ParseLayer(a.Settings); err != nil {
 		return in, taskErr(err, "")
+	}
+	if err := agentArg(a.Agent); err != nil {
+		return in, err
+	}
+	if a.Agent != "" {
+		if in.Settings.Agent != nil && *in.Settings.Agent != a.Agent {
+			return in, mcp.Errorf("agent: settings.agent names another agent; give one of them.")
+		}
+		in.Settings.Agent = &a.Agent
 	}
 	return in, nil
 }
@@ -263,8 +283,12 @@ func (t *tools) sendTaskMessage(ctx context.Context, subject string, raw json.Ra
 		Task  string `json:"task"`
 		Body  string `json:"body"`
 		Model string `json:"model"`
+		Agent string `json:"agent"`
 	}
 	if err := decode(raw, &a); err != nil {
+		return nil, err
+	}
+	if err := agentArg(a.Agent); err != nil {
 		return nil, err
 	}
 	id, err := taskID(a.Task)
@@ -279,6 +303,7 @@ func (t *tools) sendTaskMessage(ctx context.Context, subject string, raw json.Ra
 	if err != nil {
 		return nil, err
 	}
+	msg.Agent = a.Agent
 	m, err := t.tasks.SendMessage(ctx, cur, uid, id, *msg)
 	if err != nil {
 		return nil, taskErr(err, id)
