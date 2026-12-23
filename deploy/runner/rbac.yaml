@@ -1,9 +1,10 @@
 # What the runner may do. Cluster-wide it holds only namespaces (no reads of other namespaces'
 # objects) and the right to bind shiplog-runner-task. Everything inside a task namespace comes
 # from that ClusterRole, bound in each "sl-<instance>-" namespace by a RoleBinding the runner
-# creates there, so the runner cannot read pods, logs or Deployments of other apps. No secrets,
-# configmaps, exec or volumes anywhere. admission.yaml narrows every write, RoleBindings
-# included, to the runner's own namespaces.
+# creates there, so the runner cannot read pods, logs or Deployments of other apps. Secrets only
+# inside task namespaces, and only create and delete (a Job's secret variables): the runner never
+# reads one back. No configmaps, exec or volumes anywhere. admission.yaml narrows every write,
+# RoleBindings included, to the runner's own namespaces.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -44,6 +45,14 @@ rules:
   - apiGroups: [""]
     resources: [pods]
     verbs: [get, list, create, delete]
+  # Jobs (prepare, database templates) are created once and never changed.
+  - apiGroups: [batch]
+    resources: [jobs]
+    verbs: [get, list, create, delete]
+  # A Job's secret variables; written and dropped, never read back.
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create, delete]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
