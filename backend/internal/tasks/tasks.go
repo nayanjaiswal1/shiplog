@@ -78,6 +78,9 @@ const idempotencyWindow = 24 * time.Hour
 type Options struct {
 	Instance  plan.Instance // defaults and ceilings of memory and disk
 	MaxQueued int           // queued tasks per person when no task limit says otherwise
+	// InstallAdmins are lower-cased GitHub logins that may create, edit
+	// and delete install runners (contracts m4 §5.1).
+	InstallAdmins []string
 }
 
 // Service reads and writes tasks and runners.
@@ -180,6 +183,10 @@ type Detail struct {
 	Backend     *BackendRef        `json:"backend"`  // a UI-only task's shared backend
 	UITasks     int                `json:"ui_tasks"` // a backend's UI-only tasks
 	DiskUsedMiB int                `json:"disk_used_mib"`
+
+	// Template is the template the task was made from (milestone 4); nil
+	// when none.
+	Template *TemplateRef `json:"template"`
 }
 
 // TaskResource is one cleanup-ledger row of a task.
@@ -297,11 +304,13 @@ func (s *Service) Get(ctx context.Context, cur workspaces.Current, userID, id st
 	var cfgApproved bool
 	var backendID, backendState *string
 	var backendNumber *int64
+	var templateID *string
+	var templateName string
 	row := s.pool.QueryRow(ctx,
 		`SELECT `+summaryCols+`, t.created_by::text, r.id::text, r.name, r.last_seen_at > now() - $5::interval, r.preview_url,
 		        t.preview_host, t.config_sha256, c.body, c.approved_at IS NOT NULL,
 		        t.settings, t.sources, t.choices, t.disk_used_mib, b.id::text, b.number, b.state,
-		        (SELECT count(*) FROM tasks ut WHERE `+backendUsers("t.id")+`)
+		        (SELECT count(*) FROM tasks ut WHERE `+backendUsers("t.id")+`), t.template_id::text, t.template_name
 		 `+summaryFrom+`
 		 LEFT JOIN runners r ON r.id = t.runner_id
 		 LEFT JOIN preview_configs c ON c.project_id = t.project_id AND c.sha256 = t.config_sha256
@@ -310,7 +319,7 @@ func (s *Service) Get(ctx context.Context, cur workspaces.Current, userID, id st
 		cur.ID, userID, cur.CanManage(), id, onlineWindow.String())
 	sum, err := scanSummary(row, &createdBy, &runnerID, &runnerName, &runnerOnline, &previewTmpl,
 		&previewHost, &cfgSHA, &cfgBody, &cfgApproved,
-		&d.Settings, &d.Sources, &d.Choices, &d.DiskUsedMiB, &backendID, &backendNumber, &backendState, &d.UITasks)
+		&d.Settings, &d.Sources, &d.Choices, &d.DiskUsedMiB, &backendID, &backendNumber, &backendState, &d.UITasks, &templateID, &templateName)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return d, ErrNotFound
 	}
@@ -318,6 +327,13 @@ func (s *Service) Get(ctx context.Context, cur workspaces.Current, userID, id st
 		return d, fmt.Errorf("tasks: get: %w", err)
 	}
 	d.Summary = sum
+	d.Settings.Normalize()
+	if templateName != "" {
+		d.Template = &TemplateRef{Name: templateName}
+		if templateID != nil {
+			d.Template.ID = *templateID
+		}
+	}
 	if backendID != nil {
 		d.Backend = &BackendRef{ID: *backendID, Number: *backendNumber, State: *backendState}
 	}
@@ -388,25 +404,39 @@ type CreateInput struct {
 // returns that first task instead. A UI-only task gets the project repo's
 // shared backend in the same transaction (contracts m3 §5.2).
 func (s *Service) Create(ctx context.Context, cur workspaces.Current, userID string, in CreateInput) (string, error) {
-	settings, sources, err := plan.Merge(s.opts.Instance, plan.Layer{Source: plan.SourceTask, Partial: in.Settings})
+	p, repo, err := s.projectRepo(ctx, cur, userID, in.Project, in.Repo)
 	if err != nil {
 		return "", err
+	}
+	settings, sources, chosen, _, err := s.merge(ctx, cur.ID, p.ID, in)
+	if err != nil {
+		return "", err
+	}
+	var msg *MessageInput
+	if in.Message != nil {
+		m := *in.Message
+		if m.Body, err = joinPrompt(settings, m.Body); err != nil {
+			return "", err
+		}
+		msg = &m
 	}
 	if in.IdempotencyKey != "" {
 		if id, err := s.byIdempotencyKey(ctx, s.pool, cur.ID, userID, in.IdempotencyKey); err != nil || id != "" {
 			return id, err
 		}
 	}
-	p, repo, err := s.projectRepo(ctx, cur, userID, in.Project, in.Repo)
-	if err != nil {
-		return "", err
-	}
-	var hasRunner bool
-	if err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM runners WHERE workspace_id = $1)`, cur.ID).Scan(&hasRunner); err != nil {
+	var hasRunner, hasLabels bool
+	if err := s.pool.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM runners r WHERE `+usableRunner+`),
+		        EXISTS (SELECT 1 FROM runners r WHERE `+usableRunner+` AND r.labels @> $2::text[])`,
+		cur.ID, settings.Labels).Scan(&hasRunner, &hasLabels); err != nil {
 		return "", fmt.Errorf("tasks: runner check: %w", err)
 	}
 	if !hasRunner {
 		return "", ErrNoRunner
+	}
+	if !hasLabels {
+		return "", fieldError("settings.labels", noLabelsMessage(settings.Labels))
 	}
 	// Checked again under the workspace lock; this one spares GitHub calls.
 	if err := s.checkQueue(ctx, s.pool, cur.ID, userID); err != nil {
@@ -465,6 +495,12 @@ func (s *Service) Create(ctx context.Context, cur workspaces.Current, userID str
 		workspaceID: cur.ID, projectID: p.ID, slug: p.Slug, kind: runnerapi.KindTask, title: title, createdBy: &userID,
 		repo: repo.FullName, ref: in.Ref, commit: commit, settings: settings, sources: sources, idempotencyKey: in.IdempotencyKey,
 	}
+	if chosen != nil {
+		nt.templateName = chosen.Name
+		if chosen.ID != "" {
+			nt.templateID = &chosen.ID
+		}
+	}
 	if settings.Type == runnerapi.TypeUI {
 		backendID, err := s.sharedBackend(ctx, tx, cur.ID, p.ID, p.Slug, repo.FullName, repo.DefaultBranch, baseHead)
 		if err != nil {
@@ -476,8 +512,8 @@ func (s *Service) Create(ctx context.Context, cur workspaces.Current, userID str
 	if err != nil {
 		return "", err
 	}
-	if in.Message != nil {
-		if _, err := startAgent(ctx, tx, cur.ID, userID, id, &p.ID, "", "", *in.Message, false); err != nil {
+	if msg != nil {
+		if _, err := startAgent(ctx, tx, cur.ID, userID, id, &p.ID, settings.Agent, "", settings.Model, *msg, false); err != nil {
 			return "", err
 		}
 	}
@@ -485,6 +521,43 @@ func (s *Service) Create(ctx context.Context, cur workspaces.Current, userID str
 		return "", fmt.Errorf("tasks: commit: %w", err)
 	}
 	return id, nil
+}
+
+// merge gives a task's final settings from the project's default template,
+// the chosen template and the task's own layer, in that order (contracts m4
+// §3.2). A stored template that no longer passes is a 422 with its field.
+func (s *Service) merge(ctx context.Context, workspaceID, projectID string, in CreateInput) (runnerapi.Settings, plan.Sources, *TemplateRef, *TemplateRef, error) {
+	layers, chosen, def, err := s.templateLayers(ctx, workspaceID, projectID, in.Template)
+	if err != nil {
+		return runnerapi.Settings{}, nil, nil, nil, err
+	}
+	settings, sources, err := plan.Merge(s.opts.Instance, append(layers, plan.Layer{Source: plan.SourceTask, Partial: in.Settings})...)
+	return settings, sources, chosen, def, err
+}
+
+// joinPrompt wraps the first prompt in the settings' text before and after
+// it, the non-empty parts joined by a blank line.
+func joinPrompt(settings runnerapi.Settings, prompt string) (string, error) {
+	var parts []string
+	for _, p := range []string{settings.PromptBefore, prompt, settings.PromptAfter} {
+		if p != "" {
+			parts = append(parts, p)
+		}
+	}
+	body := strings.Join(parts, "\n\n")
+	if len(body) > coding.MaxPrompt {
+		return "", fieldError("prompt", "Too long together with the template's text before and after it.")
+	}
+	return body, nil
+}
+
+// usableRunner is "runner r may take tasks of workspace $1": its own, or an
+// install runner when the workspace allows them (contracts m4 §5.3).
+const usableRunner = `(r.workspace_id = $1 OR (r.workspace_id IS NULL AND
+	EXISTS (SELECT 1 FROM workspaces uw WHERE uw.id = $1 AND uw.install_runners)))`
+
+func noLabelsMessage(labels []string) string {
+	return "No runner has all of these labels: " + strings.Join(labels, ", ") + "."
 }
 
 // projectRepo finds a project the caller may see and one of its repos; the
@@ -547,10 +620,11 @@ func backendUsers(id string) string {
 // newTask is a row for insertTask.
 type newTask struct {
 	workspaceID, projectID, slug, kind, title string
-	createdBy, backendID                      *string // nil = NULL
+	createdBy, backendID, templateID          *string // nil = NULL
 	repo, ref, commit, idempotencyKey         string
 	settings                                  runnerapi.Settings
 	sources                                   plan.Sources
+	templateName                              string
 }
 
 // insertTask inserts a task with the workspace's next number and a new
@@ -571,11 +645,12 @@ func (s *Service) insertTask(ctx context.Context, tx pgx.Tx, n newTask) (string,
 	var id string
 	err = tx.QueryRow(ctx,
 		`INSERT INTO tasks (workspace_id, project_id, number, title, created_by, repo, ref, commit_sha,
-		                    preview_host, preview_key_enc, idempotency_key, kind, settings, sources, backend_task_id)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING id::text`,
+		                    preview_host, preview_key_enc, idempotency_key, kind, settings, sources, backend_task_id,
+		                    template_id, template_name)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) RETURNING id::text`,
 		n.workspaceID, n.projectID, number, n.title, n.createdBy, n.repo, n.ref, n.commit,
 		previewHost(number, n.slug), base64.StdEncoding.EncodeToString(sealed), n.idempotencyKey,
-		n.kind, n.settings, n.sources, n.backendID,
+		n.kind, n.settings, n.sources, n.backendID, n.templateID, n.templateName,
 	).Scan(&id)
 	if err != nil {
 		return "", fmt.Errorf("tasks: insert: %w", err)

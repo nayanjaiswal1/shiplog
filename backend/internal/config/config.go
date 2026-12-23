@@ -65,6 +65,9 @@ type Config struct {
 	// says otherwise.
 	TaskInstance  plan.Instance
 	TaskMaxQueued int
+	// InstallAdmins (milestone 4) are the lower-cased GitHub logins that
+	// may create, edit and delete install runners.
+	InstallAdmins []string
 }
 
 // Load reads and validates the environment, reporting every problem at once.
@@ -113,6 +116,7 @@ func Load() (*Config, error) {
 			MaxDiskMiB:   r.Int("SHIPLOG_TASK_MAX_DISK_MIB", 20480),
 		},
 		TaskMaxQueued: r.Int("SHIPLOG_TASK_MAX_QUEUED", 20),
+		InstallAdmins: installAdmins(&r, r.String("SHIPLOG_INSTALL_ADMINS", "")),
 	}
 	c.validateTasks(&r)
 	switch c.AgentProvider {
@@ -212,6 +216,25 @@ func (c *Config) validateTasks(r *envconf.Reader) {
 	if c.TaskMaxQueued < 0 || c.TaskMaxQueued > 1000 {
 		r.Fail("SHIPLOG_TASK_MAX_QUEUED must be between 0 and 1000")
 	}
+}
+
+// githubLoginRE is a GitHub login: letters, digits and single hyphens
+// between them, at most 39 characters.
+var githubLoginRE = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9]|-[a-z0-9]){0,38}$`)
+
+// installAdmins reads SHIPLOG_INSTALL_ADMINS: a comma list of GitHub logins,
+// trimmed and lower-cased; a bad login stops the API.
+func installAdmins(r *envconf.Reader, raw string) []string {
+	out := []string{}
+	for _, l := range splitList(raw) {
+		l = strings.ToLower(l)
+		if !githubLoginRE.MatchString(l) {
+			r.Fail("SHIPLOG_INSTALL_ADMINS: %q is not a GitHub login", l)
+			continue
+		}
+		out = append(out, l)
+	}
+	return out
 }
 
 var appSlugRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,99}$`)

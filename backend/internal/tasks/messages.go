@@ -106,7 +106,7 @@ type chosenKey struct {
 // caller's oldest personal key, the oldest workspace key, else none. When the
 // key limits models and neither the message nor the task names one of them,
 // the task's model becomes the key's first.
-func chooseKey(ctx context.Context, tx pgx.Tx, workspaceID, userID string, projectID *string, requested, current, msgModel, taskModel string) (chosenKey, error) {
+func chooseKey(ctx context.Context, tx pgx.Tx, workspaceID, userID string, projectID *string, agent, requested, current, msgModel, taskModel string) (chosenKey, error) {
 	out := chosenKey{model: taskModel}
 	if msgModel != "" {
 		out.model = msgModel
@@ -118,7 +118,7 @@ func chooseKey(ctx context.Context, tx pgx.Tx, workspaceID, userID string, proje
 		 WHERE k.workspace_id = $1 AND k.provider = $5 AND `+keyUsableBy("$2::uuid", "$3::uuid")+`
 		   AND ($4 = '' OR k.id::text = $4)
 		 ORDER BY (k.id::text = $6) DESC, (k.user_id IS NOT NULL) DESC, k.created_at, k.id LIMIT 1`,
-		workspaceID, userID, projectID, requested, agentProvider, current).Scan(&id, &models)
+		workspaceID, userID, projectID, requested, agent, current).Scan(&id, &models)
 	if errors.Is(err, pgx.ErrNoRows) {
 		if requested != "" {
 			return out, errNoKey
@@ -156,10 +156,11 @@ func messageProblems(in MessageInput, bodyField string, fields map[string]string
 }
 
 // startAgent sets the task's agent, model and key and queues the message,
-// in the caller's transaction. It returns the message id. With wake it bumps
-// the task's generation; the caller then holds lockGenerations.
-func startAgent(ctx context.Context, tx pgx.Tx, workspaceID, userID, taskID string, projectID *string, current, taskModel string, in MessageInput, wake bool) (int64, error) {
-	k, err := chooseKey(ctx, tx, workspaceID, userID, projectID, strings.ToLower(in.Key), current, in.Model, taskModel)
+// in the caller's transaction. agent is the task's settings.agent. It returns
+// the message id. With wake it bumps the task's generation; the caller then
+// holds lockGenerations.
+func startAgent(ctx context.Context, tx pgx.Tx, workspaceID, userID, taskID string, projectID *string, agent, current, taskModel string, in MessageInput, wake bool) (int64, error) {
+	k, err := chooseKey(ctx, tx, workspaceID, userID, projectID, agent, strings.ToLower(in.Key), current, in.Model, taskModel)
 	if err != nil {
 		return 0, err
 	}
@@ -167,7 +168,7 @@ func startAgent(ctx context.Context, tx pgx.Tx, workspaceID, userID, taskID stri
 	if wake {
 		sql += `, generation = nextval('task_generation_seq')`
 	}
-	if _, err := tx.Exec(ctx, sql+` WHERE id = $1`, taskID, agentProvider, k.model, k.id); err != nil {
+	if _, err := tx.Exec(ctx, sql+` WHERE id = $1`, taskID, agent, k.model, k.id); err != nil {
 		return 0, fmt.Errorf("tasks: set agent: %w", err)
 	}
 	var id int64
@@ -236,20 +237,22 @@ func (s *Service) taskAgent(ctx context.Context, taskID string) (*TaskAgent, err
 type taskRow struct {
 	createdBy, projectID, keyID *string
 	desired, state, model, kind string
+	agent                       string // settings.agent; agentProvider for rows from before milestone 4
 }
 
 // loadTask loads a task the caller can see (ErrNotFound) and locks it when
 // q is a transaction.
 func loadTask(ctx context.Context, q querier, cur workspaces.Current, userID, id string, lock bool) (taskRow, error) {
 	var t taskRow
-	sql := `SELECT t.created_by::text, t.project_id::text, t.agent_key_id::text, t.desired, t.state, t.agent_model, t.kind
+	sql := `SELECT t.created_by::text, t.project_id::text, t.agent_key_id::text, t.desired, t.state, t.agent_model, t.kind,
+		       COALESCE(t.settings->>'agent', '` + agentProvider + `')
 		FROM tasks t LEFT JOIN projects p ON p.id = t.project_id
 		WHERE ` + visibleTask + ` AND t.id = $4`
 	if lock {
 		sql += ` FOR UPDATE OF t`
 	}
 	err := q.QueryRow(ctx, sql, cur.ID, userID, cur.CanManage(), id).Scan(
-		&t.createdBy, &t.projectID, &t.keyID, &t.desired, &t.state, &t.model, &t.kind)
+		&t.createdBy, &t.projectID, &t.keyID, &t.desired, &t.state, &t.model, &t.kind, &t.agent)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return t, ErrNotFound
 	}
@@ -327,7 +330,7 @@ func (s *Service) SendMessage(ctx context.Context, cur workspaces.Current, userI
 	if t.keyID != nil {
 		current = *t.keyID
 	}
-	msgID, err := startAgent(ctx, tx, cur.ID, userID, id, t.projectID, current, t.model, in, true)
+	msgID, err := startAgent(ctx, tx, cur.ID, userID, id, t.projectID, t.agent, current, t.model, in, true)
 	if err != nil {
 		return TaskMessage{}, err
 	}

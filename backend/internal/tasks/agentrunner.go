@@ -309,13 +309,13 @@ func (s *Service) ReportUsage(ctx context.Context, c caller, taskID string, rep 
 		 SELECT x.k, $1, m.user_id, x.mo, (now() AT TIME ZONE 'UTC')::date, sum(x.r), sum(x.i), sum(x.o)
 		 FROM unnest($2::uuid[], $3::bigint[], $4::text[], $5::bigint[], $6::bigint[], $7::bigint[]) AS x(k, msg, mo, r, i, o)
 		 JOIN task_messages m ON m.id = x.msg AND m.task_id = $1
-		 JOIN agent_keys k ON k.id = x.k AND k.workspace_id = $8
+		 JOIN agent_keys k ON k.id = x.k AND k.workspace_id = (SELECT workspace_id FROM tasks WHERE id = $1)
 		 GROUP BY x.k, m.user_id, x.mo
 		 ON CONFLICT (key_id, task_id, user_id, model, day) DO UPDATE SET
 		   requests = agent_usage.requests + EXCLUDED.requests,
 		   input_tokens = agent_usage.input_tokens + EXCLUDED.input_tokens,
 		   output_tokens = agent_usage.output_tokens + EXCLUDED.output_tokens`,
-		taskID, keys, msgs, models, reqs, in, out, c.WorkspaceID); err != nil {
+		taskID, keys, msgs, models, reqs, in, out); err != nil {
 		return fmt.Errorf("tasks: save usage: %w", err)
 	}
 	return nil

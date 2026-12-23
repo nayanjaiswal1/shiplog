@@ -39,6 +39,7 @@ var errSpecs = map[error]httputil.ErrSpec{
 	ErrTooManySecrets:      {Status: http.StatusConflict, Message: "A project holds at most 100 secrets."},
 	ErrQueueFull:           {Status: http.StatusConflict, Code: "queue_full"}, // the message is the error's own (queueFull)
 	ErrBackendInUse:        {Status: http.StatusConflict, Code: "backend_in_use", Message: "UI-only tasks still use this backend. Delete them first."},
+	ErrTemplateExists:      {Status: http.StatusConflict, Code: "template_exists", Message: "A template with this name already exists here."},
 	github.ErrUnauthorized: {Status: http.StatusUnauthorized, Message: "GitHub rejected your token. Sign in again."},
 	github.ErrForbidden:    {Status: http.StatusForbidden, Message: "shiplog cannot read this repo on GitHub."},
 }
@@ -63,6 +64,7 @@ func (s *Service) Routes(r chi.Router) {
 		r.Get("/", s.handleList)
 		r.Post("/", s.handleCreate)
 		r.Post("/resolve", s.handleResolve)
+		r.Get("/compare", s.handleCompare)
 		r.Get("/{id}", s.handleGet)
 		r.Delete("/{id}", s.handleDelete)
 		r.Post("/{id}/open", s.handleOpen)
@@ -73,9 +75,11 @@ func (s *Service) Routes(r chi.Router) {
 	})
 	r.Route("/agent-keys", s.agentKeyRoutes)
 	r.Route("/task-limits", s.limitRoutes)
+	r.Route("/task-templates", s.templateRoutes)
 	r.Route("/runners", func(r chi.Router) {
 		r.Get("/", s.handleListRunners)
 		r.Post("/", s.handleCreateRunner)
+		r.Patch("/{id}", s.handleUpdateRunner)
 		r.Delete("/{id}", s.handleDeleteRunner)
 	})
 }
@@ -160,6 +164,9 @@ type createRequest struct {
 	Key    string `json:"key"`
 	// The task's own settings layer (milestone 3); absent or null = none.
 	Settings json.RawMessage `json:"settings"`
+	// The chosen template (milestone 4): "", a template id or
+	// "builtin:<slug>".
+	Template string `json:"template"`
 }
 
 // validRef is a git branch or tag name: no spaces, control characters or
@@ -202,7 +209,7 @@ func (s *Service) decodeCreate(w http.ResponseWriter, r *http.Request, forCreate
 	if errors.As(err, &fe) {
 		fields[fe.Field] = fe.Message
 	}
-	in.Settings = settings
+	in.Settings, in.Template = settings, strings.TrimSpace(req.Template)
 	if forCreate {
 		in.Title, in.IdempotencyKey = strings.TrimSpace(req.Title), r.Header.Get("Idempotency-Key")
 		if utf8.RuneCountInString(in.Title) > 200 || !utf8.ValidString(in.Title) {
@@ -310,27 +317,39 @@ func (s *Service) handleListRunners(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	page, err := s.ListRunners(r.Context(), workspaces.FromContext(r.Context()).ID, p)
+	page, err := s.ListRunners(r.Context(), workspaces.FromContext(r.Context()), uid(r), p)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	httputil.WriteJSON(w, http.StatusOK, map[string]any{"items": page.Items, "next_cursor": page.NextCursor})
+	httputil.WriteJSON(w, http.StatusOK, page)
+}
+
+// runnerNameProblem checks a runner name, trimming it.
+func runnerNameProblem(name *string, fields map[string]string) {
+	*name = strings.TrimSpace(*name)
+	if *name == "" || utf8.RuneCountInString(*name) > 100 || !utf8.ValidString(*name) {
+		fields["name"] = "Name is required (max 100 characters)."
+	}
 }
 
 func (s *Service) handleCreateRunner(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name string `json:"name"`
+		Name   string   `json:"name"`
+		Shared bool     `json:"shared"`
+		Labels []string `json:"labels"`
 	}
 	if !httputil.DecodeJSON(w, r, &req) {
 		return
 	}
-	req.Name = strings.TrimSpace(req.Name)
-	if req.Name == "" || utf8.RuneCountInString(req.Name) > 100 || !utf8.ValidString(req.Name) {
-		httputil.WriteFieldErrors(w, http.StatusUnprocessableEntity, map[string]string{"name": "Name is required (max 100 characters)."})
+	fields := map[string]string{}
+	runnerNameProblem(&req.Name, fields)
+	if len(fields) > 0 {
+		httputil.WriteFieldErrors(w, http.StatusUnprocessableEntity, fields)
 		return
 	}
-	rn, token, err := s.CreateRunner(r.Context(), workspaces.FromContext(r.Context()), uid(r), req.Name)
+	rn, token, err := s.CreateRunner(r.Context(), workspaces.FromContext(r.Context()), uid(r),
+		RunnerInput{Name: req.Name, Shared: req.Shared, Labels: req.Labels})
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -338,12 +357,42 @@ func (s *Service) handleCreateRunner(w http.ResponseWriter, r *http.Request) {
 	httputil.WriteJSON(w, http.StatusCreated, map[string]any{"runner": rn, "token": token})
 }
 
+func (s *Service) handleUpdateRunner(w http.ResponseWriter, r *http.Request) {
+	id, ok := idParam(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Name      *string   `json:"name"`
+		Labels    *[]string `json:"labels"`
+		Accepting *bool     `json:"accepting"`
+	}
+	if !decodeStrict(w, r, &req) {
+		return
+	}
+	fields := map[string]string{}
+	if req.Name != nil {
+		runnerNameProblem(req.Name, fields)
+	}
+	if len(fields) > 0 {
+		httputil.WriteFieldErrors(w, http.StatusUnprocessableEntity, fields)
+		return
+	}
+	rn, err := s.UpdateRunner(r.Context(), workspaces.FromContext(r.Context()), uid(r), id,
+		RunnerPatch{Name: req.Name, Labels: req.Labels, Accepting: req.Accepting})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	httputil.WriteJSON(w, http.StatusOK, rn)
+}
+
 func (s *Service) handleDeleteRunner(w http.ResponseWriter, r *http.Request) {
 	id, ok := idParam(w, r)
 	if !ok {
 		return
 	}
-	if err := s.DeleteRunner(r.Context(), workspaces.FromContext(r.Context()), id); err != nil {
+	if err := s.DeleteRunner(r.Context(), workspaces.FromContext(r.Context()), uid(r), id); err != nil {
 		writeErr(w, err)
 		return
 	}

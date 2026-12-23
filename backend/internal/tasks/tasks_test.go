@@ -121,7 +121,7 @@ func setup(t *testing.T) *env {
 
 func (e *env) runner(t *testing.T, cur workspaces.Current, name string) (caller, string) {
 	t.Helper()
-	r, token, err := e.s.CreateRunner(e.ctx, cur, e.alice, name)
+	r, token, err := e.s.CreateRunner(e.ctx, cur, e.alice, RunnerInput{Name: name})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -603,16 +603,16 @@ func TestDeleteRunner(t *testing.T) {
 	a, _ := e.runner(t, e.owner, "a")
 	id := e.create(t, e.owner, e.alice, "")
 	e.poll(t, a, 1)
-	if err := e.s.DeleteRunner(e.ctx, e.member, a.ID); !errors.Is(err, ErrForbidden) {
+	if err := e.s.DeleteRunner(e.ctx, e.member, e.bob, a.ID); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("member delete: %v", err)
 	}
-	if err := e.s.DeleteRunner(e.ctx, workspaces.Current{ID: e.other, Role: workspaces.RoleOwner}, a.ID); !errors.Is(err, ErrNotFound) {
+	if err := e.s.DeleteRunner(e.ctx, workspaces.Current{ID: e.other, Role: workspaces.RoleOwner}, e.carol, a.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("other workspace delete: %v", err)
 	}
-	if err := e.s.DeleteRunner(e.ctx, e.owner, a.ID); !errors.Is(err, ErrOpenTasks) {
+	if err := e.s.DeleteRunner(e.ctx, e.owner, e.alice, a.ID); !errors.Is(err, ErrOpenTasks) {
 		t.Fatalf("delete with open task: %v", err)
 	}
-	page, err := e.s.ListRunners(e.ctx, e.team, pagination.Params{Limit: 50})
+	page, err := e.s.ListRunners(e.ctx, e.owner, e.alice, pagination.Params{Limit: 50})
 	if err != nil || len(page.Items) != 1 || page.Items[0].OpenTasks != 1 || !page.Items[0].Online || page.Items[0].MaxTasks != 1 {
 		t.Fatalf("runners: %+v %v", page, err)
 	}
@@ -622,7 +622,7 @@ func TestDeleteRunner(t *testing.T) {
 	if err := e.s.Report(e.ctx, a, id, runnerapi.StateReport{State: "closed"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.s.DeleteRunner(e.ctx, e.owner, a.ID); err != nil {
+	if err := e.s.DeleteRunner(e.ctx, e.owner, e.alice, a.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.s.authenticate(e.ctx, "slr_whatever"); !errors.Is(err, ErrNotFound) {
