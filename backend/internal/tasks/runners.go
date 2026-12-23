@@ -18,7 +18,6 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/nayanjaiswal1/kit/authtoken"
-	"github.com/nayanjaiswal1/kit/db"
 	"github.com/nayanjaiswal1/kit/pagination"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/plan"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/runnerapi"
@@ -51,6 +50,9 @@ type Runner struct {
 	Labels    []string `json:"labels"`
 	Accepting bool     `json:"accepting"` // false: claims no new task
 	CanEdit   bool     `json:"can_edit"`
+	// Milestone 7: the runner's first-run checks from its last poll; zero
+	// (statuses "") until a milestone 7 runner polls.
+	Checks runnerapi.Checks `json:"checks"`
 }
 
 // normalise makes the runner's lists [] instead of null.
@@ -84,7 +86,7 @@ const runnerSelect = `SELECT r.id::text, r.name, r.instance, COALESCE(r.last_see
 	        r.version, r.last_seen_at, r.max_tasks, u.n, r.created_at,
 	        r.max_memory_mib, r.task_memory_mib, u.mem, r.servers,
 	        CASE WHEN r.workspace_id IS NULL AND NOT $3::boolean THEN '[]'::jsonb ELSE r.leftovers END,
-	        r.workspace_id IS NULL, r.labels, r.accepting
+	        r.workspace_id IS NULL, r.labels, r.accepting, r.checks
 	 FROM runners r
 	 CROSS JOIN LATERAL (SELECT count(*) AS n, COALESCE(sum(t.memory_mib), 0) AS mem
 	                     FROM tasks t WHERE t.runner_id = r.id AND t.state <> 'closed'
@@ -94,7 +96,7 @@ const runnerSelect = `SELECT r.id::text, r.name, r.instance, COALESCE(r.last_see
 func scanRunner(row pgx.Row, cur workspaces.Current, installAdmin bool) (Runner, error) {
 	var r Runner
 	err := row.Scan(&r.ID, &r.Name, &r.Instance, &r.Online, &r.Version, &r.LastSeenAt, &r.MaxTasks, &r.OpenTasks, &r.CreatedAt,
-		&r.MaxMemoryMiB, &r.TaskMemoryMiB, &r.MemoryInUseMiB, &r.Servers, &r.Leftovers, &r.Shared, &r.Labels, &r.Accepting)
+		&r.MaxMemoryMiB, &r.TaskMemoryMiB, &r.MemoryInUseMiB, &r.Servers, &r.Leftovers, &r.Shared, &r.Labels, &r.Accepting, &r.Checks)
 	r.normalise()
 	r.CanEdit = canEditRunner(cur, installAdmin, r.Shared)
 	return r, err
@@ -216,23 +218,12 @@ func (s *Service) CreateRunner(ctx context.Context, cur workspaces.Current, user
 		workspaceID = &cur.ID
 	}
 	token := runnerapi.TokenPrefix + authtoken.RandomHex(32)
-	// The instance prefixes namespaces in a shared cluster; on the rare
-	// collision of 40 random bits, draw again.
-	for attempt := 0; ; attempt++ {
-		r := Runner{Name: in.Name, Instance: strings.ToLower(rand.Text()[:8]), Shared: in.Shared, Labels: labels, Accepting: true, CanEdit: true}
-		r.normalise()
-		err := s.pool.QueryRow(ctx,
-			`INSERT INTO runners (workspace_id, name, instance, token_hash, created_by, labels)
-			 VALUES ($1, $2, $3, $4, $5, $6) RETURNING id::text, created_at`,
-			workspaceID, in.Name, r.Instance, authtoken.Hash(token), userID, labels).Scan(&r.ID, &r.CreatedAt)
-		if db.IsUniqueViolation(err) && attempt < 3 {
-			continue
-		}
-		if err != nil {
-			return Runner{}, "", fmt.Errorf("tasks: create runner: %w", err)
-		}
-		return r, token, nil
+	r := Runner{Name: in.Name, Shared: in.Shared, Labels: labels, Accepting: true, CanEdit: true}
+	r.normalise()
+	if r.ID, r.Instance, r.CreatedAt, err = insertRunner(ctx, s.pool, workspaceID, in.Name, token, &userID, labels); err != nil {
+		return Runner{}, "", err
 	}
+	return r, token, nil
 }
 
 // RunnerPatch is a PATCH /api/runners/{id} body; nil fields stay.
@@ -325,6 +316,64 @@ func (s *Service) DeleteRunner(ctx context.Context, cur workspaces.Current, user
 	return nil
 }
 
+// insertRunner adds a runner (workspaceID nil: an install runner;
+// createdBy nil: made by `shiplog local-runner`) with a fresh instance, and
+// returns its id, instance and creation time. The instance prefixes
+// namespaces in a shared cluster; on the rare collision of 40 random bits it
+// draws again (ON CONFLICT, so this also works inside a transaction).
+func insertRunner(ctx context.Context, q querier, workspaceID *string, name, token string, createdBy *string, labels []string) (id, instance string, createdAt time.Time, err error) {
+	for range 4 {
+		instance = strings.ToLower(rand.Text()[:8])
+		err = q.QueryRow(ctx,
+			`INSERT INTO runners (workspace_id, name, instance, token_hash, created_by, labels)
+			 VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (instance) DO NOTHING RETURNING id::text, created_at`,
+			workspaceID, name, instance, authtoken.Hash(token), createdBy, labels).Scan(&id, &createdAt)
+		if !errors.Is(err, pgx.ErrNoRows) {
+			break
+		}
+	}
+	if err != nil {
+		return "", "", time.Time{}, fmt.Errorf("tasks: create runner: %w", err)
+	}
+	return id, instance, createdAt, nil
+}
+
+// EnsureLocalRunner gives the install runner the installer manages with
+// `shiplog local-runner <name>` (contracts m7 §3.5) a new token: an install
+// runner of that name that nobody created gets it in place of its old one,
+// which stops working at once; without one, it is created (shared, no
+// labels, no creator). It returns the token and the runner's instance.
+func (s *Service) EnsureLocalRunner(ctx context.Context, name string) (token, instance string, err error) {
+	if n := utf8.RuneCountInString(name); n < 1 || n > 100 || !utf8.ValidString(name) {
+		return "", "", errors.New("tasks: a runner name is 1 to 100 characters")
+	}
+	token = runnerapi.TokenPrefix + authtoken.RandomHex(32)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return "", "", fmt.Errorf("tasks: begin: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	// Two installers at once must not create two runners of one name.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('shiplog.local-runner', 0))`); err != nil {
+		return "", "", fmt.Errorf("tasks: lock local runner: %w", err)
+	}
+	err = tx.QueryRow(ctx,
+		`UPDATE runners SET token_hash = $2
+		 WHERE id = (SELECT id FROM runners WHERE workspace_id IS NULL AND created_by IS NULL AND name = $1
+		             ORDER BY created_at, id LIMIT 1)
+		 RETURNING instance`, name, authtoken.Hash(token)).Scan(&instance)
+	if errors.Is(err, pgx.ErrNoRows) {
+		_, instance, _, err = insertRunner(ctx, tx, nil, name, token, nil, []string{})
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("tasks: local runner: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", "", fmt.Errorf("tasks: commit local runner: %w", err)
+	}
+	return token, instance, nil
+}
+
 // caller is the runner a request authenticated as. WorkspaceID is "" for
 // an install runner, which serves every workspace that allows it; runner
 // routes check t.runner_id = caller and use the task's own workspace.
@@ -407,6 +456,9 @@ func validatePoll(req runnerapi.PollRequest) error {
 	}
 	if !runnerapi.ValidCacheReport(cacheOrEmpty(req.Cache)) {
 		return badReport("cache: at most %d images and %d pool workspaces, each with a project id and a key or commit", runnerapi.MaxCacheItems, runnerapi.MaxCacheItems)
+	}
+	if !runnerapi.ValidChecks(req.Checks) {
+		return badReport("checks: each status must be \"\", pending, ok, failed or skipped, with a detail of at most %d bytes of UTF-8", runnerapi.MaxCheckDetail)
 	}
 	if len(req.Leftovers) > runnerapi.MaxLeftovers {
 		return badReport("at most %d leftovers", runnerapi.MaxLeftovers)
@@ -554,9 +606,9 @@ func (s *Service) claim(ctx context.Context, c caller, req runnerapi.PollRequest
 	var labels []string
 	if err := tx.QueryRow(ctx,
 		`UPDATE runners SET last_seen_at = now(), version = $2, preview_url = $3, max_tasks = $4,
-		        max_memory_mib = $5, task_memory_mib = $6, servers = $7, leftovers = $8, cache = $9
+		        max_memory_mib = $5, task_memory_mib = $6, servers = $7, leftovers = $8, cache = $9, checks = $10
 		 WHERE id = $1 RETURNING accepting, labels`,
-		c.ID, req.RunnerVersion, req.PreviewURL, req.MaxTasks, req.MaxMemoryMiB, req.TaskMemoryMiB, servers, leftovers, cache,
+		c.ID, req.RunnerVersion, req.PreviewURL, req.MaxTasks, req.MaxMemoryMiB, req.TaskMemoryMiB, servers, leftovers, cache, req.Checks,
 	).Scan(&accepting, &labels); err != nil {
 		return 0, fmt.Errorf("tasks: runner seen: %w", err)
 	}
@@ -925,4 +977,40 @@ func (s *Service) Code(ctx context.Context, c caller, taskID string) (io.ReadClo
 		return nil, fmt.Errorf("tasks: github client: %w", err)
 	}
 	return gh.Archive(ctx, repo, commit)
+}
+
+// SetupRunner is what the Getting started checks (contracts m7 §3.6) read
+// of a runner.
+type SetupRunner struct {
+	Online       bool // polled within onlineWindow
+	Accepting    bool
+	MaxMemoryMiB int // 0: no limit
+	Checks       runnerapi.Checks
+}
+
+// BestRunner returns the runner the workspace's checks look at, of those
+// that may take its tasks (its own, and install runners when it allows
+// them): online and accepting first, then with network blocking ok, then
+// with the most free memory. ok is false when there is none.
+func (s *Service) BestRunner(ctx context.Context, workspaceID string) (r SetupRunner, ok bool, err error) {
+	err = s.pool.QueryRow(ctx,
+		`SELECT COALESCE(r.last_seen_at > now() - $2::interval, false), r.accepting, r.max_memory_mib, r.checks
+		 FROM runners r
+		 JOIN workspaces w ON w.id = $1
+		 CROSS JOIN LATERAL (SELECT COALESCE(sum(t.memory_mib), 0) AS mem FROM tasks t
+		                     WHERE t.runner_id = r.id AND t.state <> 'closed') u
+		 WHERE r.workspace_id = $1 OR (r.workspace_id IS NULL AND w.install_runners)
+		 ORDER BY COALESCE(r.last_seen_at > now() - $2::interval AND r.accepting, false) DESC,
+		          COALESCE(r.checks->'isolation'->>'status', '') = 'ok' DESC,
+		          CASE WHEN r.max_memory_mib = 0 THEN $3 ELSE r.max_memory_mib - u.mem END DESC,
+		          r.created_at, r.id
+		 LIMIT 1`, workspaceID, onlineWindow.String(), maxMemoryMiB,
+	).Scan(&r.Online, &r.Accepting, &r.MaxMemoryMiB, &r.Checks)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return r, false, nil
+	}
+	if err != nil {
+		return r, false, fmt.Errorf("tasks: best runner: %w", err)
+	}
+	return r, true, nil
 }

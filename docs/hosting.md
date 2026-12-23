@@ -16,6 +16,17 @@ CI pushes both images on every merge to `main` as `:main` and `:sha-<short>`, wh
 
 Probes: `/livez` (process up) and `/readyz` (database reachable, not draining) on the API and the worker. On SIGTERM the API fails `/readyz` for 5 s, then finishes in-flight requests for up to 20 s. Logs are JSON lines on stderr (text with `SHIPLOG_DEV=1`), one `http` line per request with status, duration, client IP and request ID.
 
+## GitHub: the setup page, or by hand
+
+Sign-in and the GitHub App can be made for you. Set `SHIPLOG_SETUP_TOKEN` (at least 32 characters, e.g. `openssl rand -hex 32`) and leave out every `SHIPLOG_GITHUB_*` key: the API starts in **setup mode**. Nobody can sign in yet, but `/api/setup*`, the runner routes and the probes work. Open `https://<domain>/setup`, paste the token, choose your account or an organization, and **Create GitHub App**. GitHub makes one App through its [manifest flow](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest) with the permissions and events of section 2, and it signs people in too (its client id and secret replace the OAuth app of section 1). shiplog stores it encrypted with `SHIPLOG_ENCRYPTION_KEY` in the `install_github_app` table, and the API and the worker restart into ready mode on their own within 5 seconds. Then sign in with GitHub and install the App from the workspace page.
+
+- The App made on a personal account makes that account an install admin (it may manage install runners); for an organization's App, list admins in `SHIPLOG_INSTALL_ADMINS`.
+- With an http or loopback `SHIPLOG_PUBLIC_URL` the App gets no webhook; PRs are then found by the `SHIPLOG_PR_CHECK_INTERVAL` check.
+- In the App's settings, switch off "Expire user authorization tokens", else sign-ins end after 8 hours.
+- `SHIPLOG_GITHUB_CLIENT_ID` set always wins: the stored App is then ignored and the setup page is closed. To start over with another App, `DELETE FROM install_github_app;` and restart.
+
+Sections 1 and 2 are the same done by hand.
+
 ## 1. GitHub OAuth app (sign-in)
 
 GitHub, Settings, Developer settings, OAuth Apps, New:
@@ -81,7 +92,8 @@ Leave out the four `SHIPLOG_GITHUB_APP_*` keys to run without the App (they are 
 | `SHIPLOG_ADDR` | ConfigMap | `0.0.0.0:8080` |
 | `SHIPLOG_TRUSTED_PROXIES` | ConfigMap | CIDRs of the ingress controller and other proxies; `X-Forwarded-For` is believed only from them. Rate limits key on the client IP, so a missing entry makes every user share the proxy's limit. The base trusts the private ranges. |
 | `SHIPLOG_DATABASE_URL`, `SHIPLOG_JWT_SECRET`, `SHIPLOG_COOKIE_SECRET`, `SHIPLOG_ENCRYPTION_KEY` | Secret | required; secrets at least 32 bytes |
-| `SHIPLOG_GITHUB_CLIENT_ID`, `_SECRET` | Secret | required in hosted mode |
+| `SHIPLOG_GITHUB_CLIENT_ID`, `_SECRET` | Secret | required in hosted mode, unless `SHIPLOG_SETUP_TOKEN` is set |
+| `SHIPLOG_SETUP_TOKEN` | Secret, API and worker | at least 32 characters; opens the setup page while GitHub is not configured |
 | `SHIPLOG_GITHUB_APP_ID`, `_SLUG`, `_PRIVATE_KEY`, `_WEBHOOK_SECRET` | Secret | optional, all four together |
 | `SHIPLOG_SYNC_WORKERS`, `SHIPLOG_AGENT_WORKER` | Deployment | `0`/`0` on the API, `4`/`1` on the worker |
 | `SHIPLOG_BROWSER_URL` | API | `ws://chrome:9222` for AI test runs |
@@ -129,7 +141,7 @@ The Ingress expects cert-manager with a `letsencrypt` ClusterIssuer (or replace 
 
 ## Limits
 
-Per client IP, per API process: GitHub sign-in 30/min, OAuth client registration 100/hour (plus a global 500/hour), OAuth token and revoke 600/min, webhooks 3000/min. Over the limit is `429` with `Retry-After`. Request bodies: 1 MiB for the JSON API, 25 MiB for webhooks.
+Per client IP, per API process: GitHub sign-in 30/min, OAuth client registration 100/hour (plus a global 500/hour), OAuth token and revoke 600/min, webhooks 3000/min, setup page App creation 10/min. Over the limit is `429` with `Retry-After`. Request bodies: 1 MiB for the JSON API, 25 MiB for webhooks.
 
 ## Connect an MCP client
 
