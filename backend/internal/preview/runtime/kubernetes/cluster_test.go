@@ -376,4 +376,18 @@ func makeRoom(ctx context.Context, t *testing.T, c k8s.Interface, ns string, p *
 	if _, err := c.CoreV1().ResourceQuotas(ns).Update(ctx, q, metav1.UpdateOptions{}); err != nil {
 		t.Fatalf("grow quota: %v", err)
 	}
+	// Admission checks status.hard, which the quota controller copies from
+	// the spec a moment later.
+	eventually(ctx, t, "quota grown in "+ns, func() (bool, error) {
+		got, err := c.CoreV1().ResourceQuotas(ns).Get(ctx, quotaName, metav1.GetOptions{})
+		if err != nil {
+			return false, err
+		}
+		for n, v := range q.Spec.Hard {
+			if h, ok := got.Status.Hard[n]; !ok || h.Cmp(v) != 0 {
+				return false, nil
+			}
+		}
+		return true, nil
+	})
 }
