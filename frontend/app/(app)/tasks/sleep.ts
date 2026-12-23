@@ -8,6 +8,11 @@ export const WAKING_DETAIL = "Waking up";
 /** runnerapi.AskDeleteAfter: 14 days asleep. */
 export const ASK_DELETE_AFTER_MS = 14 * 24 * 60 * 60 * 1000;
 
+/** The API's openable: the preview has a link; opening a sleeping one wakes it. */
+export function openable(state: TaskState): boolean {
+  return state === "ready" || state === "asleep";
+}
+
 /** True while an asleep task is starting again. */
 export function waking(state: TaskState, detail: string): boolean {
   return state === "asleep" && detail === WAKING_DETAIL;

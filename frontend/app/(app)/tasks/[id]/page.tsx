@@ -16,7 +16,7 @@ import { deleteTask } from "../actions";
 import { UUID } from "../ids";
 import { usableKeys } from "../../settings/coding-agents/rules";
 import { missingSecretNames } from "../../projects/[slug]/secrets/names";
-import { ASK_DELETE_TEXT, waking } from "../sleep";
+import { ASK_DELETE_TEXT, openable, waking } from "../sleep";
 import { RepoRef, TaskStateChip } from "../state";
 import { forkWaiting, prChipLabel, prHeaderTitle } from "../pull-request";
 import { ChangesList } from "./changes";
@@ -88,7 +88,7 @@ export default async function TaskPage({ params, searchParams }: Props) {
       />
     ) : null;
   // An asleep preview opens through the same ticket, which wakes it (contracts m6 §3.4).
-  const openButton = deleting || task.kind === "backend" ? null : <OpenPreviewButton id={task.id} ready={task.state === "ready" || task.state === "asleep"} />;
+  const openButton = deleting || task.kind === "backend" ? null : <OpenPreviewButton id={task.id} ready={openable(task.state)} />;
 
   const events = (
     <Card as="section" aria-labelledby="events" className="h-fit">

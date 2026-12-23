@@ -10,6 +10,7 @@ import { PageHeader } from "@nayanjaiswal1/kit/ui/page-header";
 import type { CompareSide, TaskCompareResult } from "@/lib/types";
 import { UUID } from "../ids";
 import { sourceLabel } from "../labels";
+import { openable } from "../sleep";
 import { RepoRef, TaskStateChip } from "../state";
 import { formatSeconds, mergeFiles, settingsDiff } from "./compare";
 import { Previews } from "./previews";
@@ -97,7 +98,7 @@ export default async function ComparePage({ searchParams }: { searchParams: Prom
     id: t.id,
     number: t.number,
     title: t.title,
-    ready: t.state === "ready",
+    ready: openable(t.state),
     previewable: t.kind === "task" && t.desired !== "deleted" && t.state !== "closed",
   });
 
