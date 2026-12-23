@@ -449,6 +449,8 @@ export interface TaskDetail extends Omit<TaskSummary, "agent"> {
   /** For a shared backend: how many UI-only tasks use it; 0 otherwise. */
   ui_tasks: number;
   disk_used_mib: number;
+  /** Milestone 4: the template the task was made from; id "" for a built-in or a deleted template. */
+  template: TemplateRef | null;
 }
 
 // Milestone 3: settings, data choices, ledger and limits (openspec/changes/m3/contracts.md §5).
@@ -464,11 +466,81 @@ export interface TaskSettings {
   env: Record<string, string>;
   memory_mib: number;
   disk_mib: number;
+  /** Milestone 4 (openspec/changes/m4/contracts.md §1). */
+  agent: AgentProvider;
+  /** "" = the CLI's default. */
+  model: string;
+  /** Project's, then the template's, then the task's; sources "rules.<i>". */
+  rules: string[];
+  prompt_before: string;
+  prompt_after: string;
+  /** Sorted; a runner must have all of them. */
+  labels: string[];
+}
+
+/** One settings layer (plan.Partial): only the fields it sets. Rules are appended; labels replace ([] clears). */
+export interface TaskSettingsLayer {
+  type?: TaskType;
+  data?: { postgres?: DataChoice; redis?: Exclude<DataChoice, "shared">; minio?: DataChoice };
+  env?: Record<string, string>;
+  memory_mib?: number;
+  disk_mib?: number;
+  agent?: AgentProvider;
+  model?: string;
+  rules?: string[];
+  prompt_before?: string;
+  prompt_after?: string;
+  labels?: string[];
+}
+
+/** A template's id and name; id "" for a built-in or a deleted template. */
+export interface TemplateRef {
+  id: string;
+  name: string;
+}
+
+/** GET /api/task-templates item (contracts m4 §3.1). Built-ins have id "builtin:<slug>". */
+export interface TaskTemplate {
+  id: string;
+  name: string;
+  description: string;
+  /** null = a workspace template. */
+  project: { slug: string; name: string } | null;
+  settings: TaskSettingsLayer;
+  is_default: boolean;
+  builtin: boolean;
+  created_by: { login: string } | null;
+  created_at: string;
+  updated_at: string;
+  can_edit: boolean;
+}
+
+/** GET /api/task-templates: built-ins come on every page. */
+export interface TaskTemplatePage extends Page<TaskTemplate> {
+  builtin: TaskTemplate[];
+}
+
+/** One side of GET /api/tasks/compare (contracts m4 §4). */
+export interface CompareSide {
+  task: TaskDetail;
+  /** From the agent's file_changed events, by path, at most 500. */
+  files: { path: string; changes: number }[];
+  files_more: boolean;
+  agent_seconds: number;
+  turns: number;
+}
+
+export interface CompareResult {
+  a: CompareSide;
+  b: CompareSide;
 }
 
 export type SettingSource = "built_in" | "project" | "template" | "task" | "ceiling" | "agent";
 
-/** Source of each final field: "type", "data.postgres", "data.redis", "data.minio", "memory_mib", "disk_mib", "env.<NAME>". */
+/**
+ * Source of each final field: "type", "data.postgres", "data.redis", "data.minio", "memory_mib", "disk_mib", "env.<NAME>",
+ * "agent", "model", "prompt_before", "prompt_after", "labels", "rules.<i>".
+ */
 export type TaskSources = Record<string, SettingSource>;
 
 /** One decision of plan.Data, with its reason. */
@@ -516,6 +588,8 @@ export interface TaskLimitsView {
   /** The caller's effective limits and usage. */
   mine: { limits: TaskLimits; usage: TaskUsage };
   can_edit: boolean;
+  /** Install runners may take this workspace's tasks. */
+  install_runners: boolean;
 }
 
 /** GET /api/task-limits/people item. */
@@ -548,8 +622,12 @@ export interface ResolveResult {
   sources: TaskSources;
   choices: TaskChoice[];
   config: { found: boolean; sha256: string; approved: boolean };
-  /** Sentences: missing or invalid config, no runner, a data choice that cannot work. */
+  /** Sentences: missing or invalid config, no runner, a data choice that cannot work, labels no runner has. */
   problems: string[];
+  /** The chosen template; null for none. */
+  template: TemplateRef | null;
+  /** The project's default template when it applies (not the chosen one). */
+  project_default: TemplateRef | null;
 }
 
 // Coding agents (milestone 2, openspec/changes/m2/contracts.md).
@@ -663,7 +741,22 @@ export interface Runner {
   task_memory_mib: number;
   memory_in_use_mib: number;
   servers: RunnerServers;
+  /** [] for an install runner seen by someone who is not an install admin. */
   leftovers: RunnerLeftover[];
+  /** An install runner, shared by every workspace that allows them. */
+  shared: boolean;
+  labels: string[];
+  /** false: claims no new tasks (draining). */
+  accepting: boolean;
+  can_edit: boolean;
+}
+
+/** GET /api/runners. */
+export interface RunnerPage extends Page<Runner> {
+  /** The caller may create, edit and delete install runners. */
+  install_admin: boolean;
+  /** The workspace's setting: install runners may take its tasks. */
+  install_runners: boolean;
 }
 
 /** GET /api/projects/{slug}/secrets item. Values are never sent back. */

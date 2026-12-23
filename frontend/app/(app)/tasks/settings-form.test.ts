@@ -1,5 +1,20 @@
 import { describe, expect, it } from "vite-plus/test";
-import { EMPTY_SETTINGS, mapFieldErrors, settingsBody, settingsInputSchema, settingsSchema, type SettingsValues } from "./settings-form";
+import type { TaskDetail, TaskTemplate } from "@/lib/types";
+import {
+  duplicatePrefill,
+  EMPTY_SETTINGS,
+  inheritedSettings,
+  layerValues,
+  mapFieldErrors,
+  NO_OPINION,
+  rebase,
+  settingsBody,
+  settingsInputSchema,
+  settingsSchema,
+  stripPrompt,
+  templateLayers,
+  type SettingsValues,
+} from "./settings-form";
 
 const form = (v: Partial<SettingsValues>): SettingsValues => ({ ...EMPTY_SETTINGS, ...v });
 const instance = { default_memory_mib: 4096, max_memory_mib: 8192, default_disk_mib: 10240, max_disk_mib: 20480, max_queued: 20 };
@@ -101,5 +116,154 @@ describe("mapFieldErrors", () => {
 
   it("handles no fields", () => {
     expect(mapFieldErrors(undefined)).toEqual({ inputs: [], other: [] });
+  });
+
+  it("places template, rules and labels errors and folds env.<NAME> into the env list", () => {
+    expect(
+      mapFieldErrors({
+        template: "No such template for this project.",
+        "settings.labels": "No runner has all of these labels: gpu.",
+        "settings.rules": "at most 20 rules in all",
+        "settings.env.API": "names starting with SHIPLOG_ are kept for shiplog",
+      }).inputs,
+    ).toEqual([
+      ["template", "No such template for this project."],
+      ["settings.env", "API: names starting with SHIPLOG_ are kept for shiplog."],
+      ["settings.rules", "At most 20 rules in all."],
+      ["settings.labels", "No runner has all of these labels: gpu."],
+    ]);
+  });
+
+  it("takes the template dialog's own paths", () => {
+    expect(mapFieldErrors({ name: "A template with this name already exists here.", prompt: "x" }, ["name", "description"] as const)).toEqual({
+      inputs: [["name", "A template with this name already exists here."]],
+      other: ["X."],
+    });
+  });
+});
+
+const tpl = (id: string, settings: TaskTemplate["settings"], extra: Partial<TaskTemplate> = {}): TaskTemplate => ({
+  id,
+  name: id,
+  description: "",
+  project: { slug: "mf", name: "MindForge" },
+  settings,
+  is_default: false,
+  builtin: false,
+  created_by: null,
+  created_at: "",
+  updated_at: "",
+  can_edit: true,
+  ...extra,
+});
+
+describe("settings with a template", () => {
+  const def = tpl("def", { memory_mib: 2048, rules: ["Project rule."], labels: ["gpu"] }, { is_default: true });
+  const ui = tpl("ui", { type: "ui", rules: ["Reuse components.", "  "], prompt_before: "Context.", model: "opus" }, { project: null });
+  const all = [def, ui];
+
+  it("layers the project default before the chosen template, and not twice", () => {
+    expect(templateLayers(all, "ui").map((l) => [l.source, l.template.id])).toEqual([
+      ["project", "def"],
+      ["template", "ui"],
+    ]);
+    expect(templateLayers(all, "def").map((l) => [l.source, l.template.id])).toEqual([["template", "def"]]);
+    expect(templateLayers(all, "")).toHaveLength(1);
+  });
+
+  it("starts the form at what the layers bring and shows their rules with sources", () => {
+    const { base, rules } = inheritedSettings(templateLayers(all, "ui"));
+    expect(base).toMatchObject({ type: "ui", memory_mib: "2048", model: "opus", prompt_before: "Context.", labels: ["gpu"], rules: [], env: [] });
+    expect(rules).toEqual([
+      { text: "Project rule.", source: "project" },
+      { text: "Reuse components.", source: "template" },
+    ]);
+  });
+
+  it("sends only what the user changed from the template's values", () => {
+    const { base } = inheritedSettings(templateLayers(all, "ui"));
+    expect(settingsBody(base, base)).toBeUndefined();
+    const changed: SettingsValues = { ...base, type: "full", model: "", labels: [], prompt_after: " Done. ", rules: [{ text: " Mine. " }, { text: "" }] };
+    const body = settingsBody(changed, base);
+    // "" clears the template's model; [] clears its labels; the rules are added after the inherited ones.
+    expect(body).toEqual({ type: "full", model: "", labels: [], prompt_after: "Done.", rules: ["Mine."] });
+    expect(settingsInputSchema.safeParse(body).success).toBe(true);
+  });
+
+  it("counts the inherited rules against the limit", () => {
+    const inherited = Array.from({ length: 19 }, (_, i) => `rule ${i}`);
+    const two = { ...EMPTY_SETTINGS, rules: [{ text: "a" }, { text: "b" }] };
+    expect(settingsSchema(undefined, inherited).safeParse(two).success).toBe(false);
+    expect(settingsSchema(undefined, inherited).safeParse({ ...two, rules: [{ text: "a" }] }).success).toBe(true);
+  });
+
+  it("keeps the user's changes when the template changes and moves the rest", () => {
+    const from = inheritedSettings(templateLayers(all, "")).base;
+    const to = inheritedSettings(templateLayers(all, "ui")).base;
+    const edited = { ...from, disk_mib: "4096", rules: [{ text: "Mine." }] };
+    const moved = rebase(edited, from, to);
+    expect(moved).toMatchObject({ type: "ui", model: "opus", disk_mib: "4096", rules: [{ text: "Mine." }] });
+  });
+
+  it("builds a template layer: empty fields are not set", () => {
+    expect(settingsBody(NO_OPINION, NO_OPINION)).toBeUndefined();
+    const v = layerValues({ type: "full", data: { postgres: "container" }, labels: [], rules: ["R."], env: { A: "1" } });
+    expect(settingsBody(v, NO_OPINION)).toEqual({ type: "full", data: { postgres: "container" }, rules: ["R."], env: { A: "1" } });
+  });
+});
+
+describe("duplicate", () => {
+  it("strips the template's text around the prompt only when it is exactly there", () => {
+    expect(stripPrompt("Before.\n\nFix it.\n\nAfter.", "Before.", "After.")).toBe("Fix it.");
+    expect(stripPrompt("Fix it.", "Before.", "After.")).toBe("Fix it.");
+    expect(stripPrompt("Before. Fix it.", "Before.", "")).toBe("Before. Fix it.");
+    expect(stripPrompt("Fix it.\n\nAfter.", "", "After.")).toBe("Fix it.");
+  });
+
+  const task = {
+    project: { slug: "mf", name: "MindForge" },
+    repo: "acme/web",
+    ref: "main",
+    template: { id: "builtin:ui-change", name: "UI change" },
+    settings: {
+      ...EMPTY_SETTINGS,
+      type: "ui",
+      data: { postgres: "auto", redis: "auto", minio: "auto" },
+      memory_mib: 4096,
+      disk_mib: 10240,
+      env: { MINE: "1", THEIRS: "2" },
+      model: "opus",
+      rules: ["Template rule.", "My rule."],
+      prompt_before: "Context.",
+      prompt_after: "",
+      labels: ["gpu"],
+    },
+    sources: {
+      type: "template",
+      memory_mib: "built_in",
+      "env.MINE": "task",
+      "env.THEIRS": "project",
+      model: "task",
+      "rules.0": "template",
+      "rules.1": "task",
+      prompt_before: "template",
+      labels: "task",
+    },
+  } as unknown as TaskDetail;
+
+  it("copies only the settings whose source is the task, and the stripped prompt", () => {
+    expect(duplicatePrefill(task, "Context.\n\nMake it green.")).toEqual({
+      project: "mf",
+      repo: "acme/web",
+      ref: "main",
+      template: "builtin:ui-change",
+      layer: { env: { MINE: "1" }, model: "opus", rules: ["My rule."], labels: ["gpu"] },
+      prompt: "Make it green.",
+    });
+  });
+
+  it("has no prefill for a task of a deleted project, and no template for a deleted one", () => {
+    expect(duplicatePrefill({ ...task, project: null }, "")).toBeNull();
+    expect(duplicatePrefill({ ...task, template: { id: "", name: "Gone" } }, "")?.template).toBe("");
   });
 });

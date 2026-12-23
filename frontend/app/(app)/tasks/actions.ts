@@ -3,11 +3,12 @@
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { apiAction, type ActionResult } from "@nayanjaiswal1/kit/api/server";
-import type { Page, ProjectDetail, ResolveResult, Runner, TaskDetail, TaskMessage } from "@/lib/types";
+import type { Page, ProjectDetail, ResolveResult, Runner, TaskDetail, TaskMessage, TaskTemplatePage } from "@/lib/types";
 import { REPO_PATTERN, SLUG_PATTERN } from "@/lib/validation";
 import { MODEL_PATTERN, promptError } from "../settings/coding-agents/rules";
-import { SHA256, UUID } from "./ids";
-import { settingsInputSchema, type SettingsInput } from "./settings-form";
+import { SHA256, TEMPLATE_ID, UUID } from "./ids";
+import { LABEL, MAX_LABELS, settingsInputSchema, type SettingsInput } from "./settings-form";
+import { apiWrite } from "../settings/coding-agents/request";
 
 function taskPath(id: string): string {
   if (!UUID.test(id)) throw new Error("invalid task id");
@@ -19,6 +20,17 @@ const TASK_NOT_FOUND = { error: "Task not found.", status: 404 };
 function refreshTask(id: string) {
   revalidatePath(`/tasks/${id}`);
   revalidatePath("/tasks");
+}
+
+const NO_TEMPLATE = { error: "No such template for this project.", fieldErrors: { template: "No such template for this project." }, status: 422 as const };
+const templateOk = (t: string | undefined) => !t || TEMPLATE_ID.test(t);
+
+/** Templates the Start dialog offers for a project: its own, the workspace's and the built-ins (first page). */
+export async function projectTemplates(slug: string): Promise<ActionResult<TaskTemplatePage>> {
+  if (!SLUG_PATTERN.test(slug)) return { error: "Project not found." };
+  const res = await apiAction<TaskTemplatePage>("GET", `/api/task-templates?project=${slug}`);
+  if (!res.ok || !res.data) return { error: res.error ?? "Could not load the templates.", status: res.status };
+  return { ok: true, data: { items: res.data.items ?? [], next_cursor: res.data.next_cursor ?? "", builtin: res.data.builtin ?? [] } };
 }
 
 /** The repos of a project with their default branch, for the Start preview form. */
@@ -37,10 +49,12 @@ export async function createTask(input: {
   title: string;
   prompt?: string;
   key?: string;
+  template?: string;
   settings?: SettingsInput;
 }): Promise<ActionResult> {
   if (!SLUG_PATTERN.test(input.project)) return { error: "Pick a project.", fieldErrors: { project: "Pick a project." } };
-  const { prompt, key, settings, ...rest } = input;
+  if (!templateOk(input.template)) return NO_TEMPLATE;
+  const { prompt, key, settings, template, ...rest } = input;
   const agent = agentFields({ body: prompt ?? "", key }, true);
   if (!("ok" in agent)) return agent;
   const parsed = parseSettings(settings);
@@ -48,6 +62,7 @@ export async function createTask(input: {
   const res = await apiAction<TaskDetail>("POST", "/api/tasks", {
     ...rest,
     ...(prompt?.trim() ? { prompt, key: agent.key } : {}),
+    ...(template ? { template } : {}),
     ...(parsed.settings ? { settings: parsed.settings } : {}),
   });
   if (!res.ok || !res.data) return { error: res.error ?? "Could not start the preview.", fieldErrors: res.fieldErrors, status: res.status };
@@ -64,16 +79,24 @@ function parseSettings(settings: unknown): { ok: true; settings?: SettingsInput 
 }
 
 /** Final settings, their sources and what will be created, before a task starts (contracts m3 §5.6). */
-export async function resolveTask(input: { project: string; repo: string; ref: string; settings?: SettingsInput }): Promise<ActionResult<ResolveResult>> {
+export async function resolveTask(input: {
+  project: string;
+  repo: string;
+  ref: string;
+  template?: string;
+  settings?: SettingsInput;
+}): Promise<ActionResult<ResolveResult>> {
   if (!SLUG_PATTERN.test(input.project) || !REPO_PATTERN.test(input.repo) || !input.ref.trim() || input.ref.length > 255) {
     return { error: "Pick a project, a repo and a branch first." };
   }
+  if (!templateOk(input.template)) return NO_TEMPLATE;
   const parsed = parseSettings(input.settings);
   if (!parsed.ok) return parsed.invalid;
   const res = await apiAction<ResolveResult>("POST", "/api/tasks/resolve", {
     project: input.project,
     repo: input.repo,
     ref: input.ref.trim(),
+    ...(input.template ? { template: input.template } : {}),
     ...(parsed.settings ? { settings: parsed.settings } : {}),
   });
   if (!res.ok || !res.data) return res;
@@ -145,15 +168,49 @@ export async function approveConfig(taskId: string, slug: string, sha256: string
   return res;
 }
 
-export async function createRunner(name: string): Promise<ActionResult<{ runner: Runner; token: string }>> {
-  const res = await apiAction<{ runner: Runner; token: string }>("POST", "/api/runners", { name });
-  if (res.ok) revalidatePath("/settings/runners");
+function labelsError(labels: string[]): Invalid | null {
+  if (labels.length <= MAX_LABELS && labels.every((l) => LABEL.test(l))) return null;
+  const message = `Use at most ${MAX_LABELS} labels of lower-case letters, digits and -.`;
+  return { error: message, fieldErrors: { labels: message }, status: 422 };
+}
+
+function refreshRunners() {
+  revalidatePath("/settings/runners");
+  revalidatePath("/tasks");
+}
+
+/** shared: an install runner (install admins only; the API answers 403 otherwise). */
+export async function createRunner(input: { name: string; shared: boolean; labels: string[] }): Promise<ActionResult<{ runner: Runner; token: string }>> {
+  const bad = labelsError(input.labels);
+  if (bad) return bad;
+  const res = await apiAction<{ runner: Runner; token: string }>("POST", "/api/runners", { name: input.name, shared: input.shared, labels: input.labels });
+  if (res.ok) refreshRunners();
+  return res;
+}
+
+/** Renames a runner, replaces its labels, or stops and resumes its new claims. */
+export async function updateRunner(id: string, input: { name?: string; labels?: string[]; accepting?: boolean }): Promise<ActionResult<Runner>> {
+  if (!UUID.test(id)) return { error: "Runner not found." };
+  if (input.labels) {
+    const bad = labelsError(input.labels);
+    if (bad) return bad;
+  }
+  if (input.name !== undefined && (!input.name.trim() || input.name.trim().length > 100)) {
+    return { error: "Name it in 1 to 100 characters.", fieldErrors: { name: "Name it in 1 to 100 characters." }, status: 422 };
+  }
+  const body = {
+    ...(input.name !== undefined ? { name: input.name.trim() } : {}),
+    ...(input.labels ? { labels: input.labels } : {}),
+    ...(input.accepting !== undefined ? { accepting: input.accepting } : {}),
+  };
+  const res = await apiWrite<Runner>("PATCH", `/api/runners/${id}`, body);
+  if (res.ok) refreshRunners();
   return res;
 }
 
 export async function deleteRunner(id: string): Promise<ActionResult> {
   if (!UUID.test(id)) return { error: "Runner not found." };
   const res = await apiAction("DELETE", `/api/runners/${id}`);
-  if (res.ok) revalidatePath("/settings/runners");
+  if (res.ok) refreshRunners();
   return res;
 }

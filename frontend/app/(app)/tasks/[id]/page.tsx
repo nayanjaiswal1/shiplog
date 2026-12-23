@@ -9,7 +9,7 @@ import { PageHeader } from "@nayanjaiswal1/kit/ui/page-header";
 import { RefreshPoller } from "@nayanjaiswal1/kit/ui/refresh-poller";
 import { DeleteButton } from "@/components/delete-button";
 import { RelativeTime } from "@/components/relative-time";
-import type { AgentKey, Page, TaskDetail, TaskEvent } from "@/lib/types";
+import type { AgentKey, Page, TaskDetail, TaskEvent, TaskSummary } from "@/lib/types";
 import { deleteTask } from "../actions";
 import { UUID } from "../ids";
 import { usableKeys } from "../../settings/coding-agents/rules";
@@ -17,6 +17,7 @@ import { missingSecretNames } from "../../projects/[slug]/secrets/names";
 import { RepoRef, TaskStateChip } from "../state";
 import { ChatPanel } from "./chat-panel";
 import { TaskDetails } from "./details";
+import { MoreMenu } from "./more-menu";
 import { ApproveButton, OpenPreviewButton } from "./task-actions";
 
 type Params = { params: Promise<{ id: string }> };
@@ -47,6 +48,9 @@ export default async function TaskPage({ params }: Params) {
   // Keys for the chat's picker. A failure only hides the picker: the API still chooses a key itself.
   const keys = canChat ? await apiTry<Page<AgentKey>>("/api/agent-keys") : null;
   const pickable = keys?.ok && keys.data ? usableKeys(keys.data.items ?? [], task.project?.slug) : [];
+  // "Compare with…": the project's other tasks, newest first (first page). A failure only says so in the menu.
+  const siblings = task.project && task.kind === "task" ? await apiTry<Page<TaskSummary>>(`/api/tasks?project=${task.project.slug}`) : null;
+  const others = siblings?.ok && siblings.data ? (siblings.data.items ?? []).filter((t) => t.id !== task.id && t.kind === "task") : siblings ? null : [];
 
   return (
     <>
@@ -74,8 +78,12 @@ export default async function TaskPage({ params }: Params) {
           </p>
         }
       >
-        {closed ? null : (
-          <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap gap-2">
+          {task.kind === "task" && task.project ? (
+            <MoreMenu taskId={task.id} others={others} moreOthers={Boolean(siblings?.data?.next_cursor)} />
+          ) : null}
+          {closed ? null : (
+            <>
             {task.can_delete && !deleting ? (
               <DeleteButton
                 label="Delete"
@@ -90,8 +98,9 @@ export default async function TaskPage({ params }: Params) {
             ) : null}
             {/* A shared backend has no public link (contract §5.2). */}
             {deleting || task.kind === "backend" ? null : <OpenPreviewButton id={task.id} ready={task.state === "ready"} />}
-          </div>
-        )}
+            </>
+          )}
+        </div>
       </PageHeader>
 
       <div className="flex flex-col gap-6">

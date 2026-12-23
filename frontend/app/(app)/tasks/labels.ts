@@ -1,5 +1,5 @@
 // Words for milestone 3 values, shared by the task list, Start preview, the task page and Settings.
-import type { DataChoice, ResourceKind, SettingSource, TaskChoice, TaskKind, TaskType } from "@/lib/types";
+import type { AgentProvider, DataChoice, ResourceKind, SettingSource, TaskChoice, TaskKind, TaskType, TemplateRef } from "@/lib/types";
 
 export const TYPE_LABEL: Record<TaskType, string> = { full: "Full stack", ui: "UI only" };
 
@@ -10,7 +10,7 @@ export function taskTypeLabel(t: { kind: TaskKind; type: TaskType }): string {
 
 export const DATA_LABEL: Record<DataChoice, string> = { auto: "Automatic", shared: "Shared server", container: "New container" };
 
-export const SOURCE_LABEL: Record<SettingSource, string> = {
+const SOURCE_LABEL: Record<SettingSource, string> = {
   built_in: "Default",
   project: "Project",
   template: "Template",
@@ -18,6 +18,16 @@ export const SOURCE_LABEL: Record<SettingSource, string> = {
   ceiling: "Instance ceiling",
   agent: "Agent",
 };
+
+/** "Template UI change" when the name is known; unknown sources show as they are. */
+export function sourceLabel(source: string | undefined, names?: { template?: TemplateRef | null; project?: TemplateRef | null }): string {
+  const s = (source ?? "built_in") as SettingSource;
+  if (s === "template" && names?.template?.name) return `Template ${names.template.name}`;
+  if (s === "project" && names?.project?.name) return `Project default ${names.project.name}`;
+  return SOURCE_LABEL[s] ?? s;
+}
+
+export const AGENT_LABEL: Record<AgentProvider, string> = { claude: "Claude" };
 
 export const SERVICE_LABEL: Record<TaskChoice["service"], string> = { postgres: "Postgres", redis: "Redis", minio: "MinIO", backend: "Backend" };
 

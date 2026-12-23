@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import Link from "next/link";
 import { Server, TriangleAlert } from "lucide-react";
 import { apiGet } from "@nayanjaiswal1/kit/api/server";
 import { EmptyState } from "@nayanjaiswal1/kit/ui/empty-state";
@@ -7,11 +8,12 @@ import { DeleteButton } from "@/components/delete-button";
 import { Pagination } from "@/components/pagination";
 import { RelativeTime } from "@/components/relative-time";
 import { APP_URL } from "@/lib/app-url";
-import type { Page, Runner, RunnerServers } from "@/lib/types";
+import type { RunnerPage, RunnerServers } from "@/lib/types";
 import { activeWorkspace, canManage } from "@/lib/workspace";
 import { deleteRunner } from "../../tasks/actions";
 import { formatMiB, RESOURCE_LABEL } from "../../tasks/labels";
 import { AddRunnerForm } from "./add-runner-form";
+import { AcceptingButton, EditRunnerDialog } from "./runner-actions";
 
 export const metadata: Metadata = { title: "Runners" };
 
@@ -28,11 +30,15 @@ function serversText(s: RunnerServers | undefined): string {
 export default async function RunnersPage({ searchParams }: { searchParams: Promise<{ cursor?: string }> }) {
   const { cursor } = await searchParams;
   const [page, ws] = await Promise.all([
-    apiGet<Page<Runner>>(`/api/runners${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`),
+    apiGet<RunnerPage>(`/api/runners${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`),
     activeWorkspace(),
   ]);
   const manage = canManage(ws);
+  const installAdmin = Boolean(page.install_admin);
+  const canAdd = manage || installAdmin;
+  const actions = page.items.some((r) => r.can_edit);
   const empty = page.items.length === 0 && !cursor;
+  const allLabels = [...new Set(page.items.flatMap((r) => r.labels ?? []))].sort();
 
   const list = (
     <section aria-labelledby="runners" className="card-base min-w-0 overflow-hidden">
@@ -41,7 +47,7 @@ export default async function RunnersPage({ searchParams }: { searchParams: Prom
       </div>
       {empty ? (
         <EmptyState icon={<Server />} title="No runners yet">
-          {manage
+          {canAdd
             ? "Add a runner, then install it in a Kubernetes cluster with the token it shows. Previews start once it is online."
             : `A runner runs this workspace's previews. Ask an owner or admin of ${ws.name} to add one.`}
         </EmptyState>
@@ -58,7 +64,7 @@ export default async function RunnersPage({ searchParams }: { searchParams: Prom
                 <th scope="col">Memory</th>
                 <th scope="col">Servers</th>
                 <th scope="col">Last seen</th>
-                {manage ? (
+                {actions ? (
                   <th scope="col">
                     <span className="sr-only">Actions</span>
                   </th>
@@ -69,9 +75,21 @@ export default async function RunnersPage({ searchParams }: { searchParams: Prom
               {page.items.map((r) => (
                 <tr key={r.id}>
                   <td>
-                    <span className="flex min-w-0 flex-col">
-                      <span className="truncate font-medium">{r.name}</span>
+                    <span className="flex min-w-0 flex-col gap-1">
+                      <span className="flex min-w-0 flex-wrap items-center gap-2">
+                        <span className="truncate font-medium">{r.name}</span>
+                        {r.shared ? <span className="chip chip-primary">Shared by the install</span> : null}
+                      </span>
                       <span className="truncate font-mono text-xs text-muted-foreground">sl-{r.instance}-</span>
+                      {r.labels?.length ? (
+                        <span className="flex flex-wrap gap-1" aria-label="Labels">
+                          {r.labels.map((l) => (
+                            <span key={l} className="tag-chip">
+                              {l}
+                            </span>
+                          ))}
+                        </span>
+                      ) : null}
                     </span>
                   </td>
                   <td data-label="Status">
@@ -80,6 +98,12 @@ export default async function RunnersPage({ searchParams }: { searchParams: Prom
                         <span aria-hidden className="size-1.5 rounded-pill bg-current" />
                         {r.online ? "Online" : r.last_seen_at ? "Offline" : "Not installed"}
                       </span>
+                      {r.accepting === false ? (
+                        <span className="chip chip-warning">
+                          <span aria-hidden className="size-1.5 rounded-pill bg-current" />
+                          Takes no new tasks
+                        </span>
+                      ) : null}
                       {r.version ? <span className="font-mono text-xs text-muted-foreground">{r.version}</span> : null}
                     </span>
                   </td>
@@ -100,18 +124,26 @@ export default async function RunnersPage({ searchParams }: { searchParams: Prom
                   <td data-label="Last seen" className="text-muted-foreground">
                     {r.last_seen_at ? <RelativeTime iso={r.last_seen_at} /> : "Never"}
                   </td>
-                  {manage ? (
+                  {actions ? (
                     <td className="text-right">
-                      {r.open_tasks > 0 ? (
-                        <span className="text-xs text-muted-foreground">Delete its open tasks first</span>
-                      ) : (
-                        <DeleteButton
-                          label="Delete"
-                          confirm={`Delete ${r.name}? Its token stops working at once. This cannot be undone.`}
-                          done={`Deleted ${r.name}`}
-                          run={deleteRunner.bind(null, r.id)}
-                        />
-                      )}
+                      {r.can_edit ? (
+                        <span className="inline-flex flex-wrap justify-end gap-2">
+                          <EditRunnerDialog runner={r} suggestions={allLabels} />
+                          <AcceptingButton runner={r} />
+                          {r.open_tasks > 0 ? (
+                            <span className="self-center text-xs text-muted-foreground">Delete its open tasks first</span>
+                          ) : (
+                            <DeleteButton
+                              label="Delete"
+                              confirm={`Delete ${r.name}? Its token stops working at once. This cannot be undone.`}
+                              done={`Deleted ${r.name}`}
+                              run={deleteRunner.bind(null, r.id)}
+                            />
+                          )}
+                        </span>
+                      ) : r.shared ? (
+                        <span className="text-xs text-muted-foreground">Managed by the install&rsquo;s admins</span>
+                      ) : null}
                     </td>
                   ) : null}
                 </tr>
@@ -173,10 +205,17 @@ export default async function RunnersPage({ searchParams }: { searchParams: Prom
         title="Runners"
         description="A runner is a small program in your Kubernetes cluster that runs this workspace's previews. It calls shiplog with its own token; shiplog never calls it."
       />
-      {manage ? (
+      {page.items.some((r) => r.shared) && page.install_runners === false ? (
+        <p className="alert-warning mb-4">
+          <span>
+            This workspace does not use the install&rsquo;s shared runners, so they take none of its tasks. <Link href="/settings/limits">Change it in Task limits</Link>
+          </span>
+        </p>
+      ) : null}
+      {canAdd ? (
         <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_22rem]">
           <div className="min-w-0">{list}</div>
-          <AddRunnerForm appUrl={APP_URL} />
+          <AddRunnerForm appUrl={APP_URL} manage={manage} installAdmin={installAdmin} labels={allLabels} />
         </div>
       ) : (
         list

@@ -8,10 +8,12 @@ import { PageHeader } from "@nayanjaiswal1/kit/ui/page-header";
 import { Pagination } from "@/components/pagination";
 import { RelativeTime } from "@/components/relative-time";
 import { SelectField } from "@/components/select-field";
-import type { AgentKey, Page, ProjectSummary, Runner, TaskLimitsView, TaskState, TaskSummary } from "@/lib/types";
+import type { AgentKey, Page, ProjectSummary, RunnerPage, TaskDetail, TaskLimitsView, TaskMessage, TaskState, TaskSummary } from "@/lib/types";
 import { SLUG_PATTERN } from "@/lib/validation";
 import { activeWorkspace, canManage } from "@/lib/workspace";
+import { UUID } from "./ids";
 import { formatMiB, taskTypeLabel } from "./labels";
+import { duplicatePrefill, type DuplicatePrefill } from "./settings-form";
 import { StartPreview } from "./start-preview";
 import { RepoRef, TaskStateChip } from "./state";
 
@@ -42,6 +44,34 @@ const AGENTS = [
 ];
 
 type Filters = { project: string; state: string; type: string; agent: string };
+
+/** Pages of 50 messages, newest first; the first message is on the last page. */
+const MAX_MESSAGE_PAGES = 20;
+
+/**
+ * The prompt of a task's first message. ponytail: walks at most MAX_MESSAGE_PAGES pages (1000 messages) newest
+ * first; a longer chat duplicates without its prompt. Upgrade: an oldest-first order on the messages list.
+ */
+async function firstMessage(id: string): Promise<string> {
+  let cursor = "";
+  let oldest: TaskMessage | undefined;
+  for (let i = 0; i < MAX_MESSAGE_PAGES; i++) {
+    const res = await apiTry<Page<TaskMessage>>(`/api/tasks/${id}/messages${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`);
+    if (!res.ok || !res.data) return "";
+    oldest = res.data.items?.at(-1) ?? oldest;
+    cursor = res.data.next_cursor ?? "";
+    if (!cursor) return oldest?.body ?? "";
+  }
+  return "";
+}
+
+/** /tasks?new=1&from=<id>: what the Start dialog starts with; a task the caller cannot see opens an empty dialog. */
+async function loadPrefill(from: string | undefined): Promise<DuplicatePrefill | undefined> {
+  if (!from || !UUID.test(from)) return undefined;
+  const task = await apiTry<TaskDetail>(`/api/tasks/${from}`);
+  if (!task.ok || !task.data) return undefined;
+  return duplicatePrefill(task.data, task.data.agent ? await firstMessage(from) : "") ?? undefined;
+}
 const pick = (v: string | undefined, options: { value: string }[]) => (v && options.some((o) => o.value === v) ? v : "");
 
 /** The filters of the URL that the API accepts (§5.6); anything else is dropped, never sent as a 422. */
@@ -54,9 +84,10 @@ function readFilters(sp: Partial<Filters>): Filters {
   };
 }
 
-export default async function TasksPage({ searchParams }: { searchParams: Promise<Partial<Filters> & { cursor?: string }> }) {
+export default async function TasksPage({ searchParams }: { searchParams: Promise<Partial<Filters> & { cursor?: string; new?: string; from?: string }> }) {
   const sp = await searchParams;
   const { cursor } = sp;
+  const startNew = sp.new === "1";
   const filters = readFilters(sp);
   const query = new URLSearchParams(Object.entries(filters).filter(([, v]) => v));
   const filtered = query.size > 0;
@@ -64,22 +95,33 @@ export default async function TasksPage({ searchParams }: { searchParams: Promis
   if (cursor) list.set("cursor", cursor);
   // Runners and projects: only the first page, to know whether one exists, to fill the filters and the Start
   // preview form, and to warn about leftovers. Keys and limits: a failure only hides the picker or the line.
-  const [page, runners, projects, ws, keys, limits] = await Promise.all([
+  const [page, runners, projects, ws, keys, limits, prefill] = await Promise.all([
     apiGet<Page<TaskSummary>>(`/api/tasks${list.size ? `?${list}` : ""}`),
-    apiGet<Page<Runner>>("/api/runners"),
+    apiGet<RunnerPage>("/api/runners"),
     apiGet<Page<ProjectSummary>>("/api/projects"),
     activeWorkspace(),
     apiTry<Page<AgentKey>>("/api/agent-keys"),
     apiTry<TaskLimitsView>("/api/task-limits"),
+    startNew ? loadPrefill(sp.from) : undefined,
   ]);
   const manage = canManage(ws);
   const empty = page.items.length === 0 && !cursor && !filtered;
-  const noRunner = runners.items.length === 0;
+  // Usable runners (contracts m4 §5.3): the workspace's own, and the install's when it allows them.
+  const noRunner = !runners.items.some((r) => !r.shared || runners.install_runners !== false);
   const leftovers = manage ? runners.items.reduce((n, r) => n + (r.leftovers?.length ?? 0), 0) : 0;
   const view = limits.ok ? limits.data : undefined;
-  const start = (
-    <StartPreview projects={projects.items} moreProjects={Boolean(projects.next_cursor)} keys={keys.data?.items ?? []} instance={view?.instance} />
+  // The page renders the button in one of two places; only one asks for the dialog to open.
+  const start = (initial?: { open: true; prefill?: DuplicatePrefill }) => (
+    <StartPreview
+      projects={projects.items}
+      moreProjects={Boolean(projects.next_cursor)}
+      keys={keys.data?.items ?? []}
+      instance={view?.instance}
+      runners={runners}
+      initial={initial}
+    />
   );
+  const initial = startNew ? ({ open: true, prefill } as const) : undefined;
 
   return (
     <>
@@ -105,7 +147,7 @@ export default async function TasksPage({ searchParams }: { searchParams: Promis
                 Runners
               </Link>
             </Button>
-            {start}
+            {start(initial)}
           </div>
         )}
       </PageHeader>
@@ -163,7 +205,7 @@ export default async function TasksPage({ searchParams }: { searchParams: Promis
             title="Start your first preview"
             action={
               <>
-                {start}
+                {start(initial)}
                 {noRunner ? (
                   <Button asChild variant="outline">
                     <Link href="/settings/runners" className="hover:no-underline">
