@@ -437,7 +437,7 @@ func TestDataContainers(t *testing.T) {
 		svc[x.Name] = x
 	}
 	p, m := svc["postgres"], svc["minio"]
-	if p.Image != "postgres:16-bookworm" || !p.NoCode || p.Port != 5432 || p.MemoryMiB != 512 ||
+	if p.Image != "postgres:17-bookworm" || !p.NoCode || p.Port != 5432 || p.MemoryMiB != 512 ||
 		p.Env["POSTGRES_PASSWORD"] != runnerapi.Derive(key, "postgres-admin") || p.Env["PGDATA"] != "/tmp/pgdata" {
 		t.Fatalf("postgres %+v", p)
 	}
@@ -600,7 +600,7 @@ func TestServersReport(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, _ = pg, mn
-	if s := d.servers(); s.PostgresMajor != 16 || fmt.Sprint(s.PostgresExtensions) != "[pgcrypto uuid-ossp]" || !s.MinIO {
+	if s := d.servers(); s.PostgresMajor != 17 || fmt.Sprint(s.PostgresExtensions) != "[pgcrypto uuid-ossp]" || !s.MinIO {
 		t.Fatalf("servers %+v", s)
 	}
 }
@@ -609,12 +609,12 @@ func TestServersReport(t *testing.T) {
 // plan's message.
 func TestDataChoiceRefused(t *testing.T) {
 	r, api, rt, _, _ := dataRunner(t, withPostgres)
-	r.pgMajor = 17
+	r.pgMajor = 18
 	rt.ready = true
 	tk := branchTask(taskID, "main", commit, 2)
 	tk.Settings.Data.Postgres = runnerapi.DataShared
 	r.handle(testCtx(t), runnerapi.PollResponse{Instance: inst, Tasks: []runnerapi.Task{tk}})
-	if rep := waitState(t, api, taskID, "failed"); rep.Detail != "cannot use the shared server: data.postgres.version is 16; the shared server runs 17" {
+	if rep := waitState(t, api, taskID, "failed"); rep.Detail != "cannot use the shared server: data.postgres.version is 17; the shared server runs 18" {
 		t.Fatalf("detail %q", rep.Detail)
 	}
 }

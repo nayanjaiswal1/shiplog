@@ -29,7 +29,7 @@ What it looks like (example, not real output):
 
 ```
 $ shiplog-runner up ../mindforge --name demo
-config     ok, 2 services, postgres 16, redis 7, minio
+config     ok, 2 services, postgres 17, redis 7, minio
 namespace  created, limits and network rules confirmed
 prepare    done
 data       database, bucket, redis created

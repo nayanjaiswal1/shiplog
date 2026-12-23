@@ -101,7 +101,7 @@ func uiConfig() *config.Config {
 			{Name: "api", Dir: "backend", Env: map[string]string{"DB": "${postgres.url}"}},
 			{Name: "web", Dir: "frontend", Public: true, Env: map[string]string{"API": "${services.api.url}"}},
 		},
-		Data:  config.Data{Postgres: &config.Postgres{Version: 16, Extensions: []string{"pg_trgm", "vector"}}, Redis: &config.Redis{Version: 7}},
+		Data:  config.Data{Postgres: &config.Postgres{Version: 17, Extensions: []string{"pg_trgm", "vector"}}, Redis: &config.Redis{Version: 7}},
 		Types: config.Types{UI: []string{"frontend"}},
 	}
 }
@@ -133,7 +133,7 @@ func TestSplit(t *testing.T) {
 
 func TestData(t *testing.T) {
 	full := BuiltIn(inst)
-	srv := runnerapi.Servers{PostgresMajor: 16, PostgresExtensions: []string{"pg_trgm", "vector"}, MinIO: true}
+	srv := runnerapi.Servers{PostgresMajor: 17, PostgresExtensions: []string{"pg_trgm", "vector"}, MinIO: true}
 	modes := func(cs []runnerapi.Choice) string {
 		var out []string
 		for _, c := range cs {
@@ -145,16 +145,16 @@ func TestData(t *testing.T) {
 	if err != nil || modes(cs) != "backend=own postgres=shared redis=container" {
 		t.Errorf("full: %s %v", modes(cs), err)
 	}
-	if cs[1].Reason != "version 16 and all 2 extensions available" {
+	if cs[1].Reason != "version 17 and all 2 extensions available" {
 		t.Errorf("reason = %q", cs[1].Reason)
 	}
-	cs, err = Data(uiConfig(), full, runnerapi.Servers{PostgresMajor: 16, PostgresExtensions: []string{"pg_trgm"}})
+	cs, err = Data(uiConfig(), full, runnerapi.Servers{PostgresMajor: 17, PostgresExtensions: []string{"pg_trgm"}})
 	if err != nil || cs[1].Mode != "container" || cs[1].Reason != "the shared server lacks vector" {
 		t.Errorf("missing extension: %+v %v", cs, err)
 	}
 	pinned := full
 	pinned.Data.Postgres = "shared"
-	if _, err := Data(uiConfig(), pinned, runnerapi.Servers{PostgresMajor: 17}); err == nil {
+	if _, err := Data(uiConfig(), pinned, runnerapi.Servers{PostgresMajor: 18}); err == nil {
 		t.Error("shared asked on a server of another version accepted")
 	}
 	ui := full

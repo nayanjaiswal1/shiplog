@@ -1,4 +1,4 @@
-# Postgres 16 as the administrator the runner logs in with (Secret shiplog-data-postgres).
+# Postgres 17 as the administrator the runner logs in with (Secret shiplog-data-postgres).
 # pg_stat_statements is preloaded because MindForge creates it; only a superuser can, so the
 # runner makes it in each template and task logins never get superuser.
 apiVersion: v1
@@ -36,7 +36,7 @@ spec:
         seccompProfile: { type: RuntimeDefault }
       containers:
         - name: postgres
-          image: postgres:16.10-bookworm
+          image: postgres:17.7-bookworm
           args:
             - postgres
             - -c

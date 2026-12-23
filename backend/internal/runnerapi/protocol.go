@@ -132,6 +132,12 @@ type Task struct {
 	// BackendID is, for a UI-only task, its project's shared backend: a
 	// KindBackend task in the same poll answer. "" otherwise.
 	BackendID string `json:"backend_id"`
+	// Milestone 5 (openspec/changes/m5/contracts.md). Push is the task's
+	// queued or running push request; nil when none. Fork is true for the
+	// preview of a fork PR (KindPR): the runner asks for no secrets and
+	// gives every ${secrets.*} the empty value.
+	Push *PushRequest `json:"push"`
+	Fork bool         `json:"fork"`
 }
 
 // StateReport is sent by the runner whenever a task's state changes or it

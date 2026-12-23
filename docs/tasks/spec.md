@@ -185,7 +185,7 @@ Fixed rules decide, not AI, so the same project always gets the same answer. Eac
 What the user sees:
 
 ```
-Postgres   new database on the shared server     version 16 and all 5 extensions available
+Postgres   new database on the shared server     version 17 and all 5 extensions available
 Redis      new container                         this project has no key prefix setting
 MinIO      new bucket on the shared server       default
 Backend    shared (base branch)                  task type is UI only

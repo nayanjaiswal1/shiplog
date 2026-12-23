@@ -9,7 +9,7 @@ What you get, in namespace `shiplog-data` (Pod Security `restricted`):
 
 | Server | Address inside the cluster | Disk |
 |---|---|---|
-| Postgres 16 (`pg_stat_statements` preloaded, 400 connections) | `postgres.shiplog-data.svc:5432` | 20 Gi |
+| Postgres 17 (`pg_stat_statements` preloaded, 400 connections) | `postgres.shiplog-data.svc:5432` | 20 Gi |
 | MinIO (S3 API only, no console) | `minio.shiplog-data.svc:9000` | 20 Gi |
 
 Only the `shiplog-runner` namespace and preview namespaces (labelled
@@ -84,8 +84,8 @@ touches names of another instance, so several runners can share these servers.
 The image is pinned by release tag in `minio.yaml`. MinIO stopped publishing free community
 images in late 2025; newer releases exist only as source. Before going public, pick the image
 you want to trust (a newer release built from source, or an S3-compatible server that supports
-the MinIO admin API for users and policies) and update the tag. Postgres is pinned to a 16.x
-patch tag in `postgres.yaml`; move it to the latest 16.x when you upgrade.
+the MinIO admin API for users and policies) and update the tag. Postgres is pinned to a 17.x
+patch tag in `postgres.yaml`; move it to the latest 17.x when you upgrade. A data volume made by Postgres 16 does not start on 17: delete the PVC (previews make their data again) or run `pg_upgrade`.
 
 ## Backups
 

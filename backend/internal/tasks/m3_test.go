@@ -384,7 +384,7 @@ func TestPollValidation(t *testing.T) {
 		}
 	}
 	ok := base
-	ok.Servers = runnerapi.Servers{PostgresMajor: 16, PostgresExtensions: []string{"vector", "pg_trgm"}}
+	ok.Servers = runnerapi.Servers{PostgresMajor: 17, PostgresExtensions: []string{"vector", "pg_trgm"}}
 	ok.Leftovers = []runnerapi.Leftover{{Kind: "namespace", Name: "sl-x-1", TaskID: "0b4f5f3e-1111-4a2b-9c3d-123456789abc"}}
 	if err := validatePoll(ok); err != nil {
 		t.Fatal(err)
@@ -395,7 +395,7 @@ func TestRunnerReportsStored(t *testing.T) {
 	e := setup(t)
 	a, _ := e.runner(t, e.owner, "a")
 	e.pollWith(t, a, runnerapi.PollRequest{MaxTasks: 1, MaxMemoryMiB: 8192, TaskMemoryMiB: 4096,
-		Servers:   runnerapi.Servers{PostgresMajor: 16, PostgresExtensions: []string{"vector", "pg_trgm"}, MinIO: true},
+		Servers:   runnerapi.Servers{PostgresMajor: 17, PostgresExtensions: []string{"vector", "pg_trgm"}, MinIO: true},
 		Leftovers: []runnerapi.Leftover{{Kind: "bucket", Name: "sl-x-dead", TaskID: ""}}})
 	id := e.create(t, e.owner, e.alice, "")
 	e.pollWith(t, a, runnerapi.PollRequest{MaxTasks: 1, MaxMemoryMiB: 8192, TaskMemoryMiB: 4096})
@@ -685,12 +685,12 @@ func TestResolve(t *testing.T) {
 	if res := resolve(in); res.Config.Found || !has(res, "There is no .shiplog/preview.yml at main") || res.Settings.MemoryMiB != 1024 || res.Sources["type"] != "built_in" {
 		t.Fatalf("no config: %+v", res)
 	}
-	e.previewYML = "version: 1\nservices: {web: {run: x, port: 1, public: true}}\ndata:\n  postgres: {version: 16}\n"
+	e.previewYML = "version: 1\nservices: {web: {run: x, port: 1, public: true}}\ndata:\n  postgres: {version: 17}\n"
 	if res := resolve(in); !res.Config.Found || len(res.Config.SHA256) != 64 || res.Config.Approved || !has(res, "No runner") {
 		t.Fatalf("no runner: %+v", res)
 	}
 	a, _ := e.runner(t, e.owner, "a")
-	e.pollWith(t, a, runnerapi.PollRequest{Servers: runnerapi.Servers{PostgresMajor: 16, PostgresExtensions: []string{}}})
+	e.pollWith(t, a, runnerapi.PollRequest{Servers: runnerapi.Servers{PostgresMajor: 17, PostgresExtensions: []string{}}})
 	if res := resolve(in); len(res.Problems) != 0 || len(res.Choices) != 2 || res.Choices[1].Mode != "shared" {
 		t.Fatalf("planned: %+v", res)
 	}
@@ -699,7 +699,7 @@ func TestResolve(t *testing.T) {
 	if res := resolve(labelled); len(res.Problems) != 1 || !has(res, "No runner has all of these labels") {
 		t.Fatalf("labels nobody has, said once: %+v", res)
 	}
-	e.pollWith(t, a, runnerapi.PollRequest{Servers: runnerapi.Servers{PostgresMajor: 17}})
+	e.pollWith(t, a, runnerapi.PollRequest{Servers: runnerapi.Servers{PostgresMajor: 18}})
 	shared := in
 	shared.Settings = plan.Partial{Data: &plan.PartialData{Postgres: ptr("shared")}}
 	if res := resolve(shared); len(res.Choices) != 0 || !has(res, "cannot use the shared server") {

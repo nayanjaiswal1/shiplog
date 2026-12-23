@@ -101,7 +101,7 @@ services:
 
 data:
   postgres:
-    version: 16
+    version: 17
     extensions: [btree_gist, citext, pg_stat_statements, pg_trgm, pgcrypto]
     migrate: cd backend && go run ./cmd/server migrate
     seed: [backend/db/fixtures/dev_seed.sql]

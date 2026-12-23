@@ -42,7 +42,7 @@ type fakePG struct {
 
 func newFakePG() *fakePG { return &fakePG{ready: map[string]bool{}, tasks: map[string]bool{}} }
 
-func (f *fakePG) Check(context.Context) (int, error) { return 16, nil }
+func (f *fakePG) Check(context.Context) (int, error) { return 17, nil }
 func (f *fakePG) Extensions(context.Context) ([]string, error) {
 	return []string{"pgcrypto", "uuid-ossp"}, nil
 }
@@ -160,7 +160,7 @@ func dataRunner(t *testing.T, mod func(*config.Config)) (*Runner, *fakeAPI, *fak
 	r, api, rt := setup(t, code)
 	api.secrets = map[string]string{"KIT": secretVal}
 	pg, mn := newFakePG(), &fakeMinIO{buckets: map[string]bool{}}
-	r.opt.Postgres, r.opt.MinIO, r.pgMajor, r.pgExts, r.minioOK = pg, mn, 16, []string{"pgcrypto", "uuid-ossp"}, true
+	r.opt.Postgres, r.opt.MinIO, r.pgMajor, r.pgExts, r.minioOK = pg, mn, 17, []string{"pgcrypto", "uuid-ossp"}, true
 	r.parse = func(b []byte) (*config.Config, error) {
 		c, err := config.Parse(b)
 		if err != nil {
@@ -178,7 +178,7 @@ func withPrepare(c *config.Config) {
 }
 
 func withPostgres(c *config.Config) {
-	c.Data.Postgres = &config.Postgres{Version: 16, Migrate: "npm run migrate", SeedFiles: []string{"db/seed.sql"}}
+	c.Data.Postgres = &config.Postgres{Version: 17, Migrate: "npm run migrate", SeedFiles: []string{"db/seed.sql"}}
 }
 
 // branchTask is a task of id on ref (base branch main) at commit c.
