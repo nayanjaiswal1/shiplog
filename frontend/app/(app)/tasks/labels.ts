@@ -27,7 +27,12 @@ export function sourceLabel(source: string | undefined, names?: { template?: Tem
   return SOURCE_LABEL[s] ?? s;
 }
 
-export const AGENT_LABEL: Record<AgentProvider, string> = { claude: "Claude" };
+/** The agent's product name, where an agent is chosen. */
+export const AGENT_LABEL: Record<AgentProvider, string> = { claude: "Claude Code", codex: "Codex" };
+/** The short name in running text: "Message Codex", "Switched to Claude". */
+export const AGENT_NAME: Record<AgentProvider, string> = { claude: "Claude", codex: "Codex" };
+/** Whose API key an agent uses (Settings → Coding agents). */
+export const PROVIDER_LABEL: Record<AgentProvider, string> = { claude: "Anthropic", codex: "OpenAI" };
 
 export const SERVICE_LABEL: Record<TaskChoice["service"], string> = { postgres: "Postgres", redis: "Redis", minio: "MinIO", backend: "Backend" };
 
@@ -51,4 +56,12 @@ const gib = new Intl.NumberFormat("en", { maximumFractionDigits: 1 });
 /** 4096 → "4 GiB", 512 → "512 MiB". */
 export function formatMiB(mib: number): string {
   return mib >= 1024 ? `${gib.format(mib / 1024)} GiB` : `${mib} MiB`;
+}
+
+/** 30 → "30 min", 120 → "2 h", 90 → "1 h 30 min". */
+export function formatMinutes(min: number): string {
+  const h = Math.floor(min / 60);
+  const m = min % 60;
+  if (!h) return `${m} min`;
+  return m ? `${h} h ${m} min` : `${h} h`;
 }

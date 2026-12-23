@@ -4,6 +4,9 @@ import {
   duplicatePrefill,
   EMPTY_SETTINGS,
   hasUsableRunner,
+  IDLE_ERROR,
+  idleMinutes,
+  idleMinutesError,
   inheritedSettings,
   layerValues,
   mapFieldErrors,
@@ -277,5 +280,29 @@ describe("hasUsableRunner", () => {
     expect(hasUsableRunner({ items: [shared], install_runners: false })).toBe(false);
     expect(hasUsableRunner({ items: [shared], install_runners: true })).toBe(true);
     expect(hasUsableRunner({ items: [own, shared], install_runners: false })).toBe(true);
+  });
+});
+
+describe("idle minutes", () => {
+  it("accepts 5 to 1440 whole minutes, or empty", () => {
+    for (const ok of ["", " ", "5", "30", "1440", " 60 "]) expect(idleMinutesError(ok)).toBe("");
+    for (const bad of ["4", "0", "1441", "-5", "2.5", "1e3", "ten"]) expect(idleMinutesError(bad)).toBe(IDLE_ERROR);
+    expect(IDLE_ERROR).toBe("Use 5 to 1440 minutes.");
+  });
+
+  it("puts the error on the field and sends a changed value as a number", () => {
+    const r = settingsSchema().safeParse(form({ idle_minutes: "3" }));
+    expect(r.success).toBe(false);
+    if (!r.success) expect(r.error.issues.map((i) => i.path.join("."))).toEqual(["idle_minutes"]);
+    expect(settingsBody(form({ idle_minutes: "45" }))).toEqual({ idle_minutes: 45 });
+    expect(settingsBody(form({ idle_minutes: "45" }), form({ idle_minutes: "45" }))).toBeUndefined();
+    expect(settingsInputSchema.safeParse({ idle_minutes: 1441 }).success).toBe(false);
+    expect(settingsInputSchema.safeParse({ idle_minutes: 5 }).success).toBe(true);
+  });
+
+  it("reads a template's value and treats 0 from before milestone 6 as the default", () => {
+    expect(layerValues({ idle_minutes: 90 }).idle_minutes).toBe("90");
+    expect(idleMinutes({ idle_minutes: 0 })).toBe(30);
+    expect(idleMinutes({ idle_minutes: 120 })).toBe(120);
   });
 });

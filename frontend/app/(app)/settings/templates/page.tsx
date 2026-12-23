@@ -12,7 +12,7 @@ import { SelectField } from "@/components/select-field";
 import type { Page, ProjectSummary, RunnerPage, TaskLimitsView, TaskSettingsLayer, TaskTemplate, TaskTemplatePage } from "@/lib/types";
 import { SLUG_PATTERN } from "@/lib/validation";
 import { activeWorkspace, canManage } from "@/lib/workspace";
-import { AGENT_LABEL, DATA_LABEL, formatMiB, TYPE_LABEL } from "../../tasks/labels";
+import { AGENT_LABEL, DATA_LABEL, formatMiB, formatMinutes, TYPE_LABEL } from "../../tasks/labels";
 import { deleteTemplate } from "./actions";
 import { DefaultButton, TemplateDialog } from "./template-dialog";
 
@@ -25,6 +25,7 @@ function summary(s: TaskSettingsLayer): string {
   for (const [k, v] of Object.entries(s.data ?? {})) if (v) parts.push(`${k} ${DATA_LABEL[v].toLowerCase()}`);
   if (s.memory_mib) parts.push(`${formatMiB(s.memory_mib)} memory`);
   if (s.disk_mib) parts.push(`${formatMiB(s.disk_mib)} disk`);
+  if (s.idle_minutes) parts.push(`sleeps after ${formatMinutes(s.idle_minutes)}`);
   if (s.agent) parts.push(AGENT_LABEL[s.agent] ?? s.agent);
   if (s.model) parts.push(s.model);
   const rules = s.rules?.length ?? 0;

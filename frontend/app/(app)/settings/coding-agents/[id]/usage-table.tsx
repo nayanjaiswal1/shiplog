@@ -28,7 +28,7 @@ export function UsageTable({ id, initial }: { id: string; initial: Page<AgentKey
     return (
       <div className="card-base">
         <EmptyState icon={<BarChart3 />} title="No usage yet" action={<Button asChild variant="outline"><Link href="/tasks" className="hover:no-underline">Go to tasks</Link></Button>}>
-          Usage shows up here once a task sends Claude a message with this key.
+          Usage shows up here once a task sends its agent a message with this key.
         </EmptyState>
       </div>
     );

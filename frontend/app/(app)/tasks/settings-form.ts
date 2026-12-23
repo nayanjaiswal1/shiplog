@@ -22,9 +22,30 @@ const MAX_RULES_BYTES = 8 << 10; // bytes of all final rules together
 const MAX_PROMPT_TEXT = 4 << 10; // bytes of prompt_before and of prompt_after
 export const MAX_LABELS = 10;
 /** plan.Agents: the first is the built-in default. */
-export const AGENTS = ["claude"] as const satisfies readonly AgentProvider[];
+export const AGENTS = ["claude", "codex"] as const satisfies readonly AgentProvider[];
 /** plan.ModelRE: "" is the CLI's default. */
 const MODEL = /^[A-Za-z0-9._[\]-]{0,100}$/;
+/** runnerapi.MinIdleMinutes..MaxIdleMinutes: how long a preview goes without a visit before it sleeps. */
+export const MIN_IDLE_MINUTES = 5;
+export const MAX_IDLE_MINUTES = 1440;
+/** runnerapi.DefaultIdleMinutes: what idle_minutes 0 (a task from before milestone 6) means. */
+const DEFAULT_IDLE_MINUTES = 30;
+export const IDLE_ERROR = `Use ${MIN_IDLE_MINUTES} to ${MAX_IDLE_MINUTES} minutes.`;
+
+/** A task's idle time in minutes; 0 on a task from before milestone 6 is the default. */
+export function idleMinutes(s: { idle_minutes?: number }): number {
+  return s.idle_minutes || DEFAULT_IDLE_MINUTES;
+}
+
+/** The "Sleep after" input's problem, or "" (empty = not set here). */
+export function idleMinutesError(v: string): string {
+  const t = v.trim();
+  if (!t) return "";
+  if (!/^\d+$/.test(t)) return IDLE_ERROR;
+  const n = Number(t);
+  return n >= MIN_IDLE_MINUTES && n <= MAX_IDLE_MINUTES ? "" : IDLE_ERROR;
+}
+
 /** plan.LabelRE. */
 export const LABEL = /^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$/;
 
@@ -41,6 +62,8 @@ export interface SettingsValues {
   data: { postgres: DataChoice | ""; redis: Exclude<DataChoice, "shared"> | ""; minio: DataChoice | "" };
   memory_mib: string;
   disk_mib: string;
+  /** Minutes as text; "" = not set here. */
+  idle_minutes: string;
   env: { name: string; value: string }[];
   agent: AgentProvider | "";
   model: string;
@@ -56,6 +79,7 @@ export const EMPTY_SETTINGS: SettingsValues = {
   data: { postgres: "auto", redis: "auto", minio: "auto" },
   memory_mib: "",
   disk_mib: "",
+  idle_minutes: "",
   env: [],
   agent: AGENTS[0],
   model: "",
@@ -120,6 +144,10 @@ export function settingsSchema(instance?: Instance, inherited: readonly string[]
     data: z.object({ postgres: choice, redis: z.enum(["", "auto", "container"]), minio: choice }),
     memory_mib: mib(MIN_MEMORY_MIB, instance?.max_memory_mib, "memory"),
     disk_mib: mib(MIN_DISK_MIB, instance?.max_disk_mib, "disk"),
+    idle_minutes: z.string().superRefine((s, ctx) => {
+      const message = idleMinutesError(s);
+      if (message) ctx.addIssue({ code: "custom", message });
+    }),
     env: z
       .array(z.object({ name: z.string(), value: z.string() }))
       .max(MAX_ENV, `Use at most ${MAX_ENV} values.`)
@@ -179,6 +207,8 @@ export function settingsBody(v: SettingsValues, base: SettingsValues = EMPTY_SET
   if (memory && memory !== base.memory_mib.trim()) out.memory_mib = Number(memory);
   const disk = v.disk_mib.trim();
   if (disk && disk !== base.disk_mib.trim()) out.disk_mib = Number(disk);
+  const idle = v.idle_minutes.trim();
+  if (idle && idle !== base.idle_minutes.trim()) out.idle_minutes = Number(idle);
   const env = envRecord(v.env);
   if (Object.keys(env).length) out.env = env;
   if (v.agent && v.agent !== base.agent) out.agent = v.agent;
@@ -205,6 +235,7 @@ export function layerValues(layer: TaskSettingsLayer, base: SettingsValues = NO_
     },
     memory_mib: layer.memory_mib === undefined ? base.memory_mib : String(layer.memory_mib),
     disk_mib: layer.disk_mib === undefined ? base.disk_mib : String(layer.disk_mib),
+    idle_minutes: layer.idle_minutes === undefined ? base.idle_minutes : String(layer.idle_minutes),
     env: [...base.env, ...Object.entries(layer.env ?? {}).map(([name, value]) => ({ name, value }))],
     agent: layer.agent ?? base.agent,
     model: layer.model ?? base.model,
@@ -258,6 +289,7 @@ export function rebase(v: SettingsValues, from: SettingsValues, to: SettingsValu
     },
     memory_mib: keep(v.memory_mib, from.memory_mib, to.memory_mib),
     disk_mib: keep(v.disk_mib, from.disk_mib, to.disk_mib),
+    idle_minutes: keep(v.idle_minutes, from.idle_minutes, to.idle_minutes),
     agent: keep(v.agent, from.agent, to.agent),
     model: keep(v.model, from.model, to.model),
     prompt_before: keep(v.prompt_before, from.prompt_before, to.prompt_before),
@@ -306,6 +338,7 @@ export function duplicatePrefill(task: TaskDetail, firstMessage: string): Duplic
   if (Object.keys(data).length) layer.data = data;
   if (mine("memory_mib")) layer.memory_mib = s.memory_mib;
   if (mine("disk_mib")) layer.disk_mib = s.disk_mib;
+  if (mine("idle_minutes") && s.idle_minutes) layer.idle_minutes = s.idle_minutes;
   const env = Object.fromEntries(Object.entries(s.env ?? {}).filter(([name]) => mine(`env.${name}`)));
   if (Object.keys(env).length) layer.env = env;
   if (mine("agent")) layer.agent = s.agent;
@@ -343,6 +376,7 @@ export const START_PATHS = [
   "settings.env",
   "settings.memory_mib",
   "settings.disk_mib",
+  "settings.idle_minutes",
   "settings.agent",
   "settings.model",
   "settings.rules",
@@ -398,6 +432,7 @@ export const settingsInputSchema = z
       .optional(),
     memory_mib: z.number().int().min(MIN_MEMORY_MIB).max(16777216).optional(),
     disk_mib: z.number().int().min(MIN_DISK_MIB).max(16777216).optional(),
+    idle_minutes: z.number().int().min(MIN_IDLE_MINUTES).max(MAX_IDLE_MINUTES).optional(),
     agent: z.enum(AGENTS).optional(),
     model: z.string().regex(MODEL).optional(),
     rules: z.array(boundedText(MAX_RULE).refine((s) => s.trim() !== "")).max(MAX_RULES).optional(),

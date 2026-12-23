@@ -10,10 +10,11 @@ import { Input } from "@nayanjaiswal1/kit/ui/input";
 import { Skeleton } from "@nayanjaiswal1/kit/ui/skeleton";
 import { Textarea } from "@nayanjaiswal1/kit/ui/textarea";
 import { cn } from "@nayanjaiswal1/kit/lib/utils";
-import type { AgentKey, TaskAgent, TaskAgentEvent, TaskMessage } from "@/lib/types";
+import type { AgentKey, AgentProvider, TaskAgent, TaskAgentEvent, TaskMessage } from "@/lib/types";
 import { compactNumber, MODEL_PATTERN, promptError } from "../../settings/coding-agents/rules";
 import { sendMessage, stopAgent, taskMessages } from "../actions";
-import { busy, chatItems, chatReducer, EMPTY_CHAT, parseData, shortInput, type ChatItem } from "./chat-state";
+import { AGENT_LABEL, AGENT_NAME } from "../labels";
+import { busy, chatItems, chatReducer, EMPTY_CHAT, parseData, shortInput, switchDividers, switchNote, type ChatItem } from "./chat-state";
 
 /** The stream sends the last 10 messages on connect; older ones load on request. */
 const STREAM_MESSAGES = 10;
@@ -42,15 +43,19 @@ export function ChatPanel({
   canMessage,
   open,
   keys,
+  canSwitch,
 }: {
   taskId: string;
   agent: TaskAgent | null;
   canMessage: boolean;
   /** False once the task is deleting or closed: no new messages. */
   open: boolean;
-  /** Keys the caller may pick for this task (only loaded when they can message). */
+  /** Keys the caller may pick for this task, of every agent (only loaded when they can message). */
   keys: AgentKey[];
+  /** The task may change agent (a task, not a shared backend). */
+  canSwitch: boolean;
 }) {
+  const name = AGENT_NAME[agent?.provider ?? "claude"];
   const [chat, dispatch] = useReducer(chatReducer, EMPTY_CHAT);
   const [conn, setConn] = useState<Conn>("connecting");
   const [attempt, setAttempt] = useState(0);
@@ -69,8 +74,8 @@ export function ChatPanel({
       const e = parseData<TaskAgentEvent>(m.data);
       if (!e) return;
       dispatch({ type: "event", event: e });
-      if (e.kind === "message" && e.text) setAnnounce(`Claude: ${e.text.slice(0, 300)}`);
-      if (e.kind === "error") setAnnounce(`Claude error: ${(e.text ?? "").slice(0, 300)}`);
+      if (e.kind === "message" && e.text) setAnnounce(`Agent: ${e.text.slice(0, 300)}`);
+      if (e.kind === "error") setAnnounce(`Agent error: ${(e.text ?? "").slice(0, 300)}`);
     });
     es.addEventListener("message", (m) => {
       const msg = parseData<TaskMessage>(m.data);
@@ -106,13 +111,14 @@ export function ChatPanel({
   const working = agent?.status === "working" || busy(chat.messages);
   const loading = conn === "connecting" && chat.messages.length === 0;
   const status = agent ? AGENT_STATUS[agent.status] : null;
+  const dividers = switchDividers(chat.messages);
 
   return (
     <section aria-labelledby="chat" className="card-base flex min-w-0 flex-col">
       <div className="card-header flex-wrap gap-y-2">
         <h2 id="chat" className="flex items-center gap-2">
           <Bot aria-hidden className="size-4" />
-          Claude
+          {name}
         </h2>
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           {agent?.model ? <span className="truncate font-mono text-xs text-muted-foreground">{agent.model}</span> : null}
@@ -131,7 +137,7 @@ export function ChatPanel({
         </div>
       </div>
 
-      {agent?.status === "needs_you" ? <NeedsYou reason={agent.needs_you} /> : null}
+      {agent?.status === "needs_you" ? <NeedsYou reason={agent.needs_you} name={name} /> : null}
 
       {conn === "reconnecting" || conn === "closed" ? (
         <output className="alert-warning mx-4 mt-3 flex-wrap items-center justify-between">
@@ -165,11 +171,11 @@ export function ChatPanel({
             <Skeleton className="h-4 w-2/3" />
           </div>
         ) : chat.messages.length === 0 ? (
-          <EmptyState icon={<Bot />} title="Tell Claude what to change" className="my-auto">
+          <EmptyState icon={<Bot />} title={`Tell ${name} what to change`} className="my-auto">
             {canMessage && open
-              ? "Claude edits the code in this preview. The app reloads, so you see each change here and in the preview."
+              ? `${name} edits the code in this preview. The app reloads, so you see each change here and in the preview.`
               : open
-                ? "Only the person who started this preview, owners and admins can message Claude here."
+                ? `Only the person who started this preview, owners and admins can message ${name} here.`
                 : "No messages were sent in this preview."}
           </EmptyState>
         ) : (
@@ -188,7 +194,7 @@ export function ChatPanel({
             ) : null}
             <ol className="flex flex-col gap-5" aria-label="Messages">
               {chat.messages.map((m) => (
-                <MessageBlock key={m.id} message={m} events={chat.events[m.id] ?? []} />
+                <MessageBlock key={m.id} message={m} events={chat.events[m.id] ?? []} divider={dividers.get(m.id)} />
               ))}
             </ol>
           </>
@@ -199,17 +205,17 @@ export function ChatPanel({
         {announce}
       </p>
 
-      {canMessage && open ? <PromptBox taskId={taskId} agent={agent} keys={keys} /> : null}
+      {canMessage && open ? <PromptBox taskId={taskId} agent={agent} keys={keys} canSwitch={canSwitch} /> : null}
     </section>
   );
 }
 
-function NeedsYou({ reason }: { reason: string }) {
+function NeedsYou({ reason, name }: { reason: string; name: string }) {
   return (
     <output className="alert-warning mx-4 mt-3 flex-col">
       <span className="flex items-start gap-2">
         <CircleAlert aria-hidden className="mt-0.5 size-4 shrink-0 text-warning" />
-        <span className="min-w-0 break-words">{reason || "Claude needs a usable key."}</span>
+        <span className="min-w-0 break-words">{reason || `${name} needs a usable key.`}</span>
       </span>
       <span className="text-sm">
         Pick a key below for your next message, or <Link href="/settings/coding-agents">manage keys in Settings → Coding agents</Link>.
@@ -229,7 +235,7 @@ function StopButton({ taskId }: { taskId: string }) {
         start(async () => {
           const res = await stopAgent(taskId);
           if (res.ok) toast.success("Stopped. Files and the session stay.");
-          else toast.error(res.error ?? "Could not stop Claude.");
+          else toast.error(res.error ?? "Could not stop the agent.");
         })
       }
     >
@@ -239,11 +245,18 @@ function StopButton({ taskId }: { taskId: string }) {
   );
 }
 
-function MessageBlock({ message: m, events }: { message: TaskMessage; events: TaskAgentEvent[] }) {
+function MessageBlock({ message: m, events, divider }: { message: TaskMessage; events: TaskAgentEvent[]; divider?: string }) {
   const s = STATUS[m.status];
   const items = chatItems(events);
   return (
     <li className="flex min-w-0 flex-col gap-2">
+      {divider ? (
+        <p className="flex items-center gap-3 text-xs font-medium text-muted-foreground">
+          <span aria-hidden className="h-px flex-1 bg-border" />
+          {divider}
+          <span aria-hidden className="h-px flex-1 bg-border" />
+        </p>
+      ) : null}
       <div className="ml-6 flex min-w-0 flex-col items-end gap-1 self-end sm:ml-16">
         <p className="whitespace-pre-wrap break-words rounded-lg bg-primary px-3 py-2 text-sm text-primary-foreground">{m.body}</p>
         <span className="flex flex-wrap items-center justify-end gap-2 text-xs text-muted-foreground">
@@ -363,13 +376,22 @@ function Item({ item }: { item: ChatItem }) {
   }
 }
 
-function PromptBox({ taskId, agent, keys }: { taskId: string; agent: TaskAgent | null; keys: AgentKey[] }) {
+function PromptBox({ taskId, agent, keys: allKeys, canSwitch }: { taskId: string; agent: TaskAgent | null; keys: AgentKey[]; canSwitch: boolean }) {
   const [body, setBody] = useState("");
   const [model, setModel] = useState("");
   const [key, setKey] = useState("");
-  const [error, setError] = useState<{ field: "prompt" | "model" | "key" | "form"; text: string } | null>(null);
+  // "" = the task's current agent; another one switches it with this message (contracts m6 §3.3).
+  const [picked, setPicked] = useState<"" | AgentProvider>("");
+  const [error, setError] = useState<{ field: "prompt" | "model" | "key" | "agent" | "form"; text: string } | null>(null);
   const [pending, start] = useTransition();
-  const showKeys = agent?.status === "needs_you" || keys.length > 1;
+  const current = agent?.provider;
+  const chosen = picked || current || "claude";
+  const switching = Boolean(current) && chosen !== current;
+  // The select shows only when the caller has keys for both agents here (contracts m6 §9).
+  const showAgent = canSwitch && Boolean(current) && allKeys.some((k) => k.provider === "claude") && allKeys.some((k) => k.provider === "codex");
+  const keys = allKeys.filter((k) => k.provider === chosen);
+  const note = switchNote(current, chosen);
+  const showKeys = (agent?.status === "needs_you" && !switching) || keys.length > 1;
 
   function submit() {
     if (pending) return;
@@ -378,16 +400,18 @@ function PromptBox({ taskId, agent, keys }: { taskId: string; agent: TaskAgent |
     if (model.trim() && !MODEL_PATTERN.test(model.trim())) return setError({ field: "model", text: "A model name has letters, digits and . _ - [ ] only." });
     setError(null);
     start(async () => {
-      const res = await sendMessage(taskId, { body, model: model.trim(), key });
+      const res = await sendMessage(taskId, { body, model: model.trim(), key, agent: switching ? chosen : "" });
       if (res.ok) {
         setBody("");
         setKey("");
+        setPicked("");
         return;
       }
       const f = res.fieldErrors ?? {};
       if (f.body || f.prompt) setError({ field: "prompt", text: f.body ?? f.prompt ?? "" });
       else if (f.model) setError({ field: "model", text: f.model });
       else if (f.key) setError({ field: "key", text: f.key });
+      else if (f.agent) setError({ field: "agent", text: f.agent });
       else setError({ field: "form", text: res.error ?? "Could not send the message." });
     });
   }
@@ -402,7 +426,7 @@ function PromptBox({ taskId, agent, keys }: { taskId: string; agent: TaskAgent |
       }}
     >
       <label htmlFor={`prompt-${taskId}`} className="text-sm font-medium">
-        Message Claude
+        Message {AGENT_NAME[chosen]}
       </label>
       <Textarea
         id={`prompt-${taskId}`}
@@ -422,9 +446,35 @@ function PromptBox({ taskId, agent, keys }: { taskId: string; agent: TaskAgent |
         className="min-h-20 resize-y text-base sm:text-sm"
       />
       <p id={`prompt-${taskId}-hint`} className={cn("text-xs", error?.field === "prompt" ? "text-destructive" : "text-muted-foreground")} role={error?.field === "prompt" ? "alert" : undefined}>
-        {error?.field === "prompt" ? error.text : agent?.has_session ? "Continues the same conversation. Ctrl+Enter or ⌘+Enter sends." : "Ctrl+Enter or ⌘+Enter sends."}
+        {error?.field === "prompt" ? error.text : agent?.has_session && !switching ? "Continues the same conversation. Ctrl+Enter or ⌘+Enter sends." : "Ctrl+Enter or ⌘+Enter sends."}
       </p>
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
+        {showAgent ? (
+          <div className="flex min-w-0 flex-col gap-1.5 sm:w-40">
+            <label htmlFor={`agent-${taskId}`} className="text-xs font-medium text-muted-foreground">
+              Agent
+            </label>
+            <select
+              id={`agent-${taskId}`}
+              value={chosen}
+              onChange={(e) => {
+                const next = e.target.value as AgentProvider;
+                setPicked(next === current ? "" : next);
+                setKey("");
+                if (error?.field === "agent" || error?.field === "key") setError(null);
+              }}
+              aria-invalid={error?.field === "agent"}
+              aria-describedby={note ? `agent-${taskId}-note` : undefined}
+              className="h-11 w-full rounded-md border border-input bg-background px-3 text-sm text-foreground shadow-card aria-invalid:border-destructive lg:h-10"
+            >
+              {(["claude", "codex"] as const).map((p) => (
+                <option key={p} value={p}>
+                  {AGENT_LABEL[p]}
+                </option>
+              ))}
+            </select>
+          </div>
+        ) : null}
         <div className="flex min-w-0 flex-1 flex-col gap-1.5">
           <label htmlFor={`model-${taskId}`} className="text-xs font-medium text-muted-foreground">
             Model (optional)
@@ -434,7 +484,7 @@ function PromptBox({ taskId, agent, keys }: { taskId: string; agent: TaskAgent |
             name="model"
             value={model}
             onChange={(e) => setModel(e.target.value)}
-            placeholder={agent?.model || "Default"}
+            placeholder={(!switching && agent?.model) || "Default"}
             autoComplete="off"
             autoCapitalize="none"
             spellCheck={false}
@@ -455,7 +505,7 @@ function PromptBox({ taskId, agent, keys }: { taskId: string; agent: TaskAgent |
               aria-invalid={error?.field === "key"}
               className="h-11 w-full rounded-md border border-input bg-background px-3 text-sm text-foreground shadow-card aria-invalid:border-destructive lg:h-10"
             >
-              <option value="">{agent?.key ? `Keep ${agent.key.name}` : "Choose automatically"}</option>
+              <option value="">{agent?.key && !switching ? `Keep ${agent.key.name}` : "Choose automatically"}</option>
               {keys.map((k) => (
                 <option key={k.id} value={k.id}>
                   {k.name} …{k.last4} ({k.scope === "workspace" ? "workspace" : "yours"})
@@ -469,7 +519,12 @@ function PromptBox({ taskId, agent, keys }: { taskId: string; agent: TaskAgent |
           {pending ? "Sending…" : "Send"}
         </Button>
       </div>
-      {showKeys && keys.length === 0 ? (
+      {note ? (
+        <p id={`agent-${taskId}-note`} className="text-xs text-muted-foreground">
+          {note}
+        </p>
+      ) : null}
+      {(showKeys || switching) && keys.length === 0 ? (
         <p className="text-xs text-muted-foreground">
           No key you can use here. <Link href="/settings/coding-agents">Add one in Settings → Coding agents</Link>.
         </p>

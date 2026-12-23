@@ -10,6 +10,7 @@ import type { AgentKey, Page, ProjectSummary } from "@/lib/types";
 import { activeWorkspace, canManage } from "@/lib/workspace";
 import { deleteKey } from "./actions";
 import { KeyDialog, ReplaceDialog } from "./key-dialogs";
+import { AGENT_LABEL, PROVIDER_LABEL } from "../../tasks/labels";
 import { PauseButton } from "./pause-button";
 import { compactNumber, limitsSummary } from "./rules";
 
@@ -28,7 +29,7 @@ export default async function CodingAgentsPage() {
 
   return (
     <>
-      <PageHeader title="Coding agents" description="Claude edits the code of a running preview with an Anthropic API key from here. Usage bills the key's Anthropic account.">
+      <PageHeader title="Coding agents" description="Claude Code (with an Anthropic API key) or Codex (with an OpenAI API key) edits the code of a running preview. Usage bills the key's own account.">
         {add}
       </PageHeader>
 
@@ -40,7 +41,7 @@ export default async function CodingAgentsPage() {
             note={manage ? "Every member's tasks can use these." : `Every member's tasks can use these. Owners and admins of ${ws.name} manage them.`}
             keys={workspaceKeys}
             projects={projectOptions}
-            empty={manage ? "Add a workspace key so every member's tasks can run Claude." : "No workspace keys yet. Add your own key below, or ask an owner or admin to add one."}
+            empty={manage ? "Add a workspace key so every member's tasks can run Claude Code or Codex." : "No workspace keys yet. Add your own key below, or ask an owner or admin to add one."}
             action={manage ? <KeyDialog scope="workspace" canWorkspace projects={projectOptions} /> : null}
           />
           <KeySection
@@ -49,7 +50,7 @@ export default async function CodingAgentsPage() {
             note="Only you see these, and only your tasks use them."
             keys={personalKeys}
             projects={projectOptions}
-            empty="Add a key of your own to use when there is no workspace key, or to keep your tasks on your Anthropic account."
+            empty="Add a key of your own to use when there is no workspace key, or to keep your tasks on your own Anthropic or OpenAI account."
             action={<KeyDialog scope="personal" canWorkspace={manage} projects={projectOptions} />}
           />
         </div>
@@ -65,7 +66,7 @@ export default async function CodingAgentsPage() {
             <li>The agent gets a pass that works for one turn of one task, never the key itself.</li>
             <li>Stopping a task or pausing a key cuts it off at once, even mid-turn.</li>
             <li>Keys are stored encrypted; only their last 4 characters are shown again.</li>
-            <li>A task uses the key you pick, else your own key, else the workspace&rsquo;s.</li>
+            <li>A task uses the key you pick, else your own key, else the workspace&rsquo;s, always of its agent&rsquo;s provider.</li>
           </ul>
         </aside>
       </div>
@@ -118,6 +119,9 @@ function KeyRow({ k, projects }: { k: AgentKey; projects: { slug: string; name: 
         <p className="flex min-w-0 flex-wrap items-center gap-2">
           <span className="truncate font-medium">{k.name}</span>
           <span className="font-mono text-sm text-muted-foreground">…{k.last4}</span>
+          <span className="chip chip-muted" title={`Used by ${AGENT_LABEL[k.provider] ?? k.provider}`}>
+            {PROVIDER_LABEL[k.provider] ?? k.provider}
+          </span>
           {k.paused ? (
             <span className="chip chip-warning">
               <span aria-hidden className="size-1.5 rounded-pill bg-current" />

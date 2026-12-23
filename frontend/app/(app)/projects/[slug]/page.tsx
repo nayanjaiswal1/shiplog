@@ -78,7 +78,7 @@ export default async function ProjectPage({ params }: Params) {
           </Button>
         ) : null}
         {hasUsableRunner(runners) ? (
-          <StartPreview project={{ slug: project.slug, name: project.name }} keys={keys.data?.items ?? []} instance={limits.data?.instance} runners={runners} />
+          <StartPreview project={{ slug: project.slug, name: project.name }} keys={keys.ok ? (keys.data?.items ?? []) : undefined} instance={limits.data?.instance} runners={runners} />
         ) : (
           <span className="flex flex-col items-start gap-1">
             <Button disabled aria-describedby="no-runner-hint">

@@ -15,6 +15,7 @@ const settings = (s: Partial<TaskSettings>): TaskSettings => ({
   prompt_before: EMPTY_SETTINGS.prompt_before,
   prompt_after: "",
   labels: [],
+  idle_minutes: 30,
   ...s,
 });
 
