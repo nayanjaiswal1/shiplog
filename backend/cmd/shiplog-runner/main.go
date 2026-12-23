@@ -22,6 +22,7 @@ import (
 	"github.com/nayanjaiswal1/kit/envconf"
 	"k8s.io/apimachinery/pkg/util/validation"
 
+	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/data"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/proxy"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/runner"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/runnerapi"
@@ -39,7 +40,14 @@ type settings struct {
 	proxyAddr, codeAddr, healthAddr string
 	codePort                        int
 	kubeconfig                      string
+	defaultImage                    string
+	postgresURL                     string
+	minioURL, minioKey, minioSecret string
+	dataNamespace                   string
 }
+
+// defaultImage is the toolchain image for configs without an image.
+const defaultImage = "ghcr.io/nayanjaiswal1/shiplog-toolchain:main"
 
 func load() (settings, error) {
 	var e envconf.Reader
@@ -53,11 +61,47 @@ func load() (settings, error) {
 		taskMemoryMiB: e.Int("SHIPLOG_TASK_MEMORY_MIB", 4096),
 		taskCPUMilli:  e.Int("SHIPLOG_TASK_CPU_MILLI", 4000),
 		dataDir:       e.String("SHIPLOG_DATA_DIR", "/var/lib/shiplog-runner"),
-		codeCacheMiB:  e.Int("SHIPLOG_CODE_CACHE_MIB", 3072),
+		codeCacheMiB:  e.Int("SHIPLOG_CODE_CACHE_MIB", 6144),
 		proxyAddr:     e.String("SHIPLOG_PROXY_ADDR", ":8080"),
 		codeAddr:      e.String("SHIPLOG_CODE_ADDR", ":8081"),
 		healthAddr:    e.String("SHIPLOG_HEALTH_ADDR", ":8082"),
 		kubeconfig:    e.String("KUBECONFIG", ""),
+		defaultImage:  e.String("SHIPLOG_DEFAULT_IMAGE", defaultImage),
+		postgresURL:   e.String("SHIPLOG_POSTGRES_ADMIN_URL", ""),
+		minioURL:      e.String("SHIPLOG_MINIO_URL", ""),
+		minioKey:      e.String("SHIPLOG_MINIO_ACCESS_KEY", ""),
+		minioSecret:   e.String("SHIPLOG_MINIO_SECRET_KEY", ""),
+		dataNamespace: "shiplog-data",
+	}
+	// Set but empty turns the data egress rule off.
+	if v, ok := os.LookupEnv("SHIPLOG_DATA_NAMESPACE"); ok {
+		s.dataNamespace = strings.TrimSpace(v)
+	}
+	if s.dataNamespace != "" && len(validation.IsDNS1123Label(s.dataNamespace)) > 0 {
+		e.Fail("SHIPLOG_DATA_NAMESPACE: %q is not a DNS label", s.dataNamespace)
+	}
+	if !imageRef(s.defaultImage) {
+		e.Fail("SHIPLOG_DEFAULT_IMAGE: %q is not an image reference, such as %s", s.defaultImage, defaultImage)
+	}
+	if s.postgresURL != "" {
+		u, err := url.Parse(s.postgresURL)
+		if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") || u.Hostname() == "" || u.User == nil {
+			// The URL holds a password: never echo it.
+			e.Fail("SHIPLOG_POSTGRES_ADMIN_URL: want postgres://user:password@host:port/postgres")
+		}
+	}
+	switch {
+	case s.minioURL != "":
+		u, err := url.Parse(s.minioURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.Port() == "" ||
+			strings.Trim(u.Path, "/") != "" || u.User != nil || u.RawQuery != "" {
+			e.Fail("SHIPLOG_MINIO_URL: want http(s)://host:port, got %q", s.minioURL)
+		}
+		if s.minioKey == "" || s.minioSecret == "" {
+			e.Fail("SHIPLOG_MINIO_ACCESS_KEY and SHIPLOG_MINIO_SECRET_KEY are required with SHIPLOG_MINIO_URL")
+		}
+	case s.minioKey != "" || s.minioSecret != "":
+		e.Fail("SHIPLOG_MINIO_ACCESS_KEY and SHIPLOG_MINIO_SECRET_KEY need SHIPLOG_MINIO_URL")
 	}
 	if s.apiURL != "" && !httpURL(s.apiURL) {
 		e.Fail("SHIPLOG_URL: want an http(s) URL, got %q", s.apiURL)
@@ -81,8 +125,8 @@ func load() (settings, error) {
 	if s.taskMemoryMiB < 256 {
 		e.Fail("SHIPLOG_TASK_MEMORY_MIB: want at least 256, got %d", s.taskMemoryMiB)
 	}
-	if minCache := 2 * runner.MaxCode >> 20; s.codeCacheMiB < minCache {
-		e.Fail("SHIPLOG_CODE_CACHE_MIB: want at least %d (two archives), got %d", minCache, s.codeCacheMiB)
+	if minCache := (2*runner.MaxCode + runner.MaxPrepared) >> 20; s.codeCacheMiB < minCache {
+		e.Fail("SHIPLOG_CODE_CACHE_MIB: want at least %d (two code archives and one prepared archive), got %d", minCache, s.codeCacheMiB)
 	}
 	if s.taskCPUMilli < 100 {
 		e.Fail("SHIPLOG_TASK_CPU_MILLI: want at least 100, got %d", s.taskCPUMilli)
@@ -94,6 +138,12 @@ func load() (settings, error) {
 	}
 	s.codePort, _ = port(s.codeAddr)
 	return s, e.Err()
+}
+
+// imageRef is a loose check of an image reference: the cluster refuses a
+// wrong one at pull time, this catches typos such as spaces at start.
+func imageRef(v string) bool {
+	return v != "" && len(v) <= 255 && !strings.ContainsAny(v, " \t\r\n\"'$") && !strings.HasPrefix(v, "-")
 }
 
 func httpURL(raw string) bool {
@@ -133,6 +183,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	pg, mn, err := dataServers(ctx, s)
+	if err != nil {
+		return err
+	}
 	routes := proxy.NewTable()
 	r, err := runner.New(runner.Options{
 		API:           runner.NewClient(s.apiURL, s.token),
@@ -146,6 +200,9 @@ func run() error {
 		DataDir:       s.dataDir,
 		CodeCacheMiB:  s.codeCacheMiB,
 		CodeBase:      fmt.Sprintf("http://%s.%s.svc:%d", s.service, s.namespace, s.codePort),
+		DefaultImage:  s.defaultImage,
+		Postgres:      pg,
+		MinIO:         mn,
 	})
 	if err != nil {
 		return err
@@ -166,7 +223,8 @@ func run() error {
 			}
 		}()
 	}
-	slog.Info("shiplog-runner starting", "version", version, "api", s.apiURL, "proxy", s.proxyAddr, "code", s.codeAddr, "health", s.healthAddr, "max_tasks", s.maxTasks)
+	slog.Info("shiplog-runner starting", "version", version, "api", s.apiURL, "proxy", s.proxyAddr, "code", s.codeAddr, "health", s.healthAddr,
+		"max_tasks", s.maxTasks, "default_image", s.defaultImage, "postgres", pg != nil, "minio", mn != nil, "data_namespace", s.dataNamespace)
 
 	rctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -193,4 +251,33 @@ func run() error {
 		_ = srv.Shutdown(shutdown)
 	}
 	return err
+}
+
+// dataServers connects to the shared Postgres and MinIO that are set; a
+// nil one is not configured. Their checks run in the runner, after the
+// isolation check.
+func dataServers(ctx context.Context, s settings) (data.Postgres, data.MinIO, error) {
+	var (
+		pg data.Postgres
+		mn data.MinIO
+	)
+	if s.postgresURL != "" {
+		p, err := data.NewPostgres(ctx, s.postgresURL)
+		if err != nil {
+			return nil, nil, fmt.Errorf("shared Postgres: %w", err)
+		}
+		pg = p
+	}
+	if s.minioURL != "" {
+		u, err := url.Parse(s.minioURL)
+		if err != nil {
+			return nil, nil, fmt.Errorf("SHIPLOG_MINIO_URL: %w", err)
+		}
+		m, err := data.NewMinIO(u.Host, s.minioKey, s.minioSecret, u.Scheme == "https")
+		if err != nil {
+			return nil, nil, fmt.Errorf("shared MinIO: %w", err)
+		}
+		mn = m
+	}
+	return pg, mn, nil
 }
