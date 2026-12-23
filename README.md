@@ -38,7 +38,7 @@ To host it (images, Kubernetes manifests, GitHub OAuth/App setup, every env var)
 
 - **Local:** with `SHIPLOG_DEV=1`, no OAuth app configured and the API bound to localhost, the login page offers "Sign in with local gh CLI" (uses `gh auth token`).
 - **GitHub OAuth:** create an OAuth app at GitHub → Settings → Developer settings → OAuth Apps with callback URL `http://localhost:3000/api/auth/github/callback`, then set `SHIPLOG_GITHUB_CLIENT_ID` and `SHIPLOG_GITHUB_CLIENT_SECRET` in `backend/.env`. shiplog asks for the `repo`, `read:user` and `read:org` scopes. Configuring OAuth turns the local login off.
-- **GitHub App (optional, for teams):** register an app, then set `SHIPLOG_GITHUB_APP_ID`, `_SLUG`, `_PRIVATE_KEY` and `_WEBHOOK_SECRET` (see `.env.example` for the Setup URL, webhook and permissions). Installing it on an org creates a team workspace that syncs with installation tokens; members see only the projects whose repos they can read on GitHub.
+- **GitHub App (optional, for teams):** register an app, then set `SHIPLOG_GITHUB_APP_ID`, `_SLUG`, `_PRIVATE_KEY` and `_WEBHOOK_SECRET` (see `.env.example` for the Setup URL and webhook, and [docs/hosting.md](docs/hosting.md#2-github-app-optional-team-workspaces-and-live-updates) for the permissions: tasks need Contents and Pull requests with write access). Installing it on an org creates a team workspace that syncs with installation tokens; members see only the projects whose repos they can read on GitHub.
 
 ### Projects
 
@@ -59,3 +59,7 @@ Tools: `list_projects`, `compare_releases`, `get_change`, `feature_status`, `fin
 - `backend/pkg/` generic packages (sessions, OAuth, DB + migrations, HTTP helpers, MCP transport). No shiplog imports.
 - `backend/internal/` shiplog: config, GitHub client, sync, classify/link/compare, MCP tools, API.
 - `frontend/shared/` reusable UI, API client and auth shell. No shiplog imports.
+
+## Licence
+
+[Apache-2.0](LICENSE). The repo is private until the [open-source checklist](docs/open-source.md) is done.

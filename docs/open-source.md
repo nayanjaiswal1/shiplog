@@ -4,11 +4,11 @@ The repo stays private until every "must" is done. Building can continue meanwhi
 
 ## Must, before going public
 
-- [ ] **Decide what happens to `kit`.** shiplog and MindForge both depend on it, and it is private, so nobody else can build shiplog. Recommended: **make `kit` public** under the same licence. shiplog uses it throughout the backend and the UI, so copying it in would leave two versions to maintain.
+- [ ] **Decide what happens to `kit`.** shiplog and MindForge both depend on it, and it is private, so nobody else can build shiplog. Recommended: **make `kit` public** under the same licence. shiplog uses it throughout the backend and the UI, so copying it in would leave two versions to maintain. For now (owner decision of 2026-12-23) kit stays private: CI reads it with the `KIT_DEPLOY_KEY` deploy key, and MindForge previews with the `KIT_READ_TOKEN` project secret ([config.md](tasks/config.md#private-packages-kit_read_token)). Going public still needs this decided.
 - [ ] **Remove MindForge data.** `backend/internal/core/testdata/lms.json` and `lms-CHANGELOG.md` hold real PR titles and file paths from the MindForge repo, and stay in git history after deletion. Replace them with made-up data. Check `docs/screenshots` too.
 - [ ] **Decide about history.** Publishing the current repo publishes all old commits and branches. Recommended: publish a fresh repo with a clean first commit and keep the old one private.
 - [ ] **Secret scan** of exactly what will be published, for shiplog and `kit`. First scan, 2026-12-21, gitleaks over all branches: 6 matches in shiplog and 2 in `kit`, all in `secrets_test.go` (test keys). Confirm those keys were never used anywhere, then add them to an allowlist. Run the scan in CI.
-- [ ] **Licence.** Recommended: Apache-2.0. Check that dependencies allow it.
+- [ ] **Licence.** Apache-2.0, decided on 2026-12-23; [`LICENSE`](../LICENSE) holds the full text. No header in each file: the Apache licence does not require one. Still to do: check that dependencies allow it, and give `kit` a licence if it goes public.
 - [ ] **Two ways to install**: Kubernetes files for web, API, runner and Postgres, and one command with Docker Compose for people without a cluster. Today only Kubernetes files without the runner exist.
 - [ ] **Sign-in for self-hosters** without the maintainer's GitHub App: a guided way to create their own.
 - [ ] **Public images** on GHCR, or build locally by default.
@@ -38,10 +38,10 @@ The goal. **None of this works yet.**
 
 Their code, keys and data stay on their machine, apart from what goes to GitHub and to the AI provider they chose. They never need the maintainer's server.
 
-Blocking this today: `kit` is private, there is no licence, no one-command install and no guided GitHub setup, and the tasks feature is not built.
+Blocking this today: `kit` is private, there is no one-command install and no guided GitHub setup, and the tasks feature is not built.
 
 ## Decisions for the owner
 
-1. Make `kit` public, or copy it into shiplog?
+1. Make `kit` public, or copy it into shiplog? (Private for now, 2026-12-23.)
 2. Fresh public history, or publish the existing one?
-3. Apache-2.0?
+3. ~~Apache-2.0?~~ Yes, decided on 2026-12-23.

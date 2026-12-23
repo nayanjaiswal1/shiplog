@@ -9,7 +9,7 @@ prepare:
     - go install github.com/air-verse/air@v1.61.7
     - (cd frontend && bun install --frozen-lockfile)
   watch: [backend/go.sum, frontend/bun.lock]
-  secrets: [KIT_READ_TOKEN]           # private kit packages; not needed once kit is public
+  secrets: [KIT_READ_TOKEN]           # kit is private; see "Private packages" in docs/tasks/config.md
 
 services:
   backend:

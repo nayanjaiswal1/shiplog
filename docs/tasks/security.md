@@ -33,16 +33,18 @@ An AI agent runs commands that nobody checked first, on code that may contain hi
 | Escape to the host | Non-root, no capabilities, no new privileges, default seccomp, no Docker socket, no Kubernetes token, no host folders | Test lists the container's settings |
 | The runner damages other apps in the cluster | A narrow role, plus an admission policy that limits it to its own namespaces | Test tries to change another namespace |
 | Reaching the local network, other apps or cloud metadata | Outgoing rules; the preview does not start without them | Test connects from inside |
-| Stealing a GitHub token | It is never in a task container. Work leaves as a bundle; a clean container pushes it. | Test searches environment, files and process list |
-| Tricking git into running a program with the token | The token is never used with the agent's `.git` folder | Test with a hostile hook and config |
-| Pushing to another branch or repo | Short-lived token for one repo; branch name checked; no force. Branch protection on GitHub is still advised, because GitHub tokens cannot be limited to one branch. | Test |
-| Changing CI to steal repo secrets | No permission to change workflow files | GitHub refuses it |
+| Stealing a GitHub token | It is never in a task container. Work leaves as a git bundle made without a token; a clean throwaway Job with no code and no code volume pushes it. The push token is only in that Job's Secret, never logged, in an event or on disk. | Runner test: the push Job has no code and the token only in its Secret. Cluster test searches environment, files and process list |
+| Tricking git into running a program with the token | The token is never used with the agent's `.git` folder. The push Job fetches the bundle into a fresh repo, with no hooks, `GIT_CONFIG_NOSYSTEM=1` and a fresh `HOME`. | Push script test with a hostile hook and `core.fsmonitor`; cluster test with a hostile hook |
+| A forged history in the bundle | The bundle's root must be `shiplog-base`. Only its first-parent commits are replayed, as diffs, onto the base commit fetched from GitHub. | Push script test |
+| Someone else fetches the bundle | Served only at a URL with a secret derived for that push; deleted when the push ends | Runner test |
+| Pushing to another branch or repo | Token for one repo, Contents write only, at most one hour, revoked at the end. Branch name checked; no force: a branch that moved on GitHub is rejected. Branch protection on GitHub is still advised, because GitHub tokens cannot be limited to one branch. | gitprovider test: the token request names one repo and one permission. Push script test: a moved branch is rejected |
+| Changing CI to steal repo secrets | No permission to change workflow files | GitHub refuses it; the push fails and names the files |
 | Stealing a model key | The key stays in the runner's gateway, which adds it to requests | Test, as above |
 | Misusing the gateway | Each task has its own gateway password, valid while it runs, for the model address only, with a request limit | Test |
 | Reading other tasks' data | Own login, database, bucket, Redis, network | Test uses one task's login on another |
 | Filling memory, CPU, processes, disk | Limits; tasks wait when there is no room | Test |
 | Changed config runs new commands | Approval tied to the file's hash | Test |
-| Fork PR | Approval for each commit, no secrets, separate cache | Test |
+| Fork PR | An owner or admin approves each new commit; no project secrets (the runner's secrets route answers 409); separate cache (`pull/<n>` never shares the base branch's prepared result) | DB test: the claim waits for approval and secrets answer 409 |
 | Poisoned cache reaches other tasks | Project images are built only from the approved base branch. A task's writes to the cache stay in that task. | Test |
 | Preview page attacks the dashboard | Other host name, shiplog cookies removed, existing CSRF check on every change | Test |
 | Public preview found | Sign-in in front; random letters in the name | Test |
@@ -112,7 +114,9 @@ Rules for the CLI login:
 | Secret | Created | Removed |
 |---|---|---|
 | Clone token | for each fetch | expires within an hour |
-| Push token | for each push | revoked after the push |
+| Push token | by the API for each push: one repo, Contents write, at most one hour; only in the push Job's Secret | revoked when the push ends; the Job and its Secret are deleted |
+| PR token | by the API for PR calls: one repo, Pull requests only; kept in the API's memory | unused 5 minutes before it expires |
+| Workspace bundle | for each push, in the runner's cache (no token in it) | deleted when the push ends |
 | Private package token | entered by an admin | used only during `prepare`, never in an image layer |
 | Project secrets | entered by an admin | until removed; given only to services that name them |
 | Task database, bucket and random values | with the task | with the task |

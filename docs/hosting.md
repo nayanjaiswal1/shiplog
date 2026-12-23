@@ -12,7 +12,7 @@ One origin serves everything: the web app at `/`, the API at `/api`, MCP at `/mc
 | Chrome | `chromedp/headless-shell` | Browser for AI test runs; a NetworkPolicy lets only the API reach it and it only reaches the public internet. |
 | Postgres 17 | yours | Managed or in-cluster; the k3s overlay runs one with nightly dumps. |
 
-CI pushes both images on every merge to `main` as `:main` and `:sha-<commit>`. Both run as non-root on a read-only root filesystem. The packages are private: give the cluster a pull secret (below) or make them public in the package settings.
+CI pushes both images on every merge to `main` as `:main` and `:sha-<short>`, where `<short>` is the first 7 characters of the commit. The runner's images (`shiplog-runner`, `shiplog-toolchain`, `shiplog-agent`, [deploy/runner](../deploy/runner/README.md)) get the same two tags. Both run as non-root on a read-only root filesystem. The packages are private: give the cluster a pull secret (below) or make them public in the package settings.
 
 Probes: `/livez` (process up) and `/readyz` (database reachable, not draining) on the API and the worker. On SIGTERM the API fails `/readyz` for 5 s, then finishes in-flight requests for up to 20 s. Logs are JSON lines on stderr (text with `SHIPLOG_DEV=1`), one `http` line per request with status, duration, client IP and request ID.
 
@@ -31,9 +31,25 @@ GitHub, Settings, Developer settings, GitHub Apps, New:
 
 - Setup URL: `https://<domain>/github/setup`, tick "Redirect on update"
 - Webhook URL: `https://<domain>/api/github/webhook`, a random secret (`openssl rand -hex 32`)
-- Permissions, read-only: Contents, Issues, Pull requests, Actions, Checks, Metadata
+- Permissions, read and write: Contents, Pull requests (tasks push branches and open PRs)
+- Permissions, read-only: Issues, Actions, Checks, Metadata
 - Events: Pull request, Push, Create, Delete, Release, Issues, Workflow run, Check suite, Member, Repository
 - Generate a private key (.pem)
+
+### Write access for tasks (milestone 5)
+
+Tasks push their work as a branch and open a PR, so the App needs **Contents: write** and **Pull requests: write**. An App made before milestone 5 has them read-only: change them in the App's settings, Permissions and events. GitHub then asks every installation to accept the new permissions. Until it is accepted, pushing and opening PRs fail with:
+
+> The shiplog GitHub App needs write access to Contents and Pull requests. An owner of the GitHub account must approve the new permissions in GitHub → Settings → Applications → shiplog.
+
+Everything else keeps working meanwhile. Without the App, tasks cannot push at all: a user's own sign-in token is never handed out.
+
+- Each push uses its own token for that one repo with Contents write only, valid at most one hour and revoked when the push ends. PR calls use a separate token with Pull requests only.
+- shiplog never force-pushes, merges, approves or closes a PR. Branch protection on GitHub is still advised, because a token cannot be limited to one branch.
+- GitHub refuses changes to `.github/workflows` from Apps without the Workflows permission. shiplog does not ask for it, so such a push fails and says which files.
+- No Deployments permission yet: the preview link is in a PR comment, not a GitHub deployment.
+
+PR previews use the **Pull request** event, already in the list above: actions `opened`, `reopened`, `synchronize`, `closed`, `labeled`, `unlabeled`, `edited`, `ready_for_review` and `converted_to_draft`. An install without a public address gets no webhooks. For it the API checks open PRs every `SHIPLOG_PR_CHECK_INTERVAL` (default `1m`) with conditional requests, which do not count against GitHub's rate limit when nothing changed.
 
 ## 3. Secrets
 
@@ -69,6 +85,7 @@ Leave out the four `SHIPLOG_GITHUB_APP_*` keys to run without the App (they are 
 | `SHIPLOG_GITHUB_APP_ID`, `_SLUG`, `_PRIVATE_KEY`, `_WEBHOOK_SECRET` | Secret | optional, all four together |
 | `SHIPLOG_SYNC_WORKERS`, `SHIPLOG_AGENT_WORKER` | Deployment | `0`/`0` on the API, `4`/`1` on the worker |
 | `SHIPLOG_BROWSER_URL` | API | `ws://chrome:9222` for AI test runs |
+| `SHIPLOG_PR_CHECK_INTERVAL` | API | How often to check open PRs for PR previews; default `1m`, at least `30s`, `0` turns it off |
 | `BACKEND_URL` | web | `http://backend:8080` (also baked into the image's rewrites) |
 
 The rest (agent model, limits, reconcile interval) are in [`.env.example`](../.env.example). The server checks the whole environment at start and exits listing every problem.
@@ -90,8 +107,8 @@ patches:
       - { op: replace, path: /spec/tls/0/hosts/0, value: <domain> }
       - { op: replace, path: /spec/rules/0/host, value: <domain> }
 images: # pin a commit; :main moves
-  - { name: ghcr.io/nayanjaiswal1/shiplog-backend, newTag: sha-<commit> }
-  - { name: ghcr.io/nayanjaiswal1/shiplog-frontend, newTag: sha-<commit> }
+  - { name: ghcr.io/nayanjaiswal1/shiplog-backend, newTag: sha-<short> }
+  - { name: ghcr.io/nayanjaiswal1/shiplog-frontend, newTag: sha-<short> }
 EOF
 kubectl apply -k .
 ```

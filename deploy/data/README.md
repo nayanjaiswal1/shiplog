@@ -81,11 +81,23 @@ touches names of another instance, so several runners can share these servers.
 
 ## MinIO image
 
-The image is pinned by release tag in `minio.yaml`. MinIO stopped publishing free community
-images in late 2025; newer releases exist only as source. Before going public, pick the image
-you want to trust (a newer release built from source, or an S3-compatible server that supports
-the MinIO admin API for users and policies) and update the tag. Postgres is pinned to a 17.x
-patch tag in `postgres.yaml`; move it to the latest 17.x when you upgrade. A data volume made by Postgres 16 does not start on 17: delete the PVC (previews make their data again) or run `pg_upgrade`.
+The image is pinned by release tag in `minio.yaml` (owner decision of 2026-12-23). It is the
+last free community image: MinIO stopped publishing images in late 2025, and newer releases
+exist only as source. So this image gets no more security fixes.
+
+That is acceptable because MinIO is never reachable from outside the cluster. Its Service is
+`ClusterIP`, there is no Ingress, the console is off (`MINIO_BROWSER=off`), and
+`networkpolicy.yaml` lets in only the `shiplog-runner` namespace and preview namespaces, on
+port 9000. Keep it that way: do not expose MinIO with an Ingress, a `NodePort` or a
+`LoadBalancer`.
+
+To move off it, use an image built from MinIO source, or another S3 server that also supports
+the MinIO admin API for users and policies (the runner makes one login and one policy per
+task with it). Change the tag in `minio.yaml` and run the MinIO cluster test.
+
+Postgres is pinned to a 17.x patch tag in `postgres.yaml`; move it to the latest 17.x when you
+upgrade. A data volume made by Postgres 16 does not start on 17: delete the PVC (previews make
+their data again) or run `pg_upgrade`.
 
 ## Backups
 
