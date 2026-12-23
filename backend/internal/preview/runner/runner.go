@@ -385,11 +385,44 @@ func (r *Runner) pollRequest(maxTasks int, since int64) runnerapi.PollRequest {
 	r.mu.Lock()
 	req.Leftovers = slices.Clone(r.leftovers)
 	req.Cache = r.cacheReport()
+	req.Checks = r.checks()
 	r.mu.Unlock()
 	if req.Leftovers == nil {
 		req.Leftovers = []runnerapi.Leftover{}
 	}
 	return req
+}
+
+// checks is the first-run checks the API shows (contract m7 §5); under mu.
+func (r *Runner) checks() runnerapi.Checks {
+	c := runnerapi.Checks{
+		Isolation: checkResult(r.checked, r.isolation),
+		Data:      runnerapi.CheckResult{Status: runnerapi.CheckSkipped},
+	}
+	if r.opt.Postgres != nil || r.opt.MinIO != nil {
+		c.Data = checkResult(r.checked, r.dataErr)
+	}
+	return c
+}
+
+// checkResult is pending before the check ran, then ok or failed with the
+// error as valid UTF-8 without NUL, cut to MaxCheckDetail bytes on a
+// character boundary.
+func checkResult(ran bool, err error) runnerapi.CheckResult {
+	switch {
+	case !ran:
+		return runnerapi.CheckResult{Status: runnerapi.CheckPending}
+	case err == nil:
+		return runnerapi.CheckResult{Status: runnerapi.CheckOK}
+	}
+	d := strings.ReplaceAll(strings.ToValidUTF8(err.Error(), ""), "\x00", "")
+	if n := runnerapi.MaxCheckDetail; len(d) > n {
+		for n > 0 && !utf8.RuneStart(d[n]) {
+			n--
+		}
+		d = d[:n]
+	}
+	return runnerapi.CheckResult{Status: runnerapi.CheckFailed, Detail: d}
 }
 
 func (r *Runner) checkIsolation(ctx context.Context, rt runtime.Runtime) error {

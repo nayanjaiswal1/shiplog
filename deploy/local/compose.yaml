@@ -1,0 +1,114 @@
+# shiplog on one machine: Postgres, the API, the worker, the web app and k3s (the runner's
+# cluster) in Docker. Run deploy/local/install.sh, not this file directly: it writes .env (the
+# secrets, mode 600), the images and the runner inside k3s. docs/install.md explains it all.
+# Everything listens on 127.0.0.1 only. Nothing secret is in this file: secrets come from .env.
+# ponytail: no shared data servers (deploy/data) and no AI test browser (chrome): task data runs
+# as containers inside each task. Add deploy/data when previews need the shared Postgres's
+# template copies, and chrome when AI test runs are wanted locally.
+name: shiplog
+
+x-backend: &backend
+  image: ${SHIPLOG_IMAGE_PREFIX:-ghcr.io/nayanjaiswal1/shiplog}-backend:${SHIPLOG_VERSION:-main}
+  restart: unless-stopped
+  depends_on:
+    postgres: { condition: service_healthy }
+  read_only: true
+  tmpfs: [/tmp]
+  # The image is Debian based: bash's /dev/tcp asks /readyz without curl.
+  healthcheck:
+    test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /readyz HTTP/1.0\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q ' 200 '"]
+    interval: 5s
+    timeout: 5s
+    retries: 60
+  environment: &backend-env
+    SHIPLOG_DATABASE_URL: postgres://shiplog:${POSTGRES_PASSWORD}@postgres:5432/shiplog?sslmode=disable
+    SHIPLOG_JWT_SECRET: ${SHIPLOG_JWT_SECRET}
+    SHIPLOG_COOKIE_SECRET: ${SHIPLOG_COOKIE_SECRET}
+    SHIPLOG_ENCRYPTION_KEY: ${SHIPLOG_ENCRYPTION_KEY}
+    SHIPLOG_SETUP_TOKEN: ${SHIPLOG_SETUP_TOKEN}
+    SHIPLOG_ADDR: 0.0.0.0:8080
+    SHIPLOG_PUBLIC_URL: http://localhost:${SHIPLOG_PORT:-3000}
+    SHIPLOG_TRUSTED_PROXIES: ${SHIPLOG_SUBNET:-172.30.77.0/24}
+
+services:
+  postgres:
+    image: postgres:17.7-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: shiplog
+      POSTGRES_DB: shiplog
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes: [pg:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "shiplog", "-d", "shiplog"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # Named backend: the web image's /api rewrites are built for http://backend:8080. Its fixed
+  # address is what the runner pod calls (pods cannot resolve compose names).
+  backend:
+    <<: *backend
+    command: [serve]
+    environment:
+      <<: *backend-env
+      SHIPLOG_SYNC_WORKERS: "0"
+      SHIPLOG_AGENT_WORKER: "0"
+    networks:
+      default: { ipv4_address: "${SHIPLOG_API_IP:-172.30.77.10}" }
+
+  worker:
+    <<: *backend
+    command: [worker]
+    environment:
+      <<: *backend-env
+      SHIPLOG_SYNC_WORKERS: "2"
+      SHIPLOG_AGENT_WORKER: "1"
+
+  web:
+    image: ${SHIPLOG_IMAGE_PREFIX:-ghcr.io/nayanjaiswal1/shiplog}-frontend:${SHIPLOG_VERSION:-main}
+    restart: unless-stopped
+    depends_on:
+      backend: { condition: service_healthy }
+    environment:
+      SHIPLOG_PUBLIC_URL: http://localhost:${SHIPLOG_PORT:-3000}
+    ports: ["127.0.0.1:${SHIPLOG_PORT:-3000}:3000"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/setup').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+
+  # The runner's cluster. Privileged, like every Kubernetes-in-Docker (docs/install.md says what
+  # that means). Removing its volume removes every task namespace with it.
+  k3s:
+    image: rancher/k3s:v1.34.13-k3s1
+    restart: unless-stopped
+    privileged: true
+    command: [server, --disable=traefik, --disable=metrics-server, --disable=servicelb]
+    tmpfs: [/run, /var/run]
+    ulimits:
+      nproc: 65535
+      nofile: { soft: 65535, hard: 65535 }
+    volumes:
+      - k3s:/var/lib/rancher/k3s
+      # The runner's install files; install.sh applies them with the kubectl inside k3s.
+      - ../../deploy:/shiplog/deploy:ro
+    ports:
+      - "127.0.0.1:${SHIPLOG_PREVIEW_PORT:-8090}:30080" # preview links (NodePort of the runner)
+      - "127.0.0.1:${SHIPLOG_KUBE_PORT:-6443}:6443" # the Kubernetes API (deploy/local/kubeconfig)
+    healthcheck:
+      test: ["CMD", "kubectl", "get", "--raw", "/readyz"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${SHIPLOG_SUBNET:-172.30.77.0/24}
+
+volumes:
+  pg:
+  k3s:
