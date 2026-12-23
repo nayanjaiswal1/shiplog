@@ -10,9 +10,9 @@ Built against [contracts.md](contracts.md). A box is ticked only after its check
 - [x] 0.5 `go build ./...`, `go vet ./...` and `go vet -tags=cluster ./...` pass
 
 ## 1. gitprovider (`internal/gitprovider/ghprovider`, `gitprovidertest/run.go`, `internal/github`)
-- [ ] 1.1 `github.App.ScopedToken` with its test
-- [ ] 1.2 `ghprovider.New`, `NewFactory`: push token, open PR (idempotent), get PR, list open PRs with ETag, upsert comment
-- [ ] 1.3 `gitprovidertest.Run`, passing on `Fake` and on `ghprovider` against an httptest GitHub
+- [x] 1.1 `github.App.ScopedToken` with its test
+- [x] 1.2 `ghprovider.New`, `NewFactory`: push token, open PR (idempotent), get PR, list open PRs with ETag, upsert comment
+- [x] 1.3 `gitprovidertest.Run`, passing on `Fake` and on `ghprovider` against an httptest GitHub
 
 ## 2. API (`internal/tasks`, `internal/ghsync`, `cmd/shiplog`, `internal/config`, `internal/workspaces`)
 - [ ] 2.1 Push and PR routes, draft, changes, delete guard, Detail and Summary fields
