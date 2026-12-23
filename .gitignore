@@ -4,6 +4,9 @@
 !.env.example
 backend/.env
 frontend/.env*.local
+# Local install (deploy/local/install.sh): admin access to its k3s
+deploy/local/kubeconfig
+deploy/local/.kubeconfig.*
 
 # Go
 backend/bin/

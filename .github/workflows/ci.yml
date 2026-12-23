@@ -120,6 +120,77 @@ jobs:
           kubectl get pods -A -o wide
           kubectl get events -A --sort-by=.lastTimestamp | tail -100
 
+  # The one-command local install (deploy/local, docs/install.md) end to end: images built
+  # from this commit, setup mode, the runner's isolation check from inside k3s, the admission
+  # policy, a second run changing nothing, and an uninstall leaving nothing behind.
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      COMPOSE: docker compose -f deploy/local/compose.yaml
+      KUBECONFIG: deploy/local/kubeconfig
+    steps:
+      - uses: actions/checkout@v4
+      # Private shared kit (github.com/nayanjaiswal1/kit): its read-only key builds the images.
+      - id: kit
+        uses: nayanjaiswal1/kit/.github/actions/access@c783446abed46ca4e18f78ea793b9e448a15ba85 # main
+        with:
+          deploy-key: ${{ secrets.KIT_DEPLOY_KEY }}
+      # check-policy.sh splits $as on purpose (SC2086, info): checked from warnings up.
+      - name: shellcheck
+        run: |
+          shellcheck deploy/local/*.sh
+          shellcheck -S warning deploy/runner/check-policy.sh
+      - name: Install
+        env:
+          SHIPLOG_BUILD_SSH: ${{ steps.kit.outputs.key-file }}
+        run: deploy/local/install.sh --build --yes
+      - name: The API is in setup mode
+        run: |
+          out=$(curl -fsS http://127.0.0.1:3000/api/setup)
+          echo "$out"
+          grep -q '"mode":"setup"' <<<"$out"
+      - name: The runner reports isolation ok
+        run: |
+          q="SELECT checks->'isolation'->>'status' FROM runners WHERE name = 'local' AND workspace_id IS NULL"
+          for _ in $(seq 36); do
+            s=$($COMPOSE exec -T postgres psql -U shiplog -d shiplog -tAc "$q")
+            echo "isolation: ${s:-not reported}"
+            [ "$s" = ok ] && exit 0
+            sleep 5
+          done
+          exit 1
+      - name: Admission policy keeps the runner inside its namespaces
+        run: |
+          inst=$(kubectl -n shiplog-runner get configmap shiplog-runner-instance -o jsonpath='{.data.instance}')
+          deploy/runner/check-policy.sh "$inst"
+      - name: A second install changes nothing
+        run: |
+          before=$(sha256sum deploy/local/.env)
+          deploy/local/install.sh --yes
+          [ "$(sha256sum deploy/local/.env)" = "$before" ] || { echo ".env changed"; exit 1; }
+          n=$($COMPOSE exec -T postgres psql -U shiplog -d shiplog -tAc "SELECT count(*) FROM runners")
+          [ "$n" = 1 ] || { echo "$n runners"; exit 1; }
+          kubectl -n shiplog-runner rollout status deploy/shiplog-runner --timeout=180s
+      - name: State on failure
+        if: failure()
+        run: |
+          $COMPOSE ps -a || true
+          $COMPOSE logs --no-color --tail=300 || true
+          kubectl get pods -A -o wide || true
+          kubectl get events -A --sort-by=.lastTimestamp | tail -100 || true
+          kubectl -n shiplog-runner logs deploy/shiplog-runner --tail=300 || true
+      - name: Uninstall leaves nothing behind
+        run: |
+          deploy/local/uninstall.sh --purge --yes
+          left=$(
+            docker ps -aq --filter label=com.docker.compose.project=shiplog
+            docker volume ls -q --filter label=com.docker.compose.project=shiplog
+            docker network ls -q --filter label=com.docker.compose.project=shiplog
+          )
+          [ -z "$left" ] || { echo "left behind: $left"; exit 1; }
+          [ ! -e deploy/local/.env ] && [ ! -e deploy/local/kubeconfig ]
+
   # Production images. Pull requests build them (the Dockerfiles stay deployable);
   # main pushes them to GHCR as :main and :sha-<short>, the first 7 characters of the commit.
   images:

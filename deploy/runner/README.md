@@ -1,5 +1,9 @@
 # shiplog-runner
 
+For one machine without a cluster, `deploy/local/install.sh` installs shiplog and this runner
+in a local k3s in one step ([docs/install.md](../../docs/install.md)); its overlay is
+`deploy/local/runner`. This page is for your own cluster.
+
 The runner runs live previews in your own Kubernetes cluster. It calls the shiplog API with
 its own token; the API never calls it. Each preview gets a namespace named
 `sl-<instance>-<task>`, and a cluster admission policy stops the runner from changing anything

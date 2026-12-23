@@ -19,6 +19,18 @@ Status: MVP (auth, projects, GitHub sync, compare, MCP read tools). See [docs/de
 
 Every screen at desktop and mobile width, light and dark: [docs/screenshots](docs/screenshots). Design notes: [docs/design-language.md](docs/design-language.md).
 
+## Install
+
+One command runs shiplog with its preview runner in Docker on your machine (Docker with 6 GiB
+of memory and Compose 2.20+; everything on `127.0.0.1`):
+
+```sh
+deploy/local/install.sh            # add --build to build the images from this checkout
+```
+
+It prints a link to the setup page, which creates your own GitHub App. Requirements, first
+run, upgrades and uninstall: [docs/install.md](docs/install.md).
+
 ## Run it locally
 
 Needs Go 1.26+, Bun 1.4+, Docker (for Postgres) and the GitHub CLI.
