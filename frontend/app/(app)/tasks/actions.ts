@@ -3,14 +3,17 @@
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { apiAction, type ActionResult } from "@nayanjaiswal1/kit/api/server";
-import type { ProjectDetail, Runner, TaskDetail } from "@/lib/types";
+import type { Page, ProjectDetail, Runner, TaskDetail, TaskMessage } from "@/lib/types";
 import { SLUG_PATTERN } from "@/lib/validation";
+import { MODEL_PATTERN, promptError } from "../settings/coding-agents/rules";
 import { SHA256, UUID } from "./ids";
 
 function taskPath(id: string): string {
   if (!UUID.test(id)) throw new Error("invalid task id");
   return `/api/tasks/${id}`;
 }
+
+const TASK_NOT_FOUND = { error: "Task not found.", status: 404 };
 
 function refreshTask(id: string) {
   revalidatePath(`/tasks/${id}`);
@@ -26,12 +29,61 @@ export async function projectRepos(slug: string): Promise<ActionResult<{ full_na
 }
 
 // ponytail: no Idempotency-Key header; kit apiAction cannot send headers. The form blocks double submits; add the header once kit takes one.
-export async function createTask(input: { project: string; repo: string; ref: string; title: string }): Promise<ActionResult> {
+export async function createTask(input: { project: string; repo: string; ref: string; title: string; prompt?: string; key?: string }): Promise<ActionResult> {
   if (!SLUG_PATTERN.test(input.project)) return { error: "Pick a project.", fieldErrors: { project: "Pick a project." } };
-  const res = await apiAction<TaskDetail>("POST", "/api/tasks", input);
+  const { prompt, key, ...rest } = input;
+  const agent = agentFields({ body: prompt ?? "", key }, true);
+  if (!("ok" in agent)) return agent;
+  const res = await apiAction<TaskDetail>("POST", "/api/tasks", { ...rest, ...(prompt?.trim() ? { prompt, key: agent.key } : {}) });
   if (!res.ok || !res.data) return { error: res.error ?? "Could not start the preview.", fieldErrors: res.fieldErrors, status: res.status };
   revalidatePath("/tasks");
   redirect(`/tasks/${res.data.id}`);
+}
+
+/** Checks a prompt, model and key at the boundary; optional allows an empty prompt (Start preview without Claude). */
+type Invalid = { error: string; fieldErrors: Record<string, string>; status: 422 };
+
+function agentFields(input: { body: string; model?: string; key?: string }, optional: boolean): { ok: true; body: string; model: string; key: string } | Invalid {
+  const fieldErrors: Record<string, string> = {};
+  const bad = input.body.trim() || !optional ? promptError(input.body) : "";
+  if (bad) fieldErrors.prompt = bad;
+  const model = (input.model ?? "").trim();
+  if (model && !MODEL_PATTERN.test(model)) fieldErrors.model = "A model name has letters, digits and . _ - [ ] only.";
+  const key = input.key ?? "";
+  if (key && !UUID.test(key)) fieldErrors.key = "Pick a key from the list.";
+  const first = Object.values(fieldErrors)[0];
+  if (first) return { error: first, fieldErrors, status: 422 };
+  return { ok: true, body: input.body, model, key };
+}
+
+/** Sends Claude a message on the task; model and key are optional (the task's are kept). */
+export async function sendMessage(id: string, input: { body: string; model?: string; key?: string }): Promise<ActionResult<TaskMessage>> {
+  if (!UUID.test(id)) return TASK_NOT_FOUND;
+  const agent = agentFields(input, false);
+  if (!("ok" in agent)) return agent;
+  const res = await apiAction<TaskMessage>("POST", `${taskPath(id)}/messages`, {
+    body: agent.body,
+    ...(agent.model ? { model: agent.model } : {}),
+    ...(agent.key ? { key: agent.key } : {}),
+  });
+  if (res.ok) refreshTask(id);
+  return res;
+}
+
+/** Stops the running turn and drops queued messages; files and the session stay. */
+export async function stopAgent(id: string): Promise<ActionResult> {
+  if (!UUID.test(id)) return TASK_NOT_FOUND;
+  const res = await apiAction("POST", `${taskPath(id)}/stop`);
+  if (res.ok) refreshTask(id);
+  return res;
+}
+
+/** A page of the task's messages, newest first, for messages older than the live stream sends. */
+export async function taskMessages(id: string, cursor: string): Promise<ActionResult<Page<TaskMessage>>> {
+  if (!UUID.test(id)) return TASK_NOT_FOUND;
+  const res = await apiAction<Page<TaskMessage>>("GET", `${taskPath(id)}/messages${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`);
+  if (res.ok && res.data) return { ok: true, data: { items: res.data.items ?? [], next_cursor: res.data.next_cursor ?? "" } };
+  return res;
 }
 
 export async function deleteTask(id: string): Promise<ActionResult> {

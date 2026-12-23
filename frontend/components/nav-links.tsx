@@ -8,6 +8,8 @@ import { cn } from "@nayanjaiswal1/kit/lib/utils";
 const LINKS = [
   { href: "/projects", label: "Projects", icon: FolderGit2 },
   { href: "/tasks", label: "Tasks", icon: Rocket },
+  // Contract §8 says "after Runners"; Runners has no nav entry (it is reached from Tasks), so this follows Tasks.
+  { href: "/settings/coding-agents", label: "Coding agents", icon: Bot },
   { href: "/agent", label: "Browser agent", icon: Bot },
   { href: "/settings/ai", label: "AI testing", icon: FlaskConical },
   { href: "/settings/mcp", label: "MCP access", icon: PlugZap },
