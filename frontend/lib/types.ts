@@ -815,6 +815,8 @@ export interface AgentKeyUsage {
   requests: number;
   input_tokens: number;
   output_tokens: number;
+  /** Milestone 7: "draft" is a config draft (task is null then). */
+  kind: "task" | "draft";
 }
 
 /** GET /api/runners item. */
@@ -843,6 +845,22 @@ export interface Runner {
   /** false: claims no new tasks (draining). */
   accepting: boolean;
   can_edit: boolean;
+  /** Milestone 7: what the runner last reported about itself. */
+  checks: RunnerChecks;
+}
+
+/** runnerapi.CheckResult; status "" is a runner older than milestone 7 (not reported). */
+export interface RunnerCheck {
+  status: "" | "pending" | "ok" | "failed" | "skipped";
+  detail: string;
+}
+
+/** runnerapi.Checks. */
+interface RunnerChecks {
+  /** Network blocking works: task pods cannot reach private addresses. */
+  isolation: RunnerCheck;
+  /** The shared Postgres and MinIO; skipped when the runner has neither. */
+  data: RunnerCheck;
 }
 
 /** GET /api/runners. */
@@ -866,4 +884,77 @@ export interface PreviewCache {
   images: { runner: CacheRunner; key: string; built_at: string; size_mib: number; rebuilding: boolean }[];
   /** Waiting workspaces: code filled at commit, agent pod started. */
   pool: { runner: CacheRunner; commit: string; ready: boolean }[];
+}
+
+// Milestone 7: one-command install (openspec/changes/m7/contracts.md).
+
+/** setup.AppInfo: the public part of the GitHub App made by the setup page. */
+export interface SetupApp {
+  slug: string;
+  html_url: string;
+  owner_login: string;
+  owner_type: "User" | "Organization";
+  created_at: string;
+}
+
+/** GET /api/setup (public, no secret). */
+export interface SetupStatus {
+  /** "setup" while GitHub is missing: nobody can sign in yet. */
+  mode: "setup" | "ready";
+  github: "env" | "stored" | "missing";
+  /** The setup page can create the App (SHIPLOG_SETUP_TOKEN is set). */
+  setup_open: boolean;
+  /** Set when github is "stored". */
+  app: SetupApp | null;
+  public_url: string;
+  /** false: no webhook, PRs are found by the one-minute check. */
+  webhooks: boolean;
+}
+
+/** POST /api/setup/github/manifest: POST the manifest's JSON as the form field "manifest" to post_url. */
+export interface ManifestResponse {
+  post_url: string;
+  manifest: Record<string, unknown>;
+}
+
+/** setup.CheckItem: one row of Getting started. */
+export interface SetupCheck {
+  id: "github_app" | "app_installed" | "runner" | "isolation" | "memory" | "agent_key";
+  status: "ok" | "failed" | "pending";
+  title: string;
+  detail: string;
+  /** A dashboard path or an https URL on GitHub; "" when none. */
+  action: string;
+}
+
+/** GET /api/setup/checks. */
+export interface SetupChecks {
+  items: SetupCheck[];
+  /** Every item ok. */
+  ready: boolean;
+}
+
+/** tasks.DraftSummary: the draft in plain words; lists are never null. */
+interface DraftSummary {
+  services: { name: string; run: string; port: number; public: boolean }[];
+  prepare: string[];
+  data: string[];
+  secrets: string[];
+  checks: string[];
+}
+
+/** tasks.Draft: POST and GET /api/projects/{slug}/preview-config/draft. */
+export interface Draft {
+  repo: string;
+  ref: string;
+  commit: string;
+  /** The .shiplog/preview.yml text. */
+  body: string;
+  agent: AgentProvider;
+  model: string;
+  summary: DraftSummary;
+  created_by: { login: string } | null;
+  created_at: string;
+  /** GitHub's new-file page with the file filled in; "" when too long for a link. */
+  new_file_url: string;
 }

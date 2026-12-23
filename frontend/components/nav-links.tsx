@@ -2,12 +2,13 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { Bot, FlaskConical, FolderGit2, Gauge, LayoutTemplate, PlugZap, Rocket, Users } from "lucide-react";
+import { Bot, FlaskConical, FolderGit2, Gauge, LayoutTemplate, ListChecks, PlugZap, Rocket, Users } from "lucide-react";
 import { cn } from "@nayanjaiswal1/kit/lib/utils";
 
 const LINKS = [
   { href: "/projects", label: "Projects", icon: FolderGit2 },
   { href: "/tasks", label: "Tasks", icon: Rocket },
+  { href: "/get-started", label: "Get started", icon: ListChecks },
   { href: "/settings/templates", label: "Templates", icon: LayoutTemplate },
   // The m2 and m3 contracts place these "after Runners"; Runners has no nav entry (it is reached from Tasks), so they follow Tasks (and Templates, m4 §8).
   { href: "/settings/limits", label: "Task limits", icon: Gauge },

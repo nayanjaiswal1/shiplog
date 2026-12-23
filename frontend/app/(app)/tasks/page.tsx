@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { FilterX, Moon, Rocket, Server, TriangleAlert } from "lucide-react";
+import { FilterX, ListChecks, Moon, Rocket, Server, TriangleAlert } from "lucide-react";
 import { apiGet, apiTry } from "@nayanjaiswal1/kit/api/server";
 import { Button } from "@nayanjaiswal1/kit/ui/button";
 import { EmptyState } from "@nayanjaiswal1/kit/ui/empty-state";
@@ -8,7 +8,7 @@ import { PageHeader } from "@nayanjaiswal1/kit/ui/page-header";
 import { Pagination } from "@/components/pagination";
 import { RelativeTime } from "@/components/relative-time";
 import { SelectField } from "@/components/select-field";
-import type { AgentKey, Page, ProjectSummary, RunnerPage, TaskDetail, TaskLimitsView, TaskMessage, TaskState, TaskSummary } from "@/lib/types";
+import type { AgentKey, Page, ProjectSummary, RunnerPage, SetupChecks, TaskDetail, TaskLimitsView, TaskMessage, TaskState, TaskSummary } from "@/lib/types";
 import { SLUG_PATTERN } from "@/lib/validation";
 import { activeWorkspace, canManage } from "@/lib/workspace";
 import { UUID } from "./ids";
@@ -98,7 +98,8 @@ export default async function TasksPage({ searchParams }: { searchParams: Promis
   if (cursor) list.set("cursor", cursor);
   // Runners and projects: only the first page, to know whether one exists, to fill the filters and the Start
   // preview form, and to warn about leftovers. Keys and limits: a failure only hides the picker or the line.
-  const [page, runners, projects, ws, keys, limits, prefill] = await Promise.all([
+  // Checks: a failure only hides the Get started line.
+  const [page, runners, projects, ws, keys, limits, prefill, checks] = await Promise.all([
     apiGet<Page<TaskSummary>>(`/api/tasks${list.size ? `?${list}` : ""}`),
     apiGet<RunnerPage>("/api/runners"),
     apiGet<Page<ProjectSummary>>("/api/projects"),
@@ -106,6 +107,7 @@ export default async function TasksPage({ searchParams }: { searchParams: Promis
     apiTry<Page<AgentKey>>("/api/agent-keys"),
     apiTry<TaskLimitsView>("/api/task-limits"),
     startNew ? loadPrefill(sp.from) : undefined,
+    apiTry<SetupChecks>("/api/setup/checks"),
   ]);
   const manage = canManage(ws);
   const empty = page.items.length === 0 && !cursor && !filtered;
@@ -157,6 +159,15 @@ export default async function TasksPage({ searchParams }: { searchParams: Promis
           </div>
         )}
       </PageHeader>
+
+      {checks.ok && checks.data && !checks.data.ready ? (
+        <p className="alert-warning mb-4">
+          <ListChecks aria-hidden className="mt-0.5 size-4 shrink-0 text-warning" />
+          <span>
+            Setup is not finished yet, so previews may not start. <Link href="/get-started">See what is left in Get started</Link>
+          </span>
+        </p>
+      ) : null}
 
       {noRunner && !empty ? (
         <p className="alert-warning mb-4">
