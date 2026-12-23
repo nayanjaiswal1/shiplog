@@ -198,6 +198,39 @@ inside are allowed, and removes what it created. CI runs the same script.
 deploy/runner/check-policy.sh <instance>
 ```
 
+## Many machines
+
+One runner serves one cluster: add servers to the cluster and Kubernetes places the pods. For
+more clusters, install one runner in each (a Docker runner, one per machine, is not built
+yet). Each runner has its own:
+
+- token and `instance` (step 1; never reuse them between runners),
+- preview domain in `SHIPLOG_PREVIEW_URL`, such as `https://{host}.m2.preview.example.com`,
+  with its own wildcard DNS record and certificate, so a preview link reaches the runner that
+  runs it without a central router,
+- shared data servers (`SHIPLOG_DATA_NAMESPACE` and the data settings above).
+
+There are two kinds of runner:
+
+- **Workspace runners** (the default) take only their workspace's tasks. Owners and admins
+  add them.
+- **Install runners** ("Shared by every workspace" when adding) take tasks of every workspace
+  that allows them (Settings → Task limits → "Use the install's shared runners", on by default).
+  Only install admins, the GitHub logins in the API's `SHIPLOG_INSTALL_ADMINS`, can add, edit
+  or delete them.
+
+Labels (such as `gpu` or `eu`) are set on each runner in Settings → Runners. A task's
+`settings.labels` pick runners: a runner takes the task only when it has every one of them. A
+task without labels fits any runner it may use.
+
+To remove a machine without breaking previews:
+
+1. Settings → Runners → **Stop new tasks** on it. It keeps running its tasks but claims no new
+   ones.
+2. Wait for its tasks to finish, or delete them in shiplog (the runner removes their
+   namespaces).
+3. Delete the runner in Settings → Runners, then uninstall it as in "Remove" below.
+
 ## Remove
 
 Delete the runner's previews in shiplog first (the runner removes their namespaces), then:

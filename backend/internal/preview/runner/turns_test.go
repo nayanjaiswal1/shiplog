@@ -589,3 +589,33 @@ func TestAgentNeverReadyFails(t *testing.T) {
 		t.Fatalf("detail %q, %d turns", d, e.cli.turns())
 	}
 }
+
+func TestAgentNoteRules(t *testing.T) {
+	r := &Runner{opt: Options{PreviewURL: "https://{host}.preview.example.com"}}
+	pt := pollTask(runnerapi.StateQueued, runnerapi.DesiredRunning, 1)
+	pt.Settings.Rules = nil // a row stored before M4
+	v, err := check(pt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Settings.Rules == nil || v.Settings.Labels == nil {
+		t.Fatalf("settings not normalised: %+v", v.Settings)
+	}
+	svcs := []runtime.Service{{Name: "web", Port: 3000}}
+	base := r.agentNote(v, svcs)
+	if strings.Contains(base, "Rules for this task") || !strings.Contains(base, "web at http://web:3000") {
+		t.Fatalf("note without rules: %q", base)
+	}
+
+	v.Settings.Rules = []string{"Use pnpm.", "Write tests."}
+	if got, want := r.agentNote(v, svcs), base+"\n\nRules for this task:\n- Use pnpm.\n- Write tests."; got != want {
+		t.Fatalf("note with rules:\n%q\nwant\n%q", got, want)
+	}
+
+	v.Settings.Rules = []string{strings.Repeat("a", coding.MaxField), "last"}
+	long := r.agentNote(v, svcs)
+	if len(long) > coding.MaxField || !strings.HasPrefix(long, base+"\n\nRules for this task:\n- aaa") ||
+		strings.Contains(long, "last") || !strings.HasSuffix(long, "[cut]") {
+		t.Fatalf("long rules: %d bytes, prefix ok %v, end %q", len(long), strings.HasPrefix(long, base), long[len(long)-20:])
+	}
+}

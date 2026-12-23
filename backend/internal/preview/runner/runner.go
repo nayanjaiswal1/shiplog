@@ -516,6 +516,7 @@ func check(t runnerapi.Task) (task, error) {
 	case (t.Settings.Type == runnerapi.TypeUI) != (t.BackendID != "") || (t.BackendID != "" && !validID(t.BackendID)):
 		return task{}, fmt.Errorf("bad backend id %q", t.BackendID)
 	}
+	t.Settings.Normalize() // an API of M3 sends no rules or labels
 	if t.Kind == runnerapi.KindBackend {
 		t.Agent = nil // a shared backend never runs an agent
 	}
