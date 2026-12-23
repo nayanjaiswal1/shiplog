@@ -209,3 +209,27 @@ func (c *Client) Usage(ctx context.Context, taskID string, rep runnerapi.UsageRe
 	res.Body.Close()
 	return nil
 }
+
+// Resources sends cleanup ledger entries (milestone 3).
+func (c *Client) Resources(ctx context.Context, taskID string, rep runnerapi.ResourcesReport) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	res, err := c.do(ctx, http.MethodPost, taskPath(runnerapi.PathResources, taskID), rep)
+	if err != nil {
+		return fmt.Errorf("report resources: %w", err)
+	}
+	res.Body.Close()
+	return nil
+}
+
+// Grow asks the API to make a UI-only task full stack (milestone 3).
+func (c *Client) Grow(ctx context.Context, taskID string, req runnerapi.GrowRequest) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	res, err := c.do(ctx, http.MethodPost, taskPath(runnerapi.PathGrow, taskID), req)
+	if err != nil {
+		return fmt.Errorf("report growth: %w", err)
+	}
+	res.Body.Close()
+	return nil
+}

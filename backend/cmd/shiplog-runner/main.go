@@ -53,6 +53,8 @@ type settings struct {
 	agentMemoryMiB                  int
 	turnTimeout                     time.Duration
 	storageClass                    string
+	maxMemoryMiB                    int
+	postgresImage, minioImage       string
 }
 
 // defaultImage is the toolchain image for configs without an image.
@@ -88,6 +90,18 @@ func load() (settings, error) {
 		agentImage:     e.String("SHIPLOG_AGENT_IMAGE", agentImage),
 		agentMemoryMiB: e.Int("SHIPLOG_AGENT_MEMORY_MIB", 1536),
 		storageClass:   e.String("SHIPLOG_STORAGE_CLASS", ""),
+		maxMemoryMiB:   e.Int("SHIPLOG_MAX_MEMORY_MIB", 0),
+		postgresImage:  e.String("SHIPLOG_POSTGRES_IMAGE", runner.DefaultPostgresImage),
+		minioImage:     e.String("SHIPLOG_MINIO_IMAGE", runner.DefaultMinIOImage),
+	}
+	if s.maxMemoryMiB < 0 {
+		e.Fail("SHIPLOG_MAX_MEMORY_MIB: want 0 (no limit) or more, got %d", s.maxMemoryMiB)
+	}
+	if !strings.Contains(s.postgresImage, "{version}") || !imageRef(strings.ReplaceAll(s.postgresImage, "{version}", "17")) {
+		e.Fail("SHIPLOG_POSTGRES_IMAGE: want an image reference with {version}, such as %s, got %q", runner.DefaultPostgresImage, s.postgresImage)
+	}
+	if !imageRef(s.minioImage) {
+		e.Fail("SHIPLOG_MINIO_IMAGE: %q is not an image reference, such as %s", s.minioImage, runner.DefaultMinIOImage)
 	}
 	turn := e.String("SHIPLOG_TURN_TIMEOUT", runner.DefaultTurnTimeout.String())
 	if d, err := time.ParseDuration(turn); err != nil || d <= 0 || d > runner.MaxTurnTimeout {
@@ -234,6 +248,9 @@ func run() error {
 		PreviewURL:    s.previewURL,
 		MaxTasks:      s.maxTasks,
 		TaskMemoryMiB: s.taskMemoryMiB,
+		MaxMemoryMiB:  s.maxMemoryMiB,
+		PostgresImage: s.postgresImage,
+		MinIOImage:    s.minioImage,
 		TaskCPUMilli:  s.taskCPUMilli,
 		DataDir:       s.dataDir,
 		CodeCacheMiB:  s.codeCacheMiB,

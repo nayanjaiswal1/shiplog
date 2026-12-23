@@ -162,6 +162,10 @@ type Postgres interface {
 	List(ctx context.Context, instance string) (taskIDs []string, templates []Template, err error)
 	// DropTemplate drops a template database and its login.
 	DropTemplate(ctx context.Context, name string) error
+	// Extensions lists the extensions the server can install, sorted by
+	// name in byte order (milestone 3: plan.Data checks a config's
+	// extensions against them).
+	Extensions(ctx context.Context) ([]string, error)
 }
 
 // MinIO manages buckets and logins on the shared MinIO server, as its

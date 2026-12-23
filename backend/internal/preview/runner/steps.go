@@ -51,8 +51,15 @@ type gen struct {
 	minio    *config.MinIOValues
 	postgres *config.PostgresValues
 	prepared bool
-	done     bool // every step passed; values is final
-	values   config.Values
+	// Milestone 3: the task's memory, its data containers and where its
+	// data lives.
+	memMiB                int
+	dataSvcs              []runtime.Service
+	dataSince             time.Time // the data containers were applied
+	dataUp                bool      // ...and found ready
+	sharedPG, sharedMinIO bool      // on the shared servers: in the cleanup ledger
+	done                  bool      // every step passed; values is final
+	values                config.Values
 }
 
 // steps runs the 1b steps of the task's generation and returns the values
@@ -60,7 +67,7 @@ type gen struct {
 // preview is awaited (a recheck is set) or the task failed.
 func (r *Runner) steps(ctx context.Context, rt runtime.Runtime, t task, ts *taskState, cfg *config.Config, hash, inst, ns string) (config.Values, bool) {
 	if ts.gen == nil || ts.gen.n != t.Generation {
-		ts.gen = &gen{n: t.Generation}
+		ts.gen = &gen{n: t.Generation, memMiB: t.Settings.MemoryMiB}
 	}
 	g := ts.gen
 	if g.done {
@@ -87,25 +94,20 @@ func (r *Runner) steps(ctx context.Context, rt runtime.Runtime, t task, ts *task
 		g.secrets = res.Values
 	}
 
-	// 2. Servers, image and keys.
-	pg, mn := cfg.Data.Postgres, cfg.Data.MinIO
-	r.mu.Lock()
-	major := r.pgMajor
-	r.mu.Unlock()
-	switch {
-	case pg != nil && r.opt.Postgres == nil:
-		r.fail(ctx, t, ts, "this runner has no shared Postgres; set SHIPLOG_POSTGRES_ADMIN_URL")
-		return config.Values{}, false
-	case pg != nil && pg.Version != major:
-		r.fail(ctx, t, ts, fmt.Sprintf("data.postgres.version is %d, but the runner's shared Postgres runs %d", pg.Version, major))
-		return config.Values{}, false
-	case mn != nil && r.opt.MinIO == nil:
-		r.fail(ctx, t, ts, "this runner has no shared MinIO; set SHIPLOG_MINIO_URL")
-		return config.Values{}, false
+	// 2. Data by the plan (milestone 3), image and keys.
+	pl := ts.plan
+	var pg *config.Postgres
+	var mn *config.MinIO
+	pgMode, mnMode := pl.mode(runnerapi.ChoicePostgres), pl.mode(runnerapi.ChoiceMinIO)
+	if pgMode == runnerapi.ModeShared || pgMode == runnerapi.ModeContainer {
+		pg = cfg.Data.Postgres
+	}
+	if mnMode == runnerapi.ModeShared || mnMode == runnerapi.ModeContainer {
+		mn = cfg.Data.MinIO
 	}
 	image := r.image(cfg)
 	if g.keys == nil {
-		k, err := r.keys(t, cfg, image)
+		k, err := r.keys(t, cfg, image, pgMode == runnerapi.ModeContainer)
 		if err != nil {
 			r.fail(ctx, t, ts, err.Error())
 			return config.Values{}, false
@@ -119,13 +121,44 @@ func (r *Runner) steps(ctx context.Context, rt runtime.Runtime, t task, ts *task
 		Key:         t.key,
 		Secrets:     g.secrets,
 	}
-	if cfg.Data.Redis != nil {
+	if cfg.Data.Redis != nil && pl.mode(runnerapi.ChoiceRedis) == runnerapi.ModeContainer {
 		vals.Redis = &config.RedisValues{Host: "redis", Port: redisPort}
+	}
+	if isUI(t) {
+		vals.ServiceURLs = map[string]string{}
+		for _, b := range pl.backend {
+			vals.ServiceURLs[b] = r.backendURL(t, b)
+		}
+	}
+	base := r.baseSpec(t, cfg, inst, ns)
+
+	// 2b. Data containers, then the admin clients of each data service.
+	g.dataSvcs = r.dataContainers(t, cfg, pl)
+	if len(g.dataSvcs) > 0 && !g.dataUp && !r.startData(ctx, rt, t, ts, base, ns) {
+		return config.Values{}, false
+	}
+	pgs, mns := r.opt.Postgres, r.opt.MinIO
+	g.sharedPG, g.sharedMinIO = pgMode == runnerapi.ModeShared, mnMode == runnerapi.ModeShared
+	if mnMode == runnerapi.ModeContainer {
+		var err error
+		if mns, err = r.containerMinIO(rt, t, ts, ns); err != nil {
+			r.passing(ctx, t, ts, err)
+			return config.Values{}, false
+		}
+	}
+	if pg != nil && g.postgres == nil && pgMode == runnerapi.ModeContainer {
+		p, closePG, err := r.containerPG(ctx, rt, t, ts, ns)
+		if err != nil {
+			r.passing(ctx, t, ts, err)
+			return config.Values{}, false
+		}
+		defer closePG() // the pool lives for this pass's steps only
+		pgs = p
 	}
 
 	// 3. MinIO: the bucket and its seed.
 	if mn != nil && g.minio == nil {
-		if !r.minio(ctx, t, ts, mn, inst) {
+		if !r.minio(ctx, t, ts, mns, mn, inst) {
 			return config.Values{}, false
 		}
 	}
@@ -134,18 +167,17 @@ func (r *Runner) steps(ctx context.Context, rt runtime.Runtime, t task, ts *task
 	// 4. A database that exists already needs no template.
 	pw := runnerapi.Derive(t.key, "postgres")
 	if pg != nil && g.postgres == nil {
-		has, err := r.opt.Postgres.HasTask(ctx, inst, t.ID)
+		has, err := pgs.HasTask(ctx, inst, t.ID)
 		if err != nil {
 			r.passing(ctx, t, ts, fmt.Errorf("look for the task's database: %w", err))
 			return config.Values{}, false
 		}
-		if has && !r.ensureDatabase(ctx, t, ts, inst, k.template, pw) {
+		if has && !r.ensureDatabase(ctx, t, ts, pgs, inst, k.template, pw) {
 			return config.Values{}, false
 		}
 	}
 	vals.Postgres = g.postgres
 
-	base := r.baseSpec(t, cfg, inst, ns)
 	var st runtime.Status
 	if (cfg.Prepare != nil && !g.prepared) || (pg != nil && g.postgres == nil) {
 		var err error
@@ -164,20 +196,21 @@ func (r *Runner) steps(ctx context.Context, rt runtime.Runtime, t task, ts *task
 
 	// 6. Postgres from a template.
 	if pg != nil && g.postgres == nil {
-		ready, err := r.opt.Postgres.TemplateReady(ctx, k.template)
+		ready, err := pgs.TemplateReady(ctx, k.template)
 		if err != nil {
 			r.passing(ctx, t, ts, fmt.Errorf("look for the database template: %w", err))
 			return config.Values{}, false
 		}
-		if !ready && !r.template(ctx, rt, t, ts, pg, image, base, st) {
+		if !ready && !r.template(ctx, rt, t, ts, pgs, pg, image, base, st) {
 			return config.Values{}, false
 		}
-		if !r.ensureDatabase(ctx, t, ts, inst, k.template, pw) {
+		if !r.ensureDatabase(ctx, t, ts, pgs, inst, k.template, pw) {
 			return config.Values{}, false
 		}
-		if !k.shared {
+		// A container's template goes with its namespace.
+		if !k.shared && pgMode == runnerapi.ModeShared {
 			// It holds only this task's copy.
-			if err := r.opt.Postgres.DropTemplate(ctx, k.template); err != nil {
+			if err := pgs.DropTemplate(ctx, k.template); err != nil {
 				r.log.Warn("drop the task's own template; repair drops it once stale", "task", t.ID, "template", k.template, "error", err)
 			}
 		}
@@ -199,7 +232,8 @@ func (r *Runner) image(cfg *config.Config) string {
 // keys computes the prepare and template keys. Only a task on its base
 // branch shares them (security.md, "Poisoned cache"); any other is keyed by
 // its own id, so what its code writes reaches no other task.
-func (r *Runner) keys(t task, cfg *config.Config, image string) (*keys, error) {
+// A template in the task's Postgres container is always its own.
+func (r *Runner) keys(t task, cfg *config.Config, image string, pgContainer bool) (*keys, error) {
 	shared := data.Shared(t.Ref, t.BaseBranch)
 	own := ""
 	if !shared {
@@ -229,6 +263,9 @@ func (r *Runner) keys(t task, cfg *config.Config, image string) (*keys, error) {
 	}
 	if pg := cfg.Data.Postgres; pg != nil {
 		in := data.TemplateInput{ProjectID: t.Project, Repo: t.Repo, Ref: t.Ref, TaskID: own, PrepareKey: k.prepare, Postgres: *pg, Watched: pgSums}
+		if pgContainer {
+			in.TaskID = t.ID
+		}
 		if len(pg.Watch) == 0 {
 			in.Commit = t.Commit
 		}
@@ -323,7 +360,7 @@ func walkCode(path string, fn func(name string, h *tar.Header, body io.Reader) e
 // minio makes the task's bucket and copies the seed into it until one
 // copy completes; the bucket is then marked, so later passes and
 // generations leave what the preview wrote alone.
-func (r *Runner) minio(ctx context.Context, t task, ts *taskState, mn *config.MinIO, inst string) bool {
+func (r *Runner) minio(ctx context.Context, t task, ts *taskState, mns data.MinIO, mn *config.MinIO, inst string) bool {
 	if mn.Seed != "" {
 		// Checked before the bucket is made: a seed too big fails the task
 		// before any data exists.
@@ -350,9 +387,20 @@ func (r *Runner) minio(ctx context.Context, t task, ts *taskState, mn *config.Mi
 	if ts.state != runnerapi.StateReady && r.reportStep(ctx, t, ts, "Creating data", "") {
 		return false // a running preview (runner restart) stays ready meanwhile
 	}
-	v, seeded, err := r.opt.MinIO.EnsureTask(ctx, inst, t.ID, secret)
+	bucket, login := data.TaskBucket(inst, t.ID), data.TaskAccessKey(inst, t.ID)
+	if ts.gen.sharedMinIO && !r.recordData(ctx, t, ts, runnerapi.ResourceCreating, runnerapi.ResourceBucket, bucket, runnerapi.ResourceLogin, login) {
+		return false
+	}
+	v, seeded, err := mns.EnsureTask(ctx, inst, t.ID, secret)
 	if err != nil {
-		r.passing(ctx, t, ts, fmt.Errorf("create the task's bucket: %w", err))
+		err = fmt.Errorf("create the task's bucket: %w", err)
+		if ts.gen.sharedMinIO {
+			r.recordFailed(t, ts, runnerapi.ResourceBucket, bucket, true, runnerapi.ResourceCreating, err)
+		}
+		r.passing(ctx, t, ts, err)
+		return false
+	}
+	if ts.gen.sharedMinIO && !r.recordData(ctx, t, ts, runnerapi.ResourceCreated, runnerapi.ResourceBucket, bucket, runnerapi.ResourceLogin, login) {
 		return false
 	}
 	if !seeded {
@@ -363,7 +411,7 @@ func (r *Runner) minio(ctx context.Context, t task, ts *taskState, mn *config.Mi
 					return nil
 				}
 				obj := strings.TrimPrefix(name, mn.Seed+"/")
-				if err := r.opt.MinIO.Put(ctx, v.Bucket, obj, body, h.Size); err != nil {
+				if err := mns.Put(ctx, v.Bucket, obj, body, h.Size); err != nil {
 					return fmt.Errorf("copy %s into the bucket: %w", name, err)
 				}
 				return nil
@@ -373,7 +421,7 @@ func (r *Runner) minio(ctx context.Context, t task, ts *taskState, mn *config.Mi
 				return false
 			}
 		}
-		if err := r.opt.MinIO.MarkSeeded(ctx, v.Bucket); err != nil {
+		if err := mns.MarkSeeded(ctx, v.Bucket); err != nil {
 			r.passing(ctx, t, ts, err)
 			return false
 		}
@@ -382,14 +430,25 @@ func (r *Runner) minio(ctx context.Context, t task, ts *taskState, mn *config.Mi
 	return true
 }
 
-func (r *Runner) ensureDatabase(ctx context.Context, t task, ts *taskState, inst, tpl, pw string) bool {
+func (r *Runner) ensureDatabase(ctx context.Context, t task, ts *taskState, pgs data.Postgres, inst, tpl, pw string) bool {
 	ts.hide("postgres.password", pw)
 	if ts.state != runnerapi.StateReady && r.reportStep(ctx, t, ts, "Creating data", "") {
 		return false // a running preview (runner restart) stays ready meanwhile
 	}
-	v, err := r.opt.Postgres.EnsureTask(ctx, inst, t.ID, tpl, pw)
+	db := data.TaskDatabase(inst, t.ID)
+	if ts.gen.sharedPG && !r.recordData(ctx, t, ts, runnerapi.ResourceCreating, runnerapi.ResourceDatabase, db) {
+		return false
+	}
+	v, err := pgs.EnsureTask(ctx, inst, t.ID, tpl, pw)
 	if err != nil {
-		r.passing(ctx, t, ts, fmt.Errorf("create the task's database: %w", err))
+		err = fmt.Errorf("create the task's database: %w", err)
+		if ts.gen.sharedPG {
+			r.recordFailed(t, ts, runnerapi.ResourceDatabase, db, true, runnerapi.ResourceCreating, err)
+		}
+		r.passing(ctx, t, ts, err)
+		return false
+	}
+	if ts.gen.sharedPG && !r.recordData(ctx, t, ts, runnerapi.ResourceCreated, runnerapi.ResourceDatabase, db) {
 		return false
 	}
 	ts.gen.postgres = &v
@@ -484,7 +543,7 @@ func (r *Runner) prepare(ctx context.Context, rt runtime.Runtime, t task, ts *ta
 
 // template builds the database template with its Job while this task holds
 // the template's lock: BeginTemplate, migrate and seed, FinishTemplate.
-func (r *Runner) template(ctx context.Context, rt runtime.Runtime, t task, ts *taskState, pg *config.Postgres, image string, base runtime.Spec, st runtime.Status) bool {
+func (r *Runner) template(ctx context.Context, rt runtime.Runtime, t task, ts *taskState, pgs data.Postgres, pg *config.Postgres, image string, base runtime.Spec, st runtime.Status) bool {
 	tpl := ts.gen.keys.template
 	lock := "t:" + tpl
 	if !r.lock(lock, t.ID) {
@@ -495,7 +554,7 @@ func (r *Runner) template(ctx context.Context, rt runtime.Runtime, t task, ts *t
 	name := "pgtpl-" + strings.TrimPrefix(tpl, "sl_"+r.instanceName()+"_t_")[:12]
 	var beginErr error
 	res, msg, err := r.runJob(ctx, rt, t, ts, base, st, name, func() runtime.Job {
-		v, err := r.opt.Postgres.BeginTemplate(ctx, tpl, pg.Extensions)
+		v, err := pgs.BeginTemplate(ctx, tpl, pg.Extensions)
 		if err != nil {
 			beginErr = err
 			return runtime.Job{}
@@ -529,14 +588,14 @@ func (r *Runner) template(ctx context.Context, rt runtime.Runtime, t task, ts *t
 			r.passing(ctx, t, ts, fmt.Errorf("remove the failed template Job: %w", err))
 			return false
 		}
-		if err := r.opt.Postgres.DropTemplate(ctx, tpl); err != nil {
+		if err := pgs.DropTemplate(ctx, tpl); err != nil {
 			r.log.Warn("drop a failed template; repair drops it once stale", "task", t.ID, "template", tpl, "error", err)
 		}
 		r.unlock(lock, t.ID)
 		r.fail(ctx, t, ts, "making the database template failed: "+msg)
 		return false
 	}
-	if err := r.opt.Postgres.FinishTemplate(ctx, tpl); err != nil {
+	if err := pgs.FinishTemplate(ctx, tpl); err != nil {
 		r.passing(ctx, t, ts, fmt.Errorf("finish the database template: %w", err))
 		return false
 	}
@@ -629,8 +688,8 @@ func (r *Runner) ensureJobs(ctx context.Context, rt runtime.Runtime, t task, ts 
 		return errors.New("the task changed meanwhile")
 	}
 	s := base
-	s.Services, s.Jobs = ts.services, slices.Clone(ts.jobs)
-	if err := rt.Ensure(ctx, s); err != nil {
+	s.Services, s.Jobs = withData(ts), slices.Clone(ts.jobs)
+	if err := r.ensure(ctx, rt, t, ts, s); err != nil {
 		return fmt.Errorf("apply the task's jobs: %w", err)
 	}
 	return nil
@@ -642,15 +701,33 @@ func (r *Runner) ensureJobs(ctx context.Context, rt runtime.Runtime, t task, ts 
 // Job runs (they come back with the final Ensure); give Jobs their own
 // quota if long-running previews must stay up through a rebuild.
 func (r *Runner) jobMemory(ts *taskState) int {
-	used := 0
-	for _, s := range ts.services {
+	limit, used, data := ts.gen.memMiB, 0, 0
+	for _, s := range withData(ts) {
 		used += s.MemoryMiB
 	}
-	if m := r.opt.TaskMemoryMiB - jobReserveMiB - used; m >= minJobMiB {
+	for _, s := range ts.gen.dataSvcs {
+		data += s.MemoryMiB
+	}
+	if m := limit - jobReserveMiB - used; m >= minJobMiB {
 		return m
 	}
-	ts.services = nil
-	return max(r.opt.TaskMemoryMiB-jobReserveMiB, minJobMiB)
+	ts.services = nil // the data containers keep running: the Job needs them
+	return max(limit-jobReserveMiB-data, minJobMiB)
+}
+
+// withData is what a Job runs beside: the task's services and its data
+// containers, each once.
+func withData(ts *taskState) []runtime.Service {
+	out := slices.Clone(ts.services)
+	if ts.gen == nil {
+		return out
+	}
+	for _, d := range ts.gen.dataSvcs {
+		if !slices.ContainsFunc(out, func(s runtime.Service) bool { return s.Name == d.Name }) {
+			out = append(out, d)
+		}
+	}
+	return out
 }
 
 // reportStep shows which step a starting task is in; event, when set, is
@@ -723,18 +800,61 @@ func (r *Runner) uploadProblem(id string) string {
 	return u.problemText()
 }
 
-// deleteData removes the task's database and bucket on the shared servers.
-func (r *Runner) deleteData(ctx context.Context, inst, id string) error {
+// deleteData removes the task's database and bucket on the shared servers,
+// recording deleting and deleted for those in the cleanup ledger.
+func (r *Runner) deleteData(ctx context.Context, t task, ts *taskState, inst string) error {
 	var errs []error
-	if r.opt.Postgres != nil {
-		if err := r.opt.Postgres.DeleteTask(ctx, inst, id); err != nil {
-			errs = append(errs, fmt.Errorf("database %s: %w", data.TaskDatabase(inst, id), err))
+	step := func(del func(context.Context, string, string) error, what string, res ...[2]string) {
+		var mine [][2]string
+		for _, x := range res {
+			if e, ok := r.ledger.get(t.ID, x[0], x[1]); ok && e.State != runnerapi.ResourceDeleted {
+				mine = append(mine, x)
+			}
 		}
+		for _, x := range mine {
+			if err := r.record(t, x[0], x[1], true, runnerapi.ResourceDeleting); err != nil {
+				errs = append(errs, err)
+				return
+			}
+		}
+		if err := del(ctx, inst, t.ID); err != nil {
+			err = fmt.Errorf("%s: %w", what, err)
+			for _, x := range mine {
+				r.recordFailed(t, ts, x[0], x[1], true, runnerapi.ResourceDeleting, err)
+			}
+			errs = append(errs, err)
+			return
+		}
+		for _, x := range mine {
+			if err := r.record(t, x[0], x[1], true, runnerapi.ResourceDeleted); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	db, bucket, login := data.TaskDatabase(inst, t.ID), data.TaskBucket(inst, t.ID), data.TaskAccessKey(inst, t.ID)
+	if r.opt.Postgres != nil {
+		step(r.opt.Postgres.DeleteTask, "database "+db, [2]string{runnerapi.ResourceDatabase, db})
 	}
 	if r.opt.MinIO != nil {
-		if err := r.opt.MinIO.DeleteTask(ctx, inst, id); err != nil {
-			errs = append(errs, fmt.Errorf("bucket %s: %w", data.TaskBucket(inst, id), err))
-		}
+		step(r.opt.MinIO.DeleteTask, "bucket "+bucket, [2]string{runnerapi.ResourceBucket, bucket}, [2]string{runnerapi.ResourceLogin, login})
 	}
 	return errors.Join(errs...)
+}
+
+// recordData records a step of shared data resources; false when the
+// ledger cannot be written (the pass ends and retries).
+func (r *Runner) recordData(ctx context.Context, t task, ts *taskState, state string, kindName ...string) bool {
+	for i := 0; i+1 < len(kindName); i += 2 {
+		// Nothing new: made already, or a retry of a failed create (which
+		// keeps its attempts).
+		if e, ok := r.ledger.get(t.ID, kindName[i], kindName[i+1]); ok && ((e.State == state && e.Attempts == 0) ||
+			(state == runnerapi.ResourceCreating && (e.State == runnerapi.ResourceCreating || e.State == runnerapi.ResourceCreated))) {
+			continue
+		}
+		if err := r.record(t, kindName[i], kindName[i+1], true, state); err != nil {
+			r.passing(ctx, t, ts, err)
+			return false
+		}
+	}
+	return true
 }

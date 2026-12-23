@@ -98,6 +98,7 @@ type fakeAPI struct {
 	codeErr bool          // the code endpoint answers 500
 	gate    chan struct{} // when set, a code download waits for it
 	agent                 // milestone 2 endpoints
+	m3                    // milestone 3 endpoints
 }
 
 func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -167,6 +168,9 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "application/gzip")
 		_, _ = w.Write(f.code)
+	case strings.Replace(runnerapi.PathResources, "{id}", r.PathValue("id"), 1),
+		strings.Replace(runnerapi.PathGrow, "{id}", r.PathValue("id"), 1):
+		f.serveM3(w, r)
 	case strings.Replace(runnerapi.PathAgentKey, "{id}", r.PathValue("id"), 1),
 		strings.Replace(strings.Replace(runnerapi.PathMessage, "{id}", r.PathValue("id"), 1), "{message}", r.PathValue("message"), 1),
 		strings.Replace(runnerapi.PathUsage, "{id}", r.PathValue("id"), 1):
@@ -176,44 +180,60 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (f *fakeAPI) states() []string {
+// changes are the reports of taskID that change its state or detail (with
+// an event); reports carrying only choices or disk use are left out.
+func (f *fakeAPI) changes() []runnerapi.StateReport {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	out := []string{}
+	out := []runnerapi.StateReport{}
 	for _, r := range f.reports {
+		if len(r.Events) > 0 {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func (f *fakeAPI) states() []string {
+	out := []string{}
+	for _, r := range f.changes() {
 		out = append(out, r.State)
 	}
 	return out
 }
 
 func (f *fakeAPI) last() runnerapi.StateReport {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.reports[len(f.reports)-1]
+	c := f.changes()
+	return c[len(c)-1]
 }
 
 // fakeRuntime is an in-memory runtime.Runtime. Every Job in a namespace's
 // last Spec exists, with the status set in jobs (zero: running).
 type fakeRuntime struct {
-	mu       sync.Mutex
-	ensured  []runtime.Spec
-	last     map[string]runtime.Spec // by namespace
-	jobs     map[string]runtime.JobStatus
-	ready    bool
-	notReady map[string]bool // services never ready, whatever ready says
-	problems []string
-	exists   map[string]bool
-	deletes  []string
-	goneAt   int // Delete reports gone from this call on (1-based)
-	found    []runtime.Found
-	statuses int
-	isoErrs  []error // CheckIsolation answers these in turn, then nil
-	exec     func(ctx context.Context, ns, svc string, e runtime.Exec) (int, error)
+	mu        sync.Mutex
+	ensured   []runtime.Spec
+	last      map[string]runtime.Spec // by namespace
+	jobs      map[string]runtime.JobStatus
+	ready     bool
+	notReady  map[string]bool // services never ready, whatever ready says
+	problems  []string
+	exists    map[string]bool
+	deletes   []string
+	goneAt    int // Delete reports gone from this call on (1-based)
+	found     []runtime.Found
+	statuses  int
+	isoErrs   []error           // CheckIsolation answers these in turn, then nil
+	ensureErr error             // Ensure fails with it while set
+	addrs     map[string]string // Address of these services, by name (real listeners)
+	exec      func(ctx context.Context, ns, svc string, e runtime.Exec) (int, error)
 }
 
 func (f *fakeRuntime) Ensure(_ context.Context, s runtime.Spec) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.ensureErr != nil {
+		return f.ensureErr
+	}
 	f.ensured = append(f.ensured, s)
 	f.exists[s.Namespace] = true
 	if f.last == nil {
@@ -251,6 +271,11 @@ func (f *fakeRuntime) List(context.Context, string) ([]runtime.Found, error) {
 }
 
 func (f *fakeRuntime) Address(ns, svc string, port int) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if a, ok := f.addrs[svc]; ok {
+		return a
+	}
 	return svc + "." + ns + ".svc:" + strconv.Itoa(port)
 }
 
@@ -305,6 +330,9 @@ func setup(t *testing.T, code []byte) (*Runner, *fakeAPI, *fakeRuntime) {
 	}
 	r.startRecheck, r.deleteRecheck, r.retryAfter, r.isolationRetry = 20*time.Millisecond, 20*time.Millisecond, 20*time.Millisecond, 20*time.Millisecond
 	r.rt, r.instance, r.checked = rt, inst, true
+	// Runs after the test's context ends (cleanups run last first), before
+	// the data volume is removed: no pass writes into a removed directory.
+	t.Cleanup(r.wg.Wait)
 	return r, api, rt
 }
 
@@ -316,6 +344,11 @@ func pollTask(state, desired string, gen int64, approved ...string) runnerapi.Ta
 		ID: taskID, Number: 1, Generation: gen, Desired: desired, State: state,
 		Repo: "owner/repo", Commit: commit, PreviewHost: host,
 		PreviewKey: base64.StdEncoding.EncodeToString(key), ApprovedConfigs: approved,
+		Kind: runnerapi.KindTask,
+		Settings: runnerapi.Settings{
+			Type: runnerapi.TypeFull, Env: map[string]string{}, MemoryMiB: 4096, DiskMiB: 10240,
+			Data: runnerapi.DataSettings{Postgres: runnerapi.DataAuto, Redis: runnerapi.DataAuto, MinIO: runnerapi.DataAuto},
+		},
 	}
 }
 
@@ -506,8 +539,8 @@ func TestMissingTaskNeverTouched(t *testing.T) {
 		{Namespace: "sl-" + inst + "-probe", TaskID: runtime.ProbeTask, Deleting: true},
 		{Namespace: runtime.Namespace(inst, "22222222-2222-3333-4444-555555555555"), TaskID: "22222222-2222-3333-4444-555555555555", Deleting: true}}
 	r.repair(ctx)
-	if len(rt.deletes) != 0 || len(r.unknown) != 2 {
-		t.Fatalf("deletes %v unknown %v", rt.deletes, r.unknown)
+	if len(rt.deletes) != 0 || len(r.leftovers) != 2 || r.leftovers[0].Kind != runnerapi.ResourceNamespace {
+		t.Fatalf("deletes %v leftovers %v", rt.deletes, r.leftovers)
 	}
 	res := httptest.NewRecorder()
 	r.HealthHandler().ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/readyz", nil))

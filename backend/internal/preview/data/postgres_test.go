@@ -147,6 +147,10 @@ func TestPostgresTaskLifecycle(t *testing.T) {
 	if major < 13 {
 		t.Fatalf("major = %d", major)
 	}
+	exts, err := pg.Extensions(ctx)
+	if err != nil || !slices.Contains(exts, "pgcrypto") || !slices.IsSorted(exts) {
+		t.Fatalf("Extensions = %v, %v", exts, err)
+	}
 
 	tpl := TemplateName(instance, randHex(64))
 	var tv config.PostgresValues

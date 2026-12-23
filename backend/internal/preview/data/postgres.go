@@ -458,6 +458,22 @@ func (p *PG) List(ctx context.Context, instance string) ([]string, []Template, e
 	return taskIDs, templates, nil
 }
 
+// Extensions implements Postgres.
+func (p *PG) Extensions(ctx context.Context) ([]string, error) {
+	rows, err := p.pool.Query(ctx, `SELECT name FROM pg_available_extensions ORDER BY name COLLATE "C"`)
+	if err != nil {
+		return nil, fmt.Errorf("list available extensions: %w", err)
+	}
+	names, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, fmt.Errorf("list available extensions: %w", err)
+	}
+	if names == nil {
+		names = []string{}
+	}
+	return names, nil
+}
+
 // parseComment reads "shiplog-template building|ready <unix seconds>";
 // anything else is an unfinished template with no time.
 func parseComment(c string) (ready bool, at time.Time) {
