@@ -9,6 +9,7 @@ import { PageHeader } from "@nayanjaiswal1/kit/ui/page-header";
 import { RelativeTime } from "@/components/relative-time";
 import type { AgentKey, Page, ProjectDetail, RunnerPage, TaskLimitsView } from "@/lib/types";
 import { activeWorkspace, canManage } from "@/lib/workspace";
+import { hasUsableRunner } from "../../tasks/settings-form";
 import { StartPreview } from "../../tasks/start-preview";
 import { AddRepoForm } from "./add-repo-form";
 import { RemoveRepoButton } from "./remove-repo-button";
@@ -76,7 +77,7 @@ export default async function ProjectPage({ params }: Params) {
             </Link>
           </Button>
         ) : null}
-        {runners.items.length ? (
+        {hasUsableRunner(runners) ? (
           <StartPreview project={{ slug: project.slug, name: project.name }} keys={keys.data?.items ?? []} instance={limits.data?.instance} runners={runners} />
         ) : (
           <span className="flex flex-col items-start gap-1">

@@ -34,7 +34,8 @@ type ResolveResult struct {
 	Config   ResolveConfig      `json:"config"`
 	Problems []string           `json:"problems"`
 	// Template is the chosen template and ProjectDefault the project's
-	// default (milestone 4); nil when none. Template.ID is "builtin:<slug>" for a
+	// default when it applies under it (milestone 4); nil when none or
+	// when the default is the chosen template. Template.ID is "builtin:<slug>" for a
 	// built-in.
 	Template       *TemplateRef `json:"template"`
 	ProjectDefault *TemplateRef `json:"project_default"`

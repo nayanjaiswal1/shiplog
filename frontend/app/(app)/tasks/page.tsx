@@ -13,7 +13,7 @@ import { SLUG_PATTERN } from "@/lib/validation";
 import { activeWorkspace, canManage } from "@/lib/workspace";
 import { UUID } from "./ids";
 import { formatMiB, taskTypeLabel } from "./labels";
-import { duplicatePrefill, type DuplicatePrefill } from "./settings-form";
+import { duplicatePrefill, hasUsableRunner, type DuplicatePrefill } from "./settings-form";
 import { StartPreview } from "./start-preview";
 import { RepoRef, TaskStateChip } from "./state";
 
@@ -107,7 +107,7 @@ export default async function TasksPage({ searchParams }: { searchParams: Promis
   const manage = canManage(ws);
   const empty = page.items.length === 0 && !cursor && !filtered;
   // Usable runners (contracts m4 §5.3): the workspace's own, and the install's when it allows them.
-  const noRunner = !runners.items.some((r) => !r.shared || runners.install_runners !== false);
+  const noRunner = !hasUsableRunner(runners);
   const leftovers = manage ? runners.items.reduce((n, r) => n + (r.leftovers?.length ?? 0), 0) : 0;
   const view = limits.ok ? limits.data : undefined;
   // The page renders the button in one of two places; only one asks for the dialog to open.

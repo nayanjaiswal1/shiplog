@@ -2,7 +2,12 @@
 // built from them, the layers a template brings, and the API's 422 field paths mapped back to form fields.
 // openspec/changes/m3/contracts.md §3, §5.1, §7 and openspec/changes/m4/contracts.md §1, §3, §8.
 import { z } from "zod";
-import type { AgentProvider, DataChoice, SettingSource, TaskDetail, TaskLimitsView, TaskSettingsLayer, TaskTemplate, TaskType } from "@/lib/types";
+import type { AgentProvider, DataChoice, RunnerPage, SettingSource, TaskDetail, TaskLimitsView, TaskSettingsLayer, TaskTemplate, TaskType } from "@/lib/types";
+
+/** Some listed runner may take the workspace's tasks: its own, or an install runner while the workspace allows them (contracts m4 §5.3). */
+export function hasUsableRunner(runners: Pick<RunnerPage, "items" | "install_runners">): boolean {
+  return runners.items.some((r) => !r.shared || runners.install_runners !== false);
+}
 
 // Bounds of plan.Merge (backend/internal/preview/plan/plan.go).
 const MIN_MEMORY_MIB = 256;

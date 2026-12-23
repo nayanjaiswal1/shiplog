@@ -83,6 +83,27 @@ No dates: milestone 1 is there to find out how hard the rest is.
 - Resolve uses the servers of the workspace's most recently seen runner. With several runners, the claiming runner's choices may differ from what resolve showed.
 - Still open from earlier milestones: kit visibility and licence, the shiplog licence, registries for the toolchain and agent images, installing deploy/data on the real cluster. Also the real-cluster checks in m3/tasks.md section 4 (data isolation of three tasks, killing the runner at every step, UI-only growth, fair turns), which need the owner or CI.
 
+### Status of milestone 4, templates, settings, compare, many machines (2026-12-24)
+
+**Built** (branch `feat/tasks-m4`, [task list](../../openspec/changes/m4/tasks.md), [contract](../../openspec/changes/m4/contracts.md)): task templates (personal, workspace and project, a default per project, built-ins "UI change", "Bug fix" and "New feature"), layered settings (project default, template, task) with agent, model, rules, prompt text before and after, and labels; Duplicate and Compare; runner labels, draining ("Stop new tasks") and install runners shared by every workspace that allows them, with a fair claim across workspaces; three MCP tools (`create_task`, `task_status`, `send_task_message`); the dashboard pieces (Start dialog with template picker and sources, Settings → Templates, Runners and Task limits switch, task details). Review fixes of 2026-12-24: install admins are matched on the immutable GitHub account id, not the login (a renamed or unregistered login can no longer be taken over); a retry with the same idempotency key returns the first task before templates or ceilings are read again; resolve no longer reports the project default under itself when it is the chosen template; the project page offers Start preview only when a runner is usable (install runners count only while the workspace allows them); tasks stored before M4 show the built-in agent instead of a blank one.
+
+**Checked here:** `gofmt`, `go vet` (also `-tags=cluster`), `go build`, all Go tests including the Postgres DB tests, `go mod tidy`, and the frontend typecheck, lint and tests.
+
+**Unverified:** nothing has run on a cluster. The dashboard at 375 px and in both themes (4.6) needs a browser, and the real-cluster checks (section 5: labels across two runners, draining, two workspaces isolated on one install runner, prompt to delete with a template) need the owner or CI.
+
+**Open decisions (owner):**
+
+- Install admins: `SHIPLOG_INSTALL_ADMINS` is empty by default, so nobody can create install runners until the owner names the admins. It now takes numeric GitHub account ids (`users.github_id`), not logins, so a renamed login cannot be taken over.
+- Install runners are on by default for every workspace (`workspaces.install_runners DEFAULT true`). Confirm, or flip the default to opt-in. An install runner holds several workspaces' agent keys in memory and runs their tasks on one cluster, which suits trusted team self-hosting (spec §13.2) but not a public service.
+- Runner labels are set by admins in the dashboard, not reported by the runner (no protocol change). Confirm, or add a `SHIPLOG_RUNNER_LABELS` runner env.
+- The claim now uses one global advisory lock for the whole install (marked ponytail). Its ceiling is claim throughput; switch to per-workspace locks taken in id order if that becomes a bottleneck.
+- Built-in templates "Backend change" and "Try two agents" are left out until there is a backend-only type and a second agent (milestone 6). Model effort, checks, "When finished" and changing rules or labels after start are also not in M4.
+- Templates may hold env values, which every member can see. The spec only says "secrets cannot be stored in a template", and the UI warns. Decide whether to forbid env in templates entirely.
+- Only owners and admins can set a project's default template, because it changes everyone's tasks on that project. The spec only says members edit their own project templates. Confirm.
+- Compare lists changed files from the agent's `file_changed` events, not a git diff, so files changed by shell commands are missed until milestone 5's changes endpoint.
+- A UI-only task with labels waits if its shared backend is already on a runner without those labels. Confirm this edge case is acceptable.
+- Still open from earlier milestones: kit visibility and licence, the shiplog licence, registries for the toolchain and agent images, installing `deploy/data`, and all real-cluster checks (m4 tasks.md §5) that need the owner or CI.
+
 ## Order
 
 **The dashboard comes first.** From milestone 1 on, everything is started and seen in the dashboard. Each milestone adds to the same screens, so there is always something real to use.

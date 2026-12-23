@@ -3,6 +3,7 @@ import type { TaskDetail, TaskTemplate } from "@/lib/types";
 import {
   duplicatePrefill,
   EMPTY_SETTINGS,
+  hasUsableRunner,
   inheritedSettings,
   layerValues,
   mapFieldErrors,
@@ -265,5 +266,16 @@ describe("duplicate", () => {
   it("has no prefill for a task of a deleted project, and no template for a deleted one", () => {
     expect(duplicatePrefill({ ...task, project: null }, "")).toBeNull();
     expect(duplicatePrefill({ ...task, template: { id: "", name: "Gone" } }, "")?.template).toBe("");
+  });
+});
+
+describe("hasUsableRunner", () => {
+  const own = { shared: false } as never;
+  const shared = { shared: true } as never;
+  it("counts install runners only while the workspace allows them", () => {
+    expect(hasUsableRunner({ items: [], install_runners: true })).toBe(false);
+    expect(hasUsableRunner({ items: [shared], install_runners: false })).toBe(false);
+    expect(hasUsableRunner({ items: [shared], install_runners: true })).toBe(true);
+    expect(hasUsableRunner({ items: [own, shared], install_runners: false })).toBe(true);
   });
 });

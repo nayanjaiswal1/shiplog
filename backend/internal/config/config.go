@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -65,9 +66,10 @@ type Config struct {
 	// says otherwise.
 	TaskInstance  plan.Instance
 	TaskMaxQueued int
-	// InstallAdmins (milestone 4) are the lower-cased GitHub logins that
-	// may create, edit and delete install runners.
-	InstallAdmins []string
+	// InstallAdmins (milestone 4) are the numeric GitHub account ids that
+	// may create, edit and delete install runners. Ids, not logins: a login
+	// can be renamed and then registered by someone else.
+	InstallAdmins []int64
 }
 
 // Load reads and validates the environment, reporting every problem at once.
@@ -218,21 +220,17 @@ func (c *Config) validateTasks(r *envconf.Reader) {
 	}
 }
 
-// githubLoginRE is a GitHub login: letters, digits and single hyphens
-// between them, at most 39 characters.
-var githubLoginRE = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9]|-[a-z0-9]){0,38}$`)
-
-// installAdmins reads SHIPLOG_INSTALL_ADMINS: a comma list of GitHub logins,
-// trimmed and lower-cased; a bad login stops the API.
-func installAdmins(r *envconf.Reader, raw string) []string {
-	out := []string{}
-	for _, l := range splitList(raw) {
-		l = strings.ToLower(l)
-		if !githubLoginRE.MatchString(l) {
-			r.Fail("SHIPLOG_INSTALL_ADMINS: %q is not a GitHub login", l)
+// installAdmins reads SHIPLOG_INSTALL_ADMINS: a comma list of numeric
+// GitHub account ids (users.github_id); anything else stops the API.
+func installAdmins(r *envconf.Reader, raw string) []int64 {
+	out := []int64{}
+	for _, v := range splitList(raw) {
+		id, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || id <= 0 {
+			r.Fail("SHIPLOG_INSTALL_ADMINS: %q is not a numeric GitHub account id", v)
 			continue
 		}
-		out = append(out, l)
+		out = append(out, id)
 	}
 	return out
 }

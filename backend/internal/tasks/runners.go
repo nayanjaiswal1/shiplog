@@ -109,21 +109,22 @@ func canEditRunner(cur workspaces.Current, installAdmin, shared bool) bool {
 	return cur.CanManage()
 }
 
-// isInstallAdmin reports whether the user's GitHub login is in
-// SHIPLOG_INSTALL_ADMINS (case-insensitive).
+// isInstallAdmin reports whether the user's GitHub account id is in
+// SHIPLOG_INSTALL_ADMINS. It matches the immutable github_id, never the
+// login: a login can be renamed and registered by someone else.
 func (s *Service) isInstallAdmin(ctx context.Context, userID string) (bool, error) {
 	if len(s.opts.InstallAdmins) == 0 {
 		return false, nil
 	}
-	var login string
-	err := s.pool.QueryRow(ctx, `SELECT login FROM users WHERE id = $1`, userID).Scan(&login)
+	var githubID int64
+	err := s.pool.QueryRow(ctx, `SELECT github_id FROM users WHERE id = $1`, userID).Scan(&githubID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("tasks: load login: %w", err)
+		return false, fmt.Errorf("tasks: load github id: %w", err)
 	}
-	return slices.Contains(s.opts.InstallAdmins, strings.ToLower(login)), nil
+	return slices.Contains(s.opts.InstallAdmins, githubID), nil
 }
 
 // ListRunners returns one page of the runners the workspace sees (its own

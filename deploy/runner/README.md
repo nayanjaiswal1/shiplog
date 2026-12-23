@@ -216,7 +216,7 @@ There are two kinds of runner:
   add them.
 - **Install runners** ("Shared by every workspace" when adding) take tasks of every workspace
   that allows them (Settings → Task limits → "Use the install's shared runners", on by default).
-  Only install admins, the GitHub logins in the API's `SHIPLOG_INSTALL_ADMINS`, can add, edit
+  Only install admins, the GitHub accounts whose numeric ids are in the API's `SHIPLOG_INSTALL_ADMINS` (`https://api.github.com/users/<login>` shows the id), can add, edit
   or delete them.
 
 Labels (such as `gpu` or `eu`) are set on each runner in Settings → Runners. A task's

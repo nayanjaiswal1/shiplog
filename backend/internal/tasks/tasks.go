@@ -78,9 +78,9 @@ const idempotencyWindow = 24 * time.Hour
 type Options struct {
 	Instance  plan.Instance // defaults and ceilings of memory and disk
 	MaxQueued int           // queued tasks per person when no task limit says otherwise
-	// InstallAdmins are lower-cased GitHub logins that may create, edit
-	// and delete install runners (contracts m4 §5.1).
-	InstallAdmins []string
+	// InstallAdmins are the numeric GitHub account ids that may create,
+	// edit and delete install runners (contracts m4 §5.1).
+	InstallAdmins []int64
 }
 
 // Service reads and writes tasks and runners.
@@ -328,6 +328,7 @@ func (s *Service) Get(ctx context.Context, cur workspaces.Current, userID, id st
 	}
 	d.Summary = sum
 	d.Settings.Normalize()
+	fillM4Defaults(&d.Settings, d.Sources)
 	if templateName != "" {
 		d.Template = &TemplateRef{Name: templateName}
 		if templateID != nil {
@@ -382,6 +383,23 @@ func (s *Service) Get(ctx context.Context, cur workspaces.Current, userID, id st
 	return d, nil
 }
 
+// fillM4Defaults gives tasks stored before milestone 4 the agent they ran
+// (the built-in one, as loadTask assumes) and built_in sources for the
+// fields they lack, so the API agrees with the runner and Compare.
+func fillM4Defaults(st *runnerapi.Settings, src plan.Sources) {
+	if st.Agent == "" {
+		st.Agent = plan.Agents[0]
+	}
+	if src == nil {
+		return
+	}
+	for _, k := range []string{"agent", "model", "prompt_before", "prompt_after", "labels"} {
+		if _, ok := src[k]; !ok {
+			src[k] = plan.SourceBuiltIn
+		}
+	}
+}
+
 // previewURL fills a runner's link template with a task's host.
 func previewURL(tmpl, host string) string {
 	return strings.TrimRight(strings.ReplaceAll(tmpl, "{host}", host), "/")
@@ -406,6 +424,13 @@ type CreateInput struct {
 // returns that first task instead. A UI-only task gets the project repo's
 // shared backend in the same transaction (contracts m3 §5.2).
 func (s *Service) Create(ctx context.Context, cur workspaces.Current, userID string, in CreateInput) (string, error) {
+	// A retry returns the first task before anything that may have changed
+	// since (template deleted, repo removed, ceiling lowered) can refuse it.
+	if in.IdempotencyKey != "" {
+		if id, err := s.byIdempotencyKey(ctx, s.pool, cur.ID, userID, in.IdempotencyKey); err != nil || id != "" {
+			return id, err
+		}
+	}
 	p, repo, err := s.projectRepo(ctx, cur, userID, in.Project, in.Repo)
 	if err != nil {
 		return "", err
@@ -421,11 +446,6 @@ func (s *Service) Create(ctx context.Context, cur workspaces.Current, userID str
 			return "", err
 		}
 		msg = &m
-	}
-	if in.IdempotencyKey != "" {
-		if id, err := s.byIdempotencyKey(ctx, s.pool, cur.ID, userID, in.IdempotencyKey); err != nil || id != "" {
-			return id, err
-		}
 	}
 	var hasRunner, hasLabels bool
 	if err := s.pool.QueryRow(ctx,

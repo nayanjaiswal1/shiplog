@@ -46,7 +46,7 @@ func (e *env) otherOwner() workspaces.Current {
 // installRunner makes an install runner as alice, an install admin.
 func (e *env) installRunner(t *testing.T, name string, labels ...string) caller {
 	t.Helper()
-	e.s.opts.InstallAdmins = []string{"alice"}
+	e.s.opts.InstallAdmins = []int64{1} // alice's GitHub id in fakeGitHub
 	r, token, err := e.s.CreateRunner(e.ctx, e.owner, e.alice, RunnerInput{Name: name, Shared: true, Labels: labels})
 	if err != nil {
 		t.Fatal(err)
@@ -179,10 +179,10 @@ func TestTemplateMerge(t *testing.T) {
 	resolve := func(template string) (ResolveResult, error) {
 		return e.s.Resolve(e.ctx, e.owner, e.alice, CreateInput{Project: "app", Repo: "acme/app", Ref: "main", Template: template})
 	}
-	// The default chosen is applied once.
+	// The default chosen is applied once and not reported again under itself.
 	res, err := resolve(def.ID)
 	if err != nil || !slices.Equal(res.Settings.Rules, []string{"project rule"}) || res.Sources["rules.0"] != plan.SourceTemplate ||
-		res.ProjectDefault == nil || res.ProjectDefault.ID != def.ID || res.Template == nil || res.Template.ID != def.ID {
+		res.ProjectDefault != nil || res.Template == nil || res.Template.ID != def.ID {
 		t.Fatalf("default chosen: %+v %v", res, err)
 	}
 	res, err = resolve("builtin:bug-fix")
@@ -206,11 +206,21 @@ func TestTemplateMerge(t *testing.T) {
 		t.Fatalf("too long: %v", err)
 	}
 
+	keyed := in
+	keyed.IdempotencyKey = "k-template"
+	keyedID, err := e.s.Create(e.ctx, e.owner, e.alice, keyed)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := e.s.DeleteTemplate(e.ctx, e.owner, e.alice, chosen.ID); err != nil {
 		t.Fatal(err)
 	}
 	if d := e.detail(t, id); d.Template == nil || d.Template.ID != "" || d.Template.Name != "chosen" {
 		t.Fatalf("after delete: %+v", d.Template)
+	}
+	// A retry with the same key returns the first task, though its template is gone.
+	if again, err := e.s.Create(e.ctx, e.owner, e.alice, keyed); err != nil || again != keyedID {
+		t.Fatalf("retry after template delete: %q %v, want %q", again, err, keyedID)
 	}
 	// A stored layer that no longer passes is the user's to fix.
 	dbtest.Exec(t, e.pool, `UPDATE task_templates SET settings = '{"agent": "codex"}' WHERE id = $1`, def.ID)
@@ -248,6 +258,13 @@ func TestCompare(t *testing.T) {
 	}
 	if _, _, err := e.s.Compare(e.ctx, e.otherOwner(), e.carol, a, b); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("other workspace: %v", err)
+	}
+
+	// A task stored before milestone 4 has no agent; it ran the built-in one.
+	dbtest.Exec(t, e.pool, `UPDATE tasks SET settings = settings - 'agent', sources = sources - 'agent' WHERE id = $1`, b)
+	if _, sb, err := e.s.Compare(e.ctx, e.owner, e.alice, a, b); err != nil || sb.Task.Settings.Agent != plan.Agents[0] ||
+		sb.Task.Sources["agent"] != plan.SourceBuiltIn {
+		t.Fatalf("pre-m4 task: %q %q %v", sb.Task.Settings.Agent, sb.Task.Sources["agent"], err)
 	}
 }
 
@@ -344,6 +361,26 @@ func TestInstallRunners(t *testing.T) {
 	}
 	if err := e.s.DeleteRunner(e.ctx, other, e.alice, ir.ID); !errors.Is(err, ErrOpenTasks) {
 		t.Fatalf("delete with tasks of another workspace: %v", err)
+	}
+}
+
+// TestInstallAdminByGitHubID: install-admin rights follow the GitHub
+// account id, so a second account that took a configured login (rename,
+// typo) gets nothing.
+func TestInstallAdminByGitHubID(t *testing.T) {
+	e := setup(t)
+	e.s.opts.InstallAdmins = []int64{1} // alice's GitHub id
+	var imposter string
+	if err := e.pool.QueryRow(e.ctx, `INSERT INTO users (github_id, login, github_token_enc) VALUES (99, 'alice', '') RETURNING id`).Scan(&imposter); err != nil {
+		t.Fatal(err)
+	}
+	for who, want := range map[string]bool{e.alice: true, imposter: false, e.bob: false} {
+		if got, err := e.s.isInstallAdmin(e.ctx, who); err != nil || got != want {
+			t.Errorf("user %s: admin %v, %v; want %v", who, got, err, want)
+		}
+	}
+	if _, _, err := e.s.CreateRunner(e.ctx, e.owner, imposter, RunnerInput{Name: "x", Shared: true}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("imposter made an install runner: %v", err)
 	}
 }
 

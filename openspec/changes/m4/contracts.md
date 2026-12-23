@@ -67,7 +67,7 @@ Create also:
 - with a prompt: the first message body is `prompt_before`, the prompt and `prompt_after`, the non-empty ones joined with `"\n\n"`; more than `coding.MaxPrompt` bytes → 422 `fields.prompt = "Too long together with the template's text before and after it."`. The task's `agent` is `settings.agent` and `agent_model` is the request's top-level `model` when set (milestone 2 behaviour, `chooseKey`), else `settings.model`; the top-level `model` is also the first message's model;
 - with `settings.labels` that no runner usable by the workspace (§5.3) has all of → 422 `fields["settings.labels"] = "No runner has all of these labels: <labels>."` (draining runners count; the task then waits).
 
-`ResolveResult` adds `"template": {"id": uuid | "builtin:<slug>", "name"} | null` and `"project_default": {"id", "name"} | null`; a label problem is a sentence in `problems`, not an error. `Detail` adds `"template": {"id": "" | uuid | "builtin:<slug>", "name"} | null` (`id` `""` for a deleted template; a built-in's id is found by its reserved name, so Duplicate keeps it).
+`ResolveResult` adds `"template": {"id": uuid | "builtin:<slug>", "name"} | null` and `"project_default": {"id", "name"} | null` (`null` also when the default is the chosen template: it applies once, as the template); a label problem is a sentence in `problems`, not an error. `Detail` adds `"template": {"id": "" | uuid | "builtin:<slug>", "name"} | null` (`id` `""` for a deleted template; a built-in's id is found by its reserved name, so Duplicate keeps it).
 
 ### 3.3 Built-in templates
 
@@ -100,7 +100,7 @@ ponytail: changed files come from the agent's `file_changed` events, not a git d
 
 ### 5.1 Install admins and install runners
 
-- API env `SHIPLOG_INSTALL_ADMINS`: comma-separated GitHub logins, compared case-insensitively with `users.login`; default empty (nobody may make install runners). `tasks.Options` gains `InstallAdmins []string`.
+- API env `SHIPLOG_INSTALL_ADMINS`: comma-separated numeric GitHub account ids, compared with `users.github_id`; default empty (nobody may make install runners). Not logins: `users.login` is not unique and a login can be renamed and then registered by someone else. `tasks.Options` gains `InstallAdmins []int64`.
 - An install runner (`workspace_id NULL`) is created, edited and deleted only by an install admin, from any workspace.
 - `authenticate` reads `COALESCE(workspace_id::text, '')`; `caller.WorkspaceID == ""` marks an install runner. Every runner route that today filters on the caller's workspace must instead check `t.runner_id = caller` and use the task's own `workspace_id` (code download, secrets, agent key, messages, usage, resources, grow; shared backends need no route change, they read code as their oldest user through the task's own workspace). A test runs the whole runner flow of two workspaces' tasks on one install runner and shows it cannot touch a task not assigned to it.
 
@@ -173,9 +173,9 @@ Follows `docs/design-language.md` and the `ui-design` skill; loading, empty and 
 
 | Name | Default | Meaning |
 |---|---|---|
-| `SHIPLOG_INSTALL_ADMINS` | `` | GitHub logins that may create, edit and delete install runners |
+| `SHIPLOG_INSTALL_ADMINS` | `` | Numeric GitHub account ids that may create, edit and delete install runners |
 
-`internal/config` reads it (comma list, trimmed, lower-cased, each a valid GitHub login, else start fails); `cmd/shiplog/app.go` passes it in `tasks.Options.InstallAdmins`.
+`internal/config` reads it (comma list, trimmed, each a positive integer GitHub account id, else start fails); `cmd/shiplog/app.go` passes it in `tasks.Options.InstallAdmins`.
 
 ## 11. Pieces
 

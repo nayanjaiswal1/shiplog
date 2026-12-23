@@ -353,7 +353,8 @@ func (s *Service) DeleteTemplate(ctx context.Context, cur workspaces.Current, us
 // templateLayers returns the layers a task of the project gets before its
 // own: the project's default (SourceProject) unless it is the chosen one,
 // then the chosen template (SourceTemplate). chosen is nil without a
-// choice; def is the project's default, nil when it has none.
+// choice; def is the project's default when it applies as its own layer,
+// nil when the project has none or it is the chosen one.
 func (s *Service) templateLayers(ctx context.Context, workspaceID, projectID, choice string) (layers []plan.Layer, chosen, def *TemplateRef, err error) {
 	var d TemplateRef
 	var dp plan.Partial
@@ -393,7 +394,10 @@ func (s *Service) templateLayers(ctx context.Context, workspaceID, projectID, ch
 	default:
 		return nil, nil, nil, errNoTemplate
 	}
-	if def != nil && (chosen == nil || chosen.ID != def.ID) {
+	if def != nil && chosen != nil && chosen.ID == def.ID {
+		def = nil // applied once, as the chosen template
+	}
+	if def != nil {
 		layers = append(layers, plan.Layer{Source: plan.SourceProject, Partial: dp})
 	}
 	if chosen != nil {

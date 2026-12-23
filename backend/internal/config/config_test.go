@@ -1,7 +1,7 @@
 package config
 
 import (
-	"strings"
+	"slices"
 	"testing"
 
 	"github.com/nayanjaiswal1/kit/envconf"
@@ -86,14 +86,15 @@ func TestTaskSettings(t *testing.T) {
 
 func TestInstallAdmins(t *testing.T) {
 	var r envconf.Reader
-	got := installAdmins(&r, " Alice, bob-2 ,,")
-	if err := r.Err(); err != nil || len(got) != 2 || got[0] != "alice" || got[1] != "bob-2" {
+	got := installAdmins(&r, " 12, 345 ,,")
+	if err := r.Err(); err != nil || !slices.Equal(got, []int64{12, 345}) {
 		t.Fatalf("got %v, %v", got, err)
 	}
 	if got := installAdmins(&r, ""); got == nil || len(got) != 0 {
 		t.Fatalf("empty: %v", got)
 	}
-	for _, bad := range []string{"-x", "a--b", "a_b", strings.Repeat("a", 40)} {
+	// Logins are refused: a login can be renamed and taken by someone else.
+	for _, bad := range []string{"alice", "0", "-3", "1.5", "99999999999999999999"} {
 		var r envconf.Reader
 		installAdmins(&r, bad)
 		if r.Err() == nil {
