@@ -7,7 +7,7 @@ import { Button } from "@nayanjaiswal1/kit/ui/button";
 import { Card } from "@nayanjaiswal1/kit/ui/card";
 import { EmptyState } from "@nayanjaiswal1/kit/ui/empty-state";
 import { PageHeader } from "@nayanjaiswal1/kit/ui/page-header";
-import type { CompareResult, CompareSide } from "@/lib/types";
+import type { CompareSide, TaskCompareResult } from "@/lib/types";
 import { UUID } from "../ids";
 import { sourceLabel } from "../labels";
 import { RepoRef, TaskStateChip } from "../state";
@@ -78,7 +78,7 @@ export default async function ComparePage({ searchParams }: { searchParams: Prom
       </>
     );
   }
-  const res = await apiTry<CompareResult>(`/api/tasks/compare?a=${a}&b=${b}`);
+  const res = await apiTry<TaskCompareResult>(`/api/tasks/compare?a=${a}&b=${b}`);
   if (res.status === 404) notFound();
   if (!res.ok || !res.data) {
     return (

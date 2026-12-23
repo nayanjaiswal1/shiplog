@@ -332,6 +332,8 @@ func (s *Service) Get(ctx context.Context, cur workspaces.Current, userID, id st
 		d.Template = &TemplateRef{Name: templateName}
 		if templateID != nil {
 			d.Template.ID = *templateID
+		} else if b, ok := builtinByName(templateName); ok {
+			d.Template.ID = b.ID
 		}
 	}
 	if backendID != nil {
@@ -497,7 +499,7 @@ func (s *Service) Create(ctx context.Context, cur workspaces.Current, userID str
 	}
 	if chosen != nil {
 		nt.templateName = chosen.Name
-		if chosen.ID != "" {
+		if !strings.HasPrefix(chosen.ID, builtinPrefix) { // a built-in has no row; its reserved name finds it again
 			nt.templateID = &chosen.ID
 		}
 	}

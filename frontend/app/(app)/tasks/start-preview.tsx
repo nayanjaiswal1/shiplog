@@ -12,7 +12,7 @@ import { Field } from "@nayanjaiswal1/kit/ui/field";
 import { Input } from "@nayanjaiswal1/kit/ui/input";
 import { Textarea } from "@nayanjaiswal1/kit/ui/textarea";
 import { Modal } from "@/components/modal";
-import type { AgentKey, Page, ProjectSummary, ResolveResult, Runner, TaskTemplate } from "@/lib/types";
+import type { AgentKey, ProjectSummary, ResolveResult, RunnerPage, TaskTemplate } from "@/lib/types";
 import { REPO_PATTERN, SLUG_PATTERN } from "@/lib/validation";
 import { MAX_PROMPT_BYTES, promptBytes, usableKeys } from "../settings/coding-agents/rules";
 import { createTask, projectRepos, projectTemplates, resolveTask } from "./actions";
@@ -62,7 +62,7 @@ const RESOLVE_DELAY_MS = 500;
  * Labels of the runners a workspace may use (contracts m4 §5.3): its own, and the install's when it allows them.
  * ponytail: from the first page of runners only; a label only on later pages can still be typed in.
  */
-function usableLabels(runners: (Page<Runner> & { install_runners?: boolean }) | undefined): string[] {
+function usableLabels(runners: RunnerPage | undefined): string[] {
   const usable = (runners?.items ?? []).filter((r) => !r.shared || runners?.install_runners !== false);
   return [...new Set(usable.flatMap((r) => r.labels ?? []))].sort();
 }
@@ -77,7 +77,7 @@ type Props = (
   /** Defaults and ceilings of memory and disk (GET /api/task-limits); without them the inputs only say "default". */
   instance?: Instance;
   /** GET /api/runners (first page): the labels the settings offer. */
-  runners?: Page<Runner> & { install_runners?: boolean };
+  runners?: RunnerPage;
   /** Opens the dialog at once (/tasks?new=1), filled from a task when duplicating (&from=<id>). */
   initial?: { open: true; prefill?: DuplicatePrefill };
 };

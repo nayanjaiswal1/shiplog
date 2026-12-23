@@ -186,7 +186,7 @@ func TestTemplateMerge(t *testing.T) {
 		t.Fatalf("default chosen: %+v %v", res, err)
 	}
 	res, err = resolve("builtin:bug-fix")
-	if err != nil || res.Template == nil || res.Template.ID != "" || res.Template.Name != "Bug fix" ||
+	if err != nil || res.Template == nil || res.Template.ID != "builtin:bug-fix" || res.Template.Name != "Bug fix" ||
 		!slices.Equal(res.Settings.Rules, []string{"project rule", "Write a failing test first, then fix the cause."}) {
 		t.Fatalf("built-in: %+v %v", res, err)
 	}

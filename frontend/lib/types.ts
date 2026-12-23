@@ -449,7 +449,7 @@ export interface TaskDetail extends Omit<TaskSummary, "agent"> {
   /** For a shared backend: how many UI-only tasks use it; 0 otherwise. */
   ui_tasks: number;
   disk_used_mib: number;
-  /** Milestone 4: the template the task was made from; id "" for a built-in or a deleted template. */
+  /** Milestone 4: the template the task was made from; id "builtin:<slug>" for a built-in, "" for a deleted template. */
   template: TemplateRef | null;
 }
 
@@ -493,7 +493,7 @@ export interface TaskSettingsLayer {
   labels?: string[];
 }
 
-/** A template's id and name; id "" for a built-in or a deleted template. */
+/** A template's id and name; id "builtin:<slug>" for a built-in, "" for a deleted template. */
 export interface TemplateRef {
   id: string;
   name: string;
@@ -530,7 +530,8 @@ export interface CompareSide {
   turns: number;
 }
 
-export interface CompareResult {
+/** GET /api/tasks/compare (contracts m4 §4). */
+export interface TaskCompareResult {
   a: CompareSide;
   b: CompareSide;
 }

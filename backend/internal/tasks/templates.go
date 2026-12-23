@@ -51,8 +51,8 @@ type Template struct {
 	CanEdit     bool         `json:"can_edit"`
 }
 
-// TemplateRef names the template a task was made from; ID is "" for a
-// built-in or a deleted template.
+// TemplateRef names the template a task was made from; ID is
+// "builtin:<slug>" for a built-in and "" for a deleted template.
 type TemplateRef struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
@@ -74,6 +74,18 @@ var builtinTemplates = []Template{
 		Settings: plan.Partial{Type: strPtr(runnerapi.TypeFull), Rules: []string{"Write a failing test first, then fix the cause."}}},
 	{ID: builtinPrefix + "new-feature", Name: "New feature", Description: "Full stack, plan first.", Builtin: true,
 		Settings: plan.Partial{Type: strPtr(runnerapi.TypeFull), Rules: []string{"Propose a short plan and wait for my answer before writing code."}}},
+}
+
+// builtinByName finds a built-in by name, case ignored. Other templates
+// may not use these names, so a task's template_name with no template_id
+// names a built-in or a deleted template unambiguously.
+func builtinByName(name string) (Template, bool) {
+	for _, t := range builtinTemplates {
+		if strings.EqualFold(t.Name, name) {
+			return t, true
+		}
+	}
+	return Template{}, false
 }
 
 func builtinTemplate(id string) (Template, bool) {
@@ -364,7 +376,7 @@ func (s *Service) templateLayers(ctx context.Context, workspaceID, projectID, ch
 		if !ok {
 			return nil, nil, nil, errNoTemplate
 		}
-		c, cp = TemplateRef{Name: b.Name}, b.Settings
+		c, cp = TemplateRef{ID: b.ID, Name: b.Name}, b.Settings
 		chosen = &c
 	case users.ValidUUID(choice):
 		err := s.pool.QueryRow(ctx,
@@ -425,6 +437,8 @@ func templateTextProblems(name, description *string, fields map[string]string) {
 		*name = strings.TrimSpace(*name)
 		if *name == "" || utf8.RuneCountInString(*name) > 100 || !utf8.ValidString(*name) || strings.ContainsRune(*name, 0) {
 			fields["name"] = "Name is required (max 100 characters)."
+		} else if _, ok := builtinByName(*name); ok {
+			fields["name"] = "A built-in template has this name."
 		}
 	}
 	if description != nil {

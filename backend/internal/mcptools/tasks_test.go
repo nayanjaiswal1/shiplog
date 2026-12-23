@@ -186,7 +186,7 @@ func TestTaskToolsDB(t *testing.T) {
 	if _, err := call("create_task", args); toolMsg(t, err) != "This workspace has no runner yet. Add one in Settings → Runners." {
 		t.Fatalf("no runner: %v", err)
 	}
-	if _, _, err := ts.CreateRunner(ctx, workspaces.Current{ID: team, Role: workspaces.RoleOwner}, alice, "r1"); err != nil {
+	if _, _, err := ts.CreateRunner(ctx, workspaces.Current{ID: team, Role: workspaces.RoleOwner}, alice, tasks.RunnerInput{Name: "r1"}); err != nil {
 		t.Fatal(err)
 	}
 	created, err := call("create_task", args)
@@ -229,5 +229,21 @@ func TestTaskToolsDB(t *testing.T) {
 	}
 	if _, err := call("create_task", `{"project":"app","prompt":"x","ref":"nope"}`); toolMsg(t, err) != "ref: No such branch or tag on GitHub." {
 		t.Fatalf("bad ref: %v", err)
+	}
+
+	fromTpl, err := call("create_task", `{"project":"app","prompt":"Fix the crash.","template":"builtin:bug-fix"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tplID, _ := fromTpl["id"].(string)
+	st, err = call("task_status", `{"task":"`+tplID+`"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tpl, _ := st["template"].(map[string]any); tpl["id"] != "builtin:bug-fix" || tpl["name"] != "Bug fix" {
+		t.Fatalf("task_status template = %v", st["template"])
+	}
+	if _, err := call("create_task", `{"project":"app","prompt":"x","template":"builtin:nope"}`); toolMsg(t, err) != "template: No such template for this project." {
+		t.Fatalf("unknown template: %v", err)
 	}
 }

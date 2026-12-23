@@ -34,7 +34,7 @@ type ResolveResult struct {
 	Config   ResolveConfig      `json:"config"`
 	Problems []string           `json:"problems"`
 	// Template is the chosen template and ProjectDefault the project's
-	// default (milestone 4); nil when none. Template.ID is "" for a
+	// default (milestone 4); nil when none. Template.ID is "builtin:<slug>" for a
 	// built-in.
 	Template       *TemplateRef `json:"template"`
 	ProjectDefault *TemplateRef `json:"project_default"`
@@ -106,7 +106,9 @@ func (s *Service) Resolve(ctx context.Context, cur workspaces.Current, userID st
 		 ORDER BY r.last_seen_at DESC, r.id LIMIT 1`,
 		cur.ID, settings.Labels).Scan(&servers)
 	if errors.Is(err, pgx.ErrNoRows) {
-		res.Problems = append(res.Problems, "No runner of this workspace has checked in yet, so its data servers are not known.")
+		if hasLabels || len(settings.Labels) == 0 { // else the label sentence already says it
+			res.Problems = append(res.Problems, "No runner of this workspace has checked in yet, so its data servers are not known.")
+		}
 		return res, nil
 	}
 	if err != nil {

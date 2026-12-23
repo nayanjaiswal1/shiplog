@@ -694,6 +694,11 @@ func TestResolve(t *testing.T) {
 	if res := resolve(in); len(res.Problems) != 0 || len(res.Choices) != 2 || res.Choices[1].Mode != "shared" {
 		t.Fatalf("planned: %+v", res)
 	}
+	labelled := in
+	labelled.Settings = plan.Partial{Labels: &[]string{"gpu"}}
+	if res := resolve(labelled); len(res.Problems) != 1 || !has(res, "No runner has all of these labels") {
+		t.Fatalf("labels nobody has, said once: %+v", res)
+	}
 	e.pollWith(t, a, runnerapi.PollRequest{Servers: runnerapi.Servers{PostgresMajor: 17}})
 	shared := in
 	shared.Settings = plan.Partial{Data: &plan.PartialData{Postgres: ptr("shared")}}

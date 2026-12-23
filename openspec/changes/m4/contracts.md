@@ -50,7 +50,7 @@ Sources keys added: `agent`, `model`, `prompt_before`, `prompt_after`, `labels`,
 ```
 
 - `GET /api/task-templates?project=<slug>&cursor=` → `{"items": [Template], "next_cursor": "", "builtin": [Template]}`. Without `project`: workspace templates and the templates of every project the caller can see (`projects.Visible`). With `project`: workspace templates and that project's (422 `fields.project` when not visible). Keyset `(updated_at, id)` newest first, page 50. `builtin` is the fixed list of §3.3 on every page (`builtin: true`, `project` and `created_by` null, `can_edit` false, times zero).
-- `POST /api/task-templates` body `{"name", "description", "project": "" | slug, "settings": Partial, "is_default": bool}` → 201 `Template`. Name trimmed 1..100 (`fields.name`), description ≤ 500 (`fields.description`), settings `plan.ParseLayer` then `plan.Merge(inst, {SourceTemplate, p})` only as a check (422 `fields.<FieldError.Field>`), project visible (`fields.project`), `is_default` only with a project (`fields.is_default`). Duplicate name → 409 `{code: "template_exists", message: "A template with this name already exists here."}`.
+- `POST /api/task-templates` body `{"name", "description", "project": "" | slug, "settings": Partial, "is_default": bool}` → 201 `Template`. Name trimmed 1..100 and not a built-in's name, case ignored (`fields.name`; so a task's `template_name` with no `template_id` names a built-in or a deleted template unambiguously), description ≤ 500 (`fields.description`), settings `plan.ParseLayer` then `plan.Merge(inst, {SourceTemplate, p})` only as a check (422 `fields.<FieldError.Field>`), project visible (`fields.project`), `is_default` only with a project (`fields.is_default`). Duplicate name → 409 `{code: "template_exists", message: "A template with this name already exists here."}`.
 - `PATCH /api/task-templates/{id}` body: any of `name`, `description`, `settings` (replaces the whole layer), `is_default` → 200 `Template`. The project never changes.
 - `DELETE /api/task-templates/{id}` → 204. Tasks keep `template_name`; `template_id` becomes NULL.
 - Rights: workspace template: create, edit, delete by owners and admins. Project template: create by any member who can see the project; edit and delete by its creator or owners and admins. Setting `is_default` (true or false) by owners and admins only. 403 `ErrForbidden` otherwise; a template the caller cannot see is 404. Making a template the default clears the project's previous default in the same transaction.
@@ -64,10 +64,10 @@ Layers, in order: the project's default template (`SourceProject`) when one exis
 Create also:
 
 - sets `tasks.template_id` (uuid or NULL) and `template_name`;
-- with a prompt: the first message body is `prompt_before`, the prompt and `prompt_after`, the non-empty ones joined with `"\n\n"`; more than `coding.MaxPrompt` bytes → 422 `fields.prompt = "Too long together with the template's text before and after it."`. The task's `agent` is `settings.agent` and `agent_model` is `settings.model`; the request's top-level `model` stays the first message's model (`""` = the task's);
+- with a prompt: the first message body is `prompt_before`, the prompt and `prompt_after`, the non-empty ones joined with `"\n\n"`; more than `coding.MaxPrompt` bytes → 422 `fields.prompt = "Too long together with the template's text before and after it."`. The task's `agent` is `settings.agent` and `agent_model` is the request's top-level `model` when set (milestone 2 behaviour, `chooseKey`), else `settings.model`; the top-level `model` is also the first message's model;
 - with `settings.labels` that no runner usable by the workspace (§5.3) has all of → 422 `fields["settings.labels"] = "No runner has all of these labels: <labels>."` (draining runners count; the task then waits).
 
-`ResolveResult` adds `"template": {"id": "" | uuid, "name"} | null` and `"project_default": {"id", "name"} | null`; a label problem is a sentence in `problems`, not an error. `Detail` adds `"template": {"id": "" | uuid, "name"} | null` (`id` `""` for a built-in or a deleted template).
+`ResolveResult` adds `"template": {"id": uuid | "builtin:<slug>", "name"} | null` and `"project_default": {"id", "name"} | null`; a label problem is a sentence in `problems`, not an error. `Detail` adds `"template": {"id": "" | uuid | "builtin:<slug>", "name"} | null` (`id` `""` for a deleted template; a built-in's id is found by its reserved name, so Duplicate keeps it).
 
 ### 3.3 Built-in templates
 
@@ -102,7 +102,7 @@ ponytail: changed files come from the agent's `file_changed` events, not a git d
 
 - API env `SHIPLOG_INSTALL_ADMINS`: comma-separated GitHub logins, compared case-insensitively with `users.login`; default empty (nobody may make install runners). `tasks.Options` gains `InstallAdmins []string`.
 - An install runner (`workspace_id NULL`) is created, edited and deleted only by an install admin, from any workspace.
-- `authenticate` reads `COALESCE(workspace_id::text, '')`; `caller.WorkspaceID == ""` marks an install runner. Every runner route that today filters on the caller's workspace must instead check `t.runner_id = caller` and use the task's own `workspace_id` (code download, secrets, agent key, messages, usage, resources, grow, backend users). A test runs the whole runner flow of two workspaces' tasks on one install runner and shows it cannot touch a task not assigned to it.
+- `authenticate` reads `COALESCE(workspace_id::text, '')`; `caller.WorkspaceID == ""` marks an install runner. Every runner route that today filters on the caller's workspace must instead check `t.runner_id = caller` and use the task's own `workspace_id` (code download, secrets, agent key, messages, usage, resources, grow; shared backends need no route change, they read code as their oldest user through the task's own workspace). A test runs the whole runner flow of two workspaces' tasks on one install runner and shows it cannot touch a task not assigned to it.
 
 ### 5.2 Runner routes
 
@@ -184,6 +184,6 @@ Follows `docs/design-language.md` and the `ui-design` skill; loading, empty and 
 | `api` | `backend/internal/tasks/**`, `backend/internal/config/config.go` (+ test), `backend/cmd/shiplog/app.go` |
 | `runner` | `backend/internal/preview/runner/**`, `deploy/runner/**`, `docs/tasks/design.md` (§16.2 only) |
 | `mcp` | `backend/internal/mcptools/**` |
-| `web` | `frontend/app/(app)/tasks/**`, `frontend/app/(app)/settings/templates/**`, `frontend/app/(app)/settings/runners/**`, `frontend/app/(app)/settings/limits/**`, `frontend/app/(app)/projects/[slug]/page.tsx` (only the `StartPreview` use), `frontend/components/nav-links.tsx`, `frontend/lib/types.ts` |
+| `web` | `frontend/app/(app)/tasks/**`, `frontend/app/(app)/settings/templates/**`, `frontend/app/(app)/settings/runners/**`, `frontend/app/(app)/settings/limits/**`, `frontend/app/(app)/projects/[slug]/page.tsx` (only the `StartPreview` use and its `/api/runners` fetch, typed `RunnerPage` so `install_runners` reaches the label list), `frontend/components/nav-links.tsx`, `frontend/lib/types.ts` |
 
 Shared files (the table at the top) belong to nobody: a piece that finds one wrong stops and reports it instead of editing it.

@@ -701,8 +701,8 @@ func TestValidRef(t *testing.T) {
 		"main": true, "feature/x-1": true, mainSHA: true, "v1.2.3": true,
 		"": false, "a..b": false, "-x": false, "a b": false, "a~1": false, "x.lock": false, "a/": false, "@{-1}": false, "a\x00": false,
 	} {
-		if validRef(ref) != want {
-			t.Errorf("validRef(%q) = %v", ref, !want)
+		if ValidRef(ref) != want {
+			t.Errorf("ValidRef(%q) = %v", ref, !want)
 		}
 	}
 }

@@ -57,6 +57,36 @@ func writeSettingsError(w http.ResponseWriter, err error) bool {
 	return true
 }
 
+// UserMessage is the sentence the HTTP API answers for err, as
+// "<field>: <message>" for a field error, for callers outside HTTP (MCP);
+// ok is false for an internal error.
+func UserMessage(err error) (msg string, ok bool) {
+	var ae apiError
+	if errors.As(err, &ae) {
+		if ae.field != "" {
+			return ae.field + ": " + ae.msg, true
+		}
+		return ae.msg, true
+	}
+	var fe *plan.FieldError
+	if errors.As(err, &fe) {
+		return fe.Field + ": " + fe.Message, true
+	}
+	if errors.Is(err, ErrQueueFull) {
+		return err.Error(), true // queueFull carries the person's count
+	}
+	for target, spec := range errSpecs {
+		if !errors.Is(err, target) {
+			continue
+		}
+		for field, m := range spec.Fields {
+			return field + ": " + m, true
+		}
+		return spec.Message, spec.Message != ""
+	}
+	return "", false
+}
+
 // Routes mounts /tasks, /agent-keys and /runners; the caller wraps them in
 // auth, CSRF and workspaces.Middleware.
 func (s *Service) Routes(r chi.Router) {
@@ -169,9 +199,9 @@ type createRequest struct {
 	Template string `json:"template"`
 }
 
-// validRef is a git branch or tag name: no spaces, control characters or
+// ValidRef reports whether s is a git branch or tag name: no spaces, control characters or
 // the characters git forbids, no "..", not starting with "-" or "/".
-func validRef(s string) bool {
+func ValidRef(s string) bool {
 	if s == "" || len(s) > 255 || strings.Contains(s, "..") || strings.Contains(s, "@{") ||
 		strings.HasPrefix(s, "-") || strings.HasPrefix(s, "/") || strings.HasSuffix(s, "/") ||
 		strings.HasSuffix(s, ".lock") || strings.HasSuffix(s, ".") || !utf8.ValidString(s) {
@@ -201,7 +231,7 @@ func (s *Service) decodeCreate(w http.ResponseWriter, r *http.Request, forCreate
 	if !manifest.ValidRepo(in.Repo) {
 		fields["repo"] = "Choose a repo as owner/name."
 	}
-	if !validRef(in.Ref) {
+	if !ValidRef(in.Ref) {
 		fields["ref"] = "Enter a branch or tag."
 	}
 	settings, err := plan.ParseLayer(req.Settings)

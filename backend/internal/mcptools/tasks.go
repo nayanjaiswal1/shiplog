@@ -6,13 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/nayanjaiswal1/kit/mcp"
 	"github.com/nayanjaiswal1/kit/pagination"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/coding"
-	"github.com/nayanjaiswal1/shiplog/backend/internal/github"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/manifest"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/plan"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/projects"
@@ -28,21 +26,6 @@ const (
 	statusBodyMax  = 500
 )
 
-// taskErrs are the HTTP API's sentences for the errors a model can act on
-// (tasks.errSpecs); a field error is "<field>: <message>".
-var taskErrs = []struct {
-	err error
-	msg string
-}{
-	{tasks.ErrNoRunner, "This workspace has no runner yet. Add one in Settings → Runners."},
-	{tasks.ErrNoRef, "ref: No such branch or tag on GitHub."},
-	{tasks.ErrRepoNotInProject, "repo: This repo is not part of the project."},
-	{tasks.ErrNoProject, "project: No such project."},
-	{tasks.ErrForbidden, "Your role in this workspace does not allow that."},
-	{github.ErrUnauthorized, "GitHub rejected your token. Sign in again."},
-	{github.ErrForbidden, "shiplog cannot read this repo on GitHub."},
-}
-
 // taskErr turns a tasks error into a message for the model; an unknown
 // error stays internal. id names the task for ErrNotFound.
 func taskErr(err error, id string) error {
@@ -52,17 +35,8 @@ func taskErr(err error, id string) error {
 	if errors.Is(err, tasks.ErrNotFound) {
 		return mcp.Errorf("no task " + id)
 	}
-	if errors.Is(err, tasks.ErrQueueFull) {
-		return mcp.Errorf(err.Error()) // the person's queue count, as the API says it
-	}
-	var fe *plan.FieldError
-	if errors.As(err, &fe) {
-		return mcp.Errorf(fe.Field + ": " + fe.Message)
-	}
-	for _, e := range taskErrs {
-		if errors.Is(err, e.err) {
-			return mcp.Errorf(e.msg)
-		}
+	if msg, ok := tasks.UserMessage(err); ok {
+		return mcp.Errorf(msg)
 	}
 	return err
 }
@@ -114,24 +88,6 @@ func cutUTF8(s string, n int) string {
 	return s[:n]
 }
 
-// validRef mirrors the HTTP API's ref check: the ref goes into GitHub URL
-// paths, so ".." and the characters git forbids are refused here.
-// ponytail: copy of tasks.validRef (unexported); delete it once tasks
-// exports the check or Service.Create validates refs itself.
-func validRef(s string) bool {
-	if s == "" || len(s) > 255 || strings.Contains(s, "..") || strings.Contains(s, "@{") ||
-		strings.HasPrefix(s, "-") || strings.HasPrefix(s, "/") || strings.HasSuffix(s, "/") ||
-		strings.HasSuffix(s, ".lock") || strings.HasSuffix(s, ".") || !utf8.ValidString(s) {
-		return false
-	}
-	for _, c := range s {
-		if c <= ' ' || c == 0x7f || strings.ContainsRune(`~^:?*[\`, c) || unicode.IsSpace(c) {
-			return false
-		}
-	}
-	return true
-}
-
 // validTemplate is "" (none), a template id or "builtin:<slug>".
 func validTemplate(s string) bool {
 	if s == "" || users.ValidUUID(s) {
@@ -179,7 +135,7 @@ func createInput(raw json.RawMessage) (tasks.CreateInput, error) {
 		return in, mcp.Errorf("project must be a slug from list_projects")
 	case in.Repo != "" && !manifest.ValidRepo(in.Repo):
 		return in, mcp.Errorf("repo: Choose a repo as owner/name.")
-	case in.Ref != "" && !validRef(in.Ref):
+	case in.Ref != "" && !tasks.ValidRef(in.Ref):
 		return in, mcp.Errorf("ref: Enter a branch or tag.")
 	case utf8.RuneCountInString(in.Title) > 200 || !utf8.ValidString(in.Title):
 		return in, mcp.Errorf("title: Use at most 200 characters.")

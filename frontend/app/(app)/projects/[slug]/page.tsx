@@ -7,7 +7,7 @@ import { Card } from "@nayanjaiswal1/kit/ui/card";
 import { EmptyState } from "@nayanjaiswal1/kit/ui/empty-state";
 import { PageHeader } from "@nayanjaiswal1/kit/ui/page-header";
 import { RelativeTime } from "@/components/relative-time";
-import type { AgentKey, Page, ProjectDetail, Runner, TaskLimitsView } from "@/lib/types";
+import type { AgentKey, Page, ProjectDetail, RunnerPage, TaskLimitsView } from "@/lib/types";
 import { activeWorkspace, canManage } from "@/lib/workspace";
 import { StartPreview } from "../../tasks/start-preview";
 import { AddRepoForm } from "./add-repo-form";
@@ -31,7 +31,7 @@ export default async function ProjectPage({ params }: Params) {
   const [{ project, versions, unreleased }, ws, runners, keys, limits] = await Promise.all([
     apiGet<ProjectDetail>(`/api/projects/${encodeURIComponent(slug)}`),
     activeWorkspace(),
-    apiGet<Page<Runner>>("/api/runners"),
+    apiGet<RunnerPage>("/api/runners"),
     apiTry<Page<AgentKey>>("/api/agent-keys"),
     apiTry<TaskLimitsView>("/api/task-limits"),
   ]);
