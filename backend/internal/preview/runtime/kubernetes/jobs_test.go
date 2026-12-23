@@ -82,13 +82,15 @@ func TestEnsureJobObjects(t *testing.T) {
 		t.Errorf("data egress = %+v", data)
 	}
 
-	// A service with code also unpacks the prepared archive.
+	// A service with code fills the code volume, prepared archive first.
 	web, err := c.AppsV1().Deployments(s.Namespace).Get(ctx, "web", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	checkDeployment(t, web, s.Services[0])
-	checkPrepared(t, "web", web.Spec.Template.Spec.InitContainers[1], true)
+	if got := envOf(web.Spec.Template.Spec.InitContainers[1])["PREPARED_URL"]; got != preparedURL {
+		t.Errorf("web: PREPARED_URL = %q", got)
+	}
 
 	// NoCode: no code container or volume, runs in /.
 	rd, err := c.AppsV1().Deployments(s.Namespace).Get(ctx, "redis", metav1.GetOptions{})

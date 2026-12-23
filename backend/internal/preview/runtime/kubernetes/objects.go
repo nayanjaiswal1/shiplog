@@ -173,12 +173,13 @@ func quotaAC(ns string, labels map[string]string, lim runtime.Limits) *corev1ac.
 			corev1.ResourceRequestsMemory:           mib(lim.MemoryMiB),
 			corev1.ResourceLimitsCPU:                milli(lim.CPUMilli),
 			corev1.ResourceRequestsCPU:              milli(lim.CPUMilli),
-			corev1.ResourceLimitsEphemeralStorage:   mib(lim.DiskMiB),
-			corev1.ResourceRequestsEphemeralStorage: mib(lim.DiskMiB),
+			corev1.ResourceLimitsEphemeralStorage:   mib(ephemeralMiB(lim)),
+			corev1.ResourceRequestsEphemeralStorage: mib(ephemeralMiB(lim)),
+			corev1.ResourceRequestsStorage:          mib(claimMiB(lim)),
 			corev1.ResourcePods:                     count(lim.Pods),
 			corev1.ResourceServicesLoadBalancers:    count(0),
 			corev1.ResourceServicesNodePorts:        count(0),
-			corev1.ResourcePersistentVolumeClaims:   count(0),
+			corev1.ResourcePersistentVolumeClaims:   count(1),
 		}))
 }
 
@@ -204,8 +205,10 @@ func tcpPort(p int32) *networkingv1ac.NetworkPolicyPortApplyConfiguration {
 	return networkingv1ac.NetworkPolicyPort().WithProtocol(corev1.ProtocolTCP).WithPort(intstr.FromInt32(p))
 }
 
-// networkPolicyAC is the task's "default" rule. With a DataNamespace, task
-// pods may also reach the shared data pods there, on 5432 and 9000 only.
+// networkPolicyAC is the task's "default" rule. Task pods reach the runner
+// pods on the code port and, with a GatewayPort, the model gateway's port.
+// With a DataNamespace, task pods may also reach the shared data pods
+// there, on 5432 and 9000 only.
 func networkPolicyAC(ns string, labels map[string]string, set Settings) *networkingv1ac.NetworkPolicyApplyConfiguration {
 	sameNS := networkingv1ac.NetworkPolicyPeer().WithPodSelector(metav1ac.LabelSelector())
 	runner := networkingv1ac.NetworkPolicyPeer().
@@ -217,12 +220,16 @@ func networkPolicyAC(ns string, labels map[string]string, set Settings) *network
 	internet := networkingv1ac.NetworkPolicyPeer().
 		WithIPBlock(networkingv1ac.IPBlock().WithCIDR("0.0.0.0/0").WithExcept(blockedRanges...))
 
+	runnerPorts := []*networkingv1ac.NetworkPolicyPortApplyConfiguration{tcpPort(int32(set.CodePort))}
+	if set.GatewayPort != 0 {
+		runnerPorts = append(runnerPorts, tcpPort(int32(set.GatewayPort)))
+	}
 	egress := []*networkingv1ac.NetworkPolicyEgressRuleApplyConfiguration{
 		networkingv1ac.NetworkPolicyEgressRule().WithTo(dns).WithPorts(
 			networkingv1ac.NetworkPolicyPort().WithProtocol(corev1.ProtocolUDP).WithPort(intstr.FromInt32(53)),
 			tcpPort(53),
 		),
-		networkingv1ac.NetworkPolicyEgressRule().WithTo(runner).WithPorts(tcpPort(int32(set.CodePort))),
+		networkingv1ac.NetworkPolicyEgressRule().WithTo(runner).WithPorts(runnerPorts...),
 		networkingv1ac.NetworkPolicyEgressRule().WithTo(sameNS),
 		networkingv1ac.NetworkPolicyEgressRule().WithTo(internet),
 	}
@@ -313,10 +320,11 @@ type share struct {
 	DiskMiB  int
 }
 
-// shareOf splits the limits over the task's pods (services and Jobs).
+// shareOf splits the limits over the task's pods (services and Jobs); the
+// disk split is the ephemeral half, the code volume holds the other.
 func shareOf(lim runtime.Limits, pods int) share {
 	pods = max(pods, 1)
-	return share{CPUMilli: lim.CPUMilli / pods, DiskMiB: lim.DiskMiB / pods}
+	return share{CPUMilli: lim.CPUMilli / pods, DiskMiB: ephemeralMiB(lim) / pods}
 }
 
 func mount(volume, at string) *corev1ac.VolumeMountApplyConfiguration {
@@ -356,6 +364,9 @@ type podParts struct {
 	memMiB  int  // the pod's main container memory
 	code    bool // has the code volume and code init container
 	prepare bool // the code init container also unpacks Spec.PreparedURL
+	// svc is set for a service's pod: with code it mounts the task's code
+	// volume (volume.go) instead of a per-pod code emptyDir.
+	svc *runtime.Service
 }
 
 func (p podParts) initCPU() int { return min(initCPUMilli, p.sh.CPUMilli) }
@@ -368,10 +379,19 @@ func (p podParts) podSpec() *corev1ac.PodSpecApplyConfiguration {
 		waitForRulesContainer(p.helper, p.api, waitTriesTask, p.initMem(), p.initCPU(), p.sh.DiskMiB),
 	}
 	vols := []*corev1ac.VolumeApplyConfiguration{
-		corev1ac.Volume().WithName("home").WithEmptyDir(corev1ac.EmptyDirVolumeSource().WithSizeLimit(mib(p.sh.DiskMiB / 4))),
 		corev1ac.Volume().WithName("tmp").WithEmptyDir(corev1ac.EmptyDirVolumeSource().WithSizeLimit(mib(p.sh.DiskMiB / 4))),
 	}
-	if p.code {
+	if p.svc == nil || !p.svc.PersistentHome {
+		vols = append([]*corev1ac.VolumeApplyConfiguration{
+			corev1ac.Volume().WithName("home").WithEmptyDir(corev1ac.EmptyDirVolumeSource().WithSizeLimit(mib(p.sh.DiskMiB / 4))),
+		}, vols...)
+	}
+	if p.code && p.svc != nil {
+		inits = append(inits, p.volumeContainer())
+		vols = append([]*corev1ac.VolumeApplyConfiguration{
+			corev1ac.Volume().WithName("code").WithPersistentVolumeClaim(corev1ac.PersistentVolumeClaimVolumeSource().WithClaimName(claimName)),
+		}, vols...)
+	} else if p.code {
 		envs := env("CODE_URL", p.spec.CodeURL)
 		mounts := []*corev1ac.VolumeMountApplyConfiguration{mount("code", codeDir)}
 		if p.prepare && p.spec.PreparedURL != "" {
@@ -398,6 +418,8 @@ func (p podParts) mainResources() *corev1ac.ResourceRequirementsApplyConfigurati
 	return resources(p.memMiB, p.sh.CPUMilli, min(100, p.sh.CPUMilli), p.sh.DiskMiB, min(64, p.sh.DiskMiB))
 }
 
+// deploymentAC is a service's Deployment. A Port 0 service (the agent) has
+// no port and no probes: it is ready once its container runs.
 func deploymentAC(ns string, labels map[string]string, svc runtime.Service, parts podParts) *appsv1ac.DeploymentApplyConfiguration {
 	port := int32(svc.Port)
 
@@ -424,11 +446,13 @@ func deploymentAC(ns string, labels map[string]string, svc runtime.Service, part
 		WithCommand("sh", "-c", svc.Run).
 		WithWorkingDir(dir).
 		WithEnv(homeEnv(svc.Env)...).
-		WithPorts(corev1ac.ContainerPort().WithName("http").WithContainerPort(port).WithProtocol(corev1.ProtocolTCP)).
-		WithVolumeMounts(workMounts(!svc.NoCode)...).
-		WithResources(parts.mainResources()).
-		WithReadinessProbe(handler(corev1ac.Probe()).WithPeriodSeconds(period).WithFailureThreshold(3)).
-		WithStartupProbe(handler(corev1ac.Probe()).WithPeriodSeconds(period).WithFailureThreshold(startupTries)))
+		WithVolumeMounts(serviceMounts(svc)...).
+		WithResources(parts.mainResources()))
+	if port != 0 {
+		main.WithPorts(corev1ac.ContainerPort().WithName("http").WithContainerPort(port).WithProtocol(corev1.ProtocolTCP)).
+			WithReadinessProbe(handler(corev1ac.Probe()).WithPeriodSeconds(period).WithFailureThreshold(3)).
+			WithStartupProbe(handler(corev1ac.Probe()).WithPeriodSeconds(period).WithFailureThreshold(startupTries))
+	}
 
 	return appsv1ac.Deployment(svc.Name, ns).WithLabels(labels).
 		WithSpec(appsv1ac.DeploymentSpec().

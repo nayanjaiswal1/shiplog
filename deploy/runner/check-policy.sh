@@ -35,6 +35,9 @@ service() { # name, extra spec lines
 rolebinding() { # name, role, subject name
   printf 'apiVersion: rbac.authorization.k8s.io/v1\nkind: RoleBinding\nmetadata: { name: %s, namespace: %s }\nroleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: %s }\nsubjects: [{ kind: ServiceAccount, name: %s, namespace: shiplog-runner }]\n' "$1" "$ns" "$2" "$3" | kubectl $as apply -f -
 }
+claim() { # namespace, name: a 1 MiB PersistentVolumeClaim, created as the runner
+  printf 'apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata: { name: %s, namespace: %s }\nspec:\n  accessModes: [ReadWriteOnce]\n  resources: { requests: { storage: 1Mi } }\n' "$2" "$1" | kubectl $as create -f -
+}
 apply_namespace() { # name, labels (flow mapping), applied as the runner
   printf 'apiVersion: v1\nkind: Namespace\nmetadata: { name: %s, labels: %s }\n' "$1" "$2" | kubectl $as apply -f -
 }
@@ -73,6 +76,17 @@ allowed "deleting a Secret in $ns" kubectl $as -n "$ns" delete secret s
 allowed "deleting a Job in $ns" kubectl $as -n "$ns" delete job j --cascade=background
 denied "Secret in \"default\"" kubectl $as -n default create secret generic x --from-literal=K=v
 denied "Job in \"default\"" kubectl $as -n default create job x --image=busybox:1.37 -- true
+# The code volume and exec (milestone 2): only in the runner's namespaces.
+allowed "PersistentVolumeClaim in $ns" claim "$ns" code
+allowed "reading PersistentVolumeClaims in $ns" kubectl $as -n "$ns" get pvc
+allowed "deleting a PersistentVolumeClaim in $ns" kubectl $as -n "$ns" delete pvc code --wait=false
+denied 'PersistentVolumeClaim in "default"' claim default x
+denied 'PersistentVolumeClaim in "shiplog-policy-victim"' claim shiplog-policy-victim x
+denied 'reading PersistentVolumeClaims cluster-wide' kubectl $as get pvc -A
+denied 'reading PersistentVolumes' kubectl $as get pv
+kubectl -n shiplog-policy-victim run victim --image=busybox:1.37 --restart=Never -- sleep 600 >/dev/null
+kubectl -n shiplog-policy-victim wait --for=condition=Ready pod/victim --timeout=120s >/dev/null
+denied 'exec into a pod in "shiplog-policy-victim"' kubectl $as -n shiplog-policy-victim exec victim -- true
 refused "dropping Pod Security from $ns" kubectl $as label namespace "$ns" pod-security.kubernetes.io/enforce-
 allowed "deleting $ns" kubectl $as delete namespace "$ns" --wait=false
 

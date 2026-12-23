@@ -3,8 +3,10 @@
 # from that ClusterRole, bound in each "sl-<instance>-" namespace by a RoleBinding the runner
 # creates there, so the runner cannot read pods, logs or Deployments of other apps. Secrets only
 # inside task namespaces, and only create and delete (a Job's secret variables): the runner never
-# reads one back. No configmaps, exec or volumes anywhere. admission.yaml narrows every write,
-# RoleBindings included, to the runner's own namespaces.
+# reads one back. Inside task namespaces only: the task's code volume (PersistentVolumeClaims)
+# and exec into its pods (the coding agent, milestone 2). No configmaps anywhere, and no
+# PersistentVolumes. admission.yaml narrows every write, exec and RoleBindings included, to the
+# runner's own namespaces.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -53,6 +55,14 @@ rules:
   - apiGroups: [""]
     resources: [secrets]
     verbs: [create, delete]
+  # The task's code volume, created once and never changed; the quota allows one.
+  - apiGroups: [""]
+    resources: [persistentvolumeclaims]
+    verbs: [get, list, create, delete]
+  # The agent runs in its pod through exec (get for WebSocket, create for SPDY).
+  - apiGroups: [""]
+    resources: [pods/exec]
+    verbs: [create, get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
