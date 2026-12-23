@@ -175,7 +175,10 @@ func (c *cli) exec(ctx context.Context, ns, svc string, e runtime.Exec) (int, er
 	}
 	if len(e.Command) == 3 && e.Command[2] == killScript {
 		c.mu.Lock()
-		pass := strings.SplitN(c.ins[len(c.ins)-1], "\n", 2)[0]
+		pass := "" // a stop before the turn's exec started kills with no pass
+		if len(c.ins) > 0 {
+			pass = strings.SplitN(c.ins[len(c.ins)-1], "\n", 2)[0]
+		}
 		c.mu.Unlock()
 		code, _ := callGateway(c.gw, pass, "claude-sonnet-4-5")
 		c.mu.Lock()

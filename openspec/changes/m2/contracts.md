@@ -108,18 +108,18 @@ type TaskAgent = { provider: "claude"; model: string;
 
 **Poll answer.** `Task.Agent` is set when `tasks.agent <> ''`: `provider`, `model` = `agent_model`, `session` = `agent_session`, `key` = `{id, version}` when `agent_key_id` is set, the key is not paused and usable by the task's creator in its project (ponytail: the creator stands in for "who sent the message" for usability), else null; `messages` = queued and running, oldest first, ≤ 21. Body strings are sent as stored. A task desired deleted has `agent.messages = []`.
 
-**`POST PathAgentKey`** (`AgentKeyRequest` → `AgentKeyResponse`): 409 unless the task is desired running, not closed, `key_id` = its `agent_key_id`, and the key is not paused. Answers the decrypted value, limits (`Models` never null), `used_by_task` and `used_today` (tokens). Never logged.
+**`POST PathAgentKey`** (`AgentKeyRequest` → `AgentKeyResponse`): 409 unless the task is desired running, not closed, `key_id` = its `agent_key_id`, the key is not paused, and it is usable by the task's creator in its project (the same rule as the poll answer). Answers the decrypted value, limits (`Models` never null), `used_by_task` and `used_today` (tokens). Never logged.
 
 **`POST PathMessage`** (`MessageReport` → 204): `{message}` must be a message of this task (else 404). `ValidMessageReport` and the event checks (kind in `coding.Kinds`, `at` within 24 h of now, `index` ≥ 0, body ≤ `MaxAgentEventBytes`) else 400. One transaction:
 
 1. Insert events (`ON CONFLICT DO NOTHING`).
 2. `session` non-empty → `tasks.agent_session = session`.
-3. Status: queued → running (sets `started_at`); running → done | failed (sets `finished_at`, `reason`, `detail` cut to 2000). Any other transition, or a message already stopped, done or failed, ignores the status (still 204).
+3. Status: queued → running (sets `started_at`); running → done | failed and queued → failed (sets `finished_at`, `reason`, `detail` cut to 2000; queued → failed is §6 step 2, a key fetch refused before the turn ran). Any other transition, or a message already stopped, done or failed, ignores the status (still 204).
 4. `updated_at = now()` on the message when anything changed. No generation bump (the runner caused it).
 
 **`POST PathUsage`** (`UsageReport` → 204): 1..`MaxUsageItems`; each `key_id` must be a key of the task's workspace and `message_id` a message of this task (else 400); counts ≥ 0; `model` ValidModel. Upsert-add into `agent_usage`.
 
-The protocol stays major 1: only fields and routes are added and both sides ship together.
+The protocol stays major 1: only fields and routes are added and both sides ship together. The API's runner request body limit is 16 MiB, so a `MessageReport` of `MaxAgentEvents` events of `MaxAgentEventBytes` each (about 12.5 MiB) fits.
 
 ## 6. Runner (`preview/runner`, `coding/gateway`, `cmd/shiplog-runner`)
 
@@ -156,6 +156,7 @@ The protocol stays major 1: only fields and routes are added and both sides ship
 6. End: exit 0 and a non-failed `turn_finished` → `done`; otherwise `failed` with reason `limit` when the gateway refused for a limit during the turn, `key` when upstream answered 401/403 or the key was dropped, else `""` with the turn_finished text or stderr tail. Revoke the pass. Flush usage.
 7. **Stop.** When a poll answer no longer lists the running message (stopped, task deleted, key nil, or the task gone), or the turn passes `SHIPLOG_TURN_TIMEOUT`: revoke the pass first (in-flight requests are cancelled at once), cancel the exec stream, then `Exec(["sh","-c","kill -TERM -1; sleep 3; kill -KILL -1"])` in the agent container (PID 1 is `sleep`, so only turn processes die). A timeout reports `failed` "The turn ran longer than <timeout>." A stopped message gets no status report.
 8. Messages are run strictly one at a time per task, oldest first. Task delete: stop the turn before `rt.Delete`.
+9. A `MessageReport` bumps no generation, so the poll answer can lag behind the runner's own reports. The runner remembers, per task in memory, the messages it finished (never run twice) and the last session it reported (used for `--resume` before `Agent.Session`). A key id that changes during a turn does not stop it; the next turn fetches the new key.
 
 Note (appended system prompt, exact text, values filled in):
 
@@ -168,7 +169,7 @@ You are working in /code, a checkout of <repo> at <ref> for shiplog task #<numbe
 - `Issue(taskID, messageID, key Key, up coding.Upstream) (pass string)`: pass = `slp_` + 32 random bytes base64url. `Revoke(pass)`; `RevokeTask(taskID)`. Revoking cancels the context of every in-flight request made with that pass. `SetKey(Key)` replaces a key's value and limits in memory; `ForgetKey(id)`.
 - Request: the pass in `Upstream.KeyHeader` (constant-time map lookup by pass hash). Unknown or revoked → 401 `{"type":"error","error":{"type":"authentication_error","message":"shiplog: pass not valid"}}`. Only `POST` to `Upstream.Paths` (else 404); body ≤ 32 MiB; JSON with `model` in the key's `models` when set (else 403 with "shiplog: model not allowed by the key").
 - Limits, checked before forwarding (429 with a `shiplog:` message naming the limit, and the turn is marked limit): requests per minute per key (sliding minute, per runner), task tokens (`used_by_task` + counted since), day tokens (`used_today` + counted since, resetting at UTC midnight).
-- Forward to `Upstream.BaseURL` + path only: copy `content-type`, `anthropic-version`, `anthropic-beta`, `accept`; set `KeyHeader` to the real key; drop every other request header (cookies, authorization, forwarding headers). Stream the response back with flushes; drop `set-cookie`.
+- Forward to `Upstream.BaseURL` + path only (the query string is dropped, so the CLI's `?beta=true` is not forwarded; the `anthropic-beta` header is): copy `content-type`, `anthropic-version`, `anthropic-beta`, `accept`; set `KeyHeader` to the real key; drop every other request header (cookies, authorization, forwarding headers). Stream the response back with flushes; drop `set-cookie`.
 - Usage: from the JSON response's `usage` or, for `text/event-stream`, from `message_start.message.usage` and the last `message_delta.usage`; input = `input_tokens + cache_creation_input_tokens + cache_read_input_tokens`, output = `output_tokens`. Counted per (key, message, model) and sent with `POST PathUsage` every 10 s and when a turn ends; a failed report is retried with the next one (counts kept in memory; ponytail: lost on a runner crash).
 - The real key value lives only in the gateway's memory; it is never logged, written or sent anywhere but upstream.
 
@@ -181,7 +182,7 @@ You are working in /code, a checkout of <repo> at <ref> for shiplog task #<numbe
 
 ## 7. Runtime (`preview/runtime/kubernetes`, `deploy/runner` RBAC and policy)
 
-- **Code volume.** Each task namespace gets PVC `code` (ReadWriteOnce, `Settings.StorageClass` or default, request `Limits.DiskMiB / 2` MiB), labelled, created by `Apply` before the Deployments and deleted with the namespace. ResourceQuota: `persistentvolumeclaims: 1` (was 0), `requests.storage: <DiskMiB/2>Mi`; the emptyDir limits share the other half. Every **service** pod with code (not `NoCode`) mounts it instead of the 1b per-pod `code` emptyDir, so services and the agent share files and stay on one node (local-path volumes bind to a node). **Jobs** (1b prepare/setup) are unchanged: they keep their own emptyDir, `codeScript` and `uploadScript`, and never mount the PVC.
+- **Code volume.** Each task namespace gets PVC `code` (ReadWriteOnce, `Settings.StorageClass` or default, request `Limits.DiskMiB / 2` MiB), labelled, created once by `Ensure` before the Deployments (Create, AlreadyExists ignored: a bound PVC's class and size cannot change, and the role has no patch, so a later Spec with other `Limits` keeps the first size while the quota follows the new `Limits`) and deleted with the namespace. ResourceQuota: `persistentvolumeclaims: 1` (was 0), `requests.storage: <DiskMiB/2>Mi`; the emptyDir limits share the other half. Every **service** pod with code (not `NoCode`) mounts it instead of the 1b per-pod `code` emptyDir, so services and the agent share files and stay on one node (local-path volumes bind to a node). **Jobs** (1b prepare/setup) are unchanged: they keep their own emptyDir, `codeScript` and `uploadScript`, and never mount the PVC.
 - **Init container `code`** of a service pod mounts the PVC at `/vol` and, when the service has no `PersistentHome`, the `home` emptyDir at `/pack/home`; env `CODE_URL`, `PREPARED_URL` (1b, may be empty), `SERVICE`; it runs this fixed script (`volumeScript`, replacing `codeScript` for service pods only):
 
   ```sh
@@ -215,7 +216,7 @@ You are working in /code, a checkout of <repo> at <ref> for shiplog task #<numbe
   ```
 
   (`PERSISTENT_HOME=1` is set for a `PersistentHome` service. ponytail: a pod killed while holding the lock leaves it; delete the task to recover. Upgrade: lock with a timestamp.) Main containers mount PVC subPath `code` at `/code`; with `PersistentHome`, PVC subPath `home/<service>` at `/home/sl`, else the 1a `home` emptyDir. Code is downloaded once per task (a later generation with a new `CODE_URL` does not download again), so the agent's edits survive pod restarts and redeploys.
-- **Port 0.** No Service object, no ports, no probes; `Status.Ready[name]` = the pod's `app` container is running and ready.
+- **Port 0.** No Service object, no ports, no probes; `ReadySecs` is not required and `ReadyPath` must be empty; `PersistentHome` with `NoCode` is refused. A Service whose service moved to port 0 is pruned. `Status.Ready[name]` = a pod not being deleted whose `app` container is running and ready.
 - **Network rule.** With `GatewayPort`, the task's `default` NetworkPolicy also allows egress to the runner pods on that TCP port (beside the code port).
 - **Exec** (written): `pods/exec` in the task role.
 - **RBAC** `deploy/runner/rbac.yaml`, ClusterRole `shiplog-runner-task`: `persistentvolumeclaims` get, list, create, delete; `pods/exec` create, get. Admission policy: allow PVCs in `sl-<instance>-` namespaces only, `spec.storageClassName` unchanged from the request (no rule on class); check `check-policy.sh` covers a PVC and an exec outside the prefix being refused.
@@ -223,18 +224,19 @@ You are working in /code, a checkout of <repo> at <ref> for shiplog task #<numbe
 
 ## 8. Dashboard (`frontend/`)
 
-**Settings → Coding agents** (`/settings/coding-agents`, nav entry with the `Bot` icon after Runners):
+**Settings → Coding agents** (`/settings/coding-agents`, nav entry with the `Bot` icon after Tasks; the nav has no Runners entry):
 
-- Two sections: **Workspace keys** (managed by owners and admins; members see them read-only) and **Your keys**. Each row: name, `…last4`, Paused badge, limits summary, projects ("All projects" or names), tokens today; actions for `can_manage`: Pause/Resume, Edit (name, limits, models, projects), Replace (value only), Usage, Delete (confirmation naming the tasks that will need a new key: "Tasks using it will stop and ask for another key").
+- Two sections: **Workspace keys** (managed by owners and admins; members see them read-only) and **Your keys**. Each row: name, `…last4`, Paused badge, limits summary, projects ("All projects" or names), tokens today; actions for `can_manage`: Pause/Resume, Edit (name, limits, models, projects), Replace (value only), Usage, Delete (confirmation "Tasks using it will stop and ask for another key"; no API lists a key's tasks, so it names none).
 - **Add key** dialog: name, scope (segmented, workspace only for owners/admins), value (password field, "Stored encrypted. Only the last 4 characters are shown again."), optional limits (tokens per task, per day, requests per minute, models as chips), projects (all, or a multi-select of visible projects). A 502 shows "Could not reach Anthropic" with retry.
-- **Usage** (`/settings/coding-agents/[id]`): table day, task (link), person, model, requests, input, output; keyset "Load more"; empty state.
+- **Usage** (`/settings/coding-agents/[id]`; the key's name comes from the `GET /api/agent-keys` list, which holds every visible key since 20 + 20 ≤ 50): table day, task (link), person, model, requests, input, output; keyset "Load more"; empty state.
 - Copy on the page: the agent gets a pass, never the key; stopping a task or pausing a key cuts it off at once.
-- Server actions in `app/(app)/settings/coding-agents/actions.ts` validate ids before calling the API.
+- Server actions in `app/(app)/settings/coding-agents/actions.ts` validate ids before calling the API. kit's `apiAction` sends only GET, POST and DELETE, so PATCH and PUT go through `request.ts` (ponytail until kit supports them).
 
 **Task page** (`/tasks/[id]`) and **Start preview**:
 
-- Start preview dialog: optional "What should Claude do?" textarea (sends `prompt`); a key picker only when the user has more than one usable key.
+- Start preview dialog (Tasks page and project page; both load `GET /api/agent-keys`): optional "What should Claude do?" textarea (sends `prompt`); a key picker only when the user has more than one usable key.
 - Task page gains a **Chat** panel beside or below the preview details (stacked at 375 px): messages oldest first, each user prompt followed by its events: `message` as text (markdown via the existing renderer if one exists, else pre-wrapped text), `thinking` and `raw` folded, `tool_started`/`tool_finished` paired by `tool_id` as one collapsible row (tool name, short input, output folded, red when failed), `file_changed` as path chips, `turn_finished` as a footer (tokens, cost), `error` in the destructive colour, `started` hidden. Status per message: queued, working (with a live indicator), done, failed (detail), stopped.
+- Older messages loaded with "Show earlier messages" show their prompt and status only: the stream sends the events of the last 10 messages and no REST route lists a message's events.
 - Live: `EventSource("/api/tasks/{id}/events")` (the Next rewrite proxies `/api`), reconnect with the browser's `Last-Event-ID`; a "Connection lost, reconnecting" line while it is down. Messages from the stream update in place by id.
 - Prompt box: textarea, Ctrl/Cmd+Enter sends, disabled while sending and when `!can_message` or the task is deleting/closed; optional model field. **Stop** while `agent.status = working`. A `needs_you` banner with the reason and a link to Settings → Coding agents (or a key picker that sends the next message with `key`).
 - Loading, empty ("Tell Claude what to change"), error states; 375 px, light and dark; keyboard reachable; live region for new agent messages.
@@ -250,4 +252,4 @@ You are working in /code, a checkout of <repo> at <ref> for shiplog task #<numbe
 
 ## 10. Open after M2
 
-Codex and CLI logins; questions from the agent; git commits per turn and a real changed-files view; usage limits shared across several runners (each runner counts on top of the API's number at key fetch); per-request source checks on the gateway (a pass works from any task pod that learns it); recording the real CLI output of the pinned version into `coding/claude/testdata`; measuring whether one process per message feels fast enough (roadmap "Decides").
+Codex and CLI logins; questions from the agent; git commits per turn and a real changed-files view; usage limits shared across several runners (each runner counts on top of the API's number at key fetch); per-request source checks on the gateway (a pass works from any task pod that learns it); recording the real CLI output of the pinned version (`@anthropic-ai/claude-code@2.1.341`, owner to confirm) into `coding/claude/testdata`; key usability per message sender instead of the task's creator (an owner messaging someone else's task with the owner's personal key gets the key chosen but not handed out); the CI agent image build on pull requests from forks (no GHCR read access to the toolchain image); measuring whether one process per message feels fast enough (roadmap "Decides").

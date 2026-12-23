@@ -9,31 +9,31 @@ Built against [contracts.md](contracts.md). A box is ticked only after its check
 - [x] 0.4 `go build ./...`, `go vet ./...` and `go vet -tags=cluster ./...` pass
 
 ## 1. API (`internal/tasks`)
-- [ ] 1.1 Agent keys: list, add with Check, edit, pause/resume, replace, delete, usage; generation bumps
-- [ ] 1.2 Messages, stop, key choice, `TaskDetail.agent`, create with a prompt
-- [ ] 1.3 SSE events stream with `Last-Event-ID`
-- [ ] 1.4 Runner routes: agent key, message reports, usage; poll answer `agent`
-- [ ] 1.5 DB tests: roles and scopes, other workspace, personal key of someone else, paused key not handed out, stopped message ignores later status, repeated events ignored, usage upsert
+- [x] 1.1 Agent keys: list, add with Check, edit, pause/resume, replace, delete, usage; generation bumps
+- [x] 1.2 Messages, stop, key choice, `TaskDetail.agent`, create with a prompt
+- [x] 1.3 SSE events stream with `Last-Event-ID`
+- [x] 1.4 Runner routes: agent key, message reports, usage; poll answer `agent`
+- [x] 1.5 DB tests: roles and scopes, other workspace, personal key of someone else, paused key not handed out, stopped message ignores later status, repeated events ignored, usage upsert
 
 ## 2. Runner and gateway
-- [ ] 2.1 Settings, agent service in the Spec, reserved name
-- [ ] 2.2 Turns: exec with the pass on stdin, parse, report, resume, timeout
-- [ ] 2.3 Stop and key removal: revoke first, then kill
-- [ ] 2.4 Gateway: pass, provider lock, paths, models, limits, streaming usage, revoke cuts in-flight
-- [ ] 2.5 Redaction of pass and key in events
-- [ ] 2.6 Agent Dockerfile, CI image build, runner manifests and README
-- [ ] 2.7 Unit tests of contracts §6
+- [x] 2.1 Settings, agent service in the Spec, reserved name
+- [x] 2.2 Turns: exec with the pass on stdin, parse, report, resume, timeout
+- [x] 2.3 Stop and key removal: revoke first, then kill
+- [x] 2.4 Gateway: pass, provider lock, paths, models, limits, streaming usage, revoke cuts in-flight
+- [x] 2.5 Redaction of pass and key in events
+- [x] 2.6 Agent Dockerfile, CI image build, runner manifests and README
+- [x] 2.7 Unit tests of contracts §6
 
 ## 3. Runtime
-- [ ] 3.1 Code PVC, lock script, persistent home, quota
-- [ ] 3.2 Port 0 services; gateway egress rule
-- [ ] 3.3 RBAC and admission policy for PVCs and exec
+- [x] 3.1 Code PVC, lock script, persistent home, quota
+- [x] 3.2 Port 0 services; gateway egress rule
+- [x] 3.3 RBAC and admission policy for PVCs and exec
 - [ ] 3.4 Cluster tests (CI; needs cluster)
 
 ## 4. Dashboard
-- [ ] 4.1 Settings → Coding agents: keys, add, edit, replace, pause, delete, usage
-- [ ] 4.2 Task chat with live events, prompt box, Stop, needs-you banner
-- [ ] 4.3 Prompt in Start preview
+- [x] 4.1 Settings → Coding agents: keys, add, edit, replace, pause, delete, usage
+- [x] 4.2 Task chat with live events, prompt box, Stop, needs-you banner
+- [x] 4.3 Prompt in Start preview
 - [ ] 4.4 375 px, light and dark, loading, empty and error states
 
 ## 5. On a real cluster (owner; needs cluster and a key)
