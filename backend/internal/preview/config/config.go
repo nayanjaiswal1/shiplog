@@ -1,6 +1,7 @@
 // Package config reads a project's .shiplog/preview.yml: the image, the
-// services to run and their environment. Milestone 1a supports a subset;
-// keys planned for later are refused with "not supported yet", never ignored.
+// install step, the services to run, their data services and environment.
+// Keys planned for later milestones are refused with "not supported yet",
+// never ignored.
 package config
 
 import (
@@ -11,6 +12,7 @@ import (
 	"path"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -35,7 +37,22 @@ const (
 	maxImageLen     = 512
 	maxDirLen       = 255
 	maxReadyPathLen = 1024
+	maxPrepareRuns  = 20
+	maxPrepareSecr  = 20
+	maxWatch        = 50
+	maxSeedFiles    = 50
 )
+
+// pgExtensions may be created in a task's database. The runner creates them
+// as a superuser, so the list leaves out every extension that reaches
+// outside the database (untrusted languages, dblink, file_fdw, postgres_fdw,
+// adminpack).
+var pgExtensions = map[string]bool{
+	"btree_gin": true, "btree_gist": true, "citext": true, "cube": true, "fuzzystrmatch": true,
+	"hstore": true, "intarray": true, "isn": true, "lo": true, "ltree": true,
+	"pg_stat_statements": true, "pg_trgm": true, "pgcrypto": true, "seg": true, "tablefunc": true,
+	"tcn": true, "tsm_system_rows": true, "tsm_system_time": true, "unaccent": true, "uuid-ossp": true,
+}
 
 var (
 	// RFC 1035 label: a Kubernetes Service name and a DNS host in the task.
@@ -55,7 +72,7 @@ var (
 
 // Keys planned for later milestones.
 var (
-	notYetTop     = map[string]bool{"prepare": true, "data": true, "checks": true, "types": true}
+	notYetTop     = map[string]bool{"checks": true, "types": true}
 	notYetService = map[string]bool{"image": true}
 )
 
@@ -199,6 +216,7 @@ func Parse(body []byte) (*Config, error) {
 
 	c := &Config{}
 	var services *field
+	var envs []envLine
 	for _, f := range p.fields(root, "") {
 		switch {
 		case f.name == "version":
@@ -217,6 +235,10 @@ func Parse(body []byte) (*Config, error) {
 			}
 		case f.name == "services":
 			services = &f
+		case f.name == "prepare":
+			c.Prepare = p.prepare(f)
+		case f.name == "data":
+			c.Data = p.data(f)
 		case notYetTop[f.name]:
 			p.fail(f.key.Line, "", "%q is not supported yet", f.name)
 		default:
@@ -227,13 +249,21 @@ func Parse(body []byte) (*Config, error) {
 		if c.Version == 0 && !hasKey(root, "version") {
 			p.fail(root.Line, "version", "is required; use version: 1")
 		}
-		if c.Image == "" && !hasKey(root, "image") {
-			p.fail(root.Line, "image", "is required (there is no default image yet)")
-		}
 		if services == nil {
 			p.fail(root.Line, "services", "is required")
 		} else {
-			c.Services = p.services(*services)
+			c.Services, envs = p.services(*services)
+			if c.Data.Redis != nil && services.val.Kind == yaml.MappingNode {
+				for i := 0; i+1 < len(services.val.Content); i += 2 {
+					if k := services.val.Content[i]; k.Value == "redis" {
+						p.fail(k.Line, "services.redis", "the name redis is taken by data.redis; rename this service")
+					}
+				}
+			}
+		}
+		p.references(c, envs)
+		if n := len(c.SecretNames()); n > runnerapi.MaxSecrets {
+			p.fail(root.Line, "", "names %d project secrets; at most %d", n, runnerapi.MaxSecrets)
 		}
 	}
 	if err := p.err(); err != nil {
@@ -257,10 +287,10 @@ type envLine struct {
 	line                 int
 }
 
-func (p *parser) services(f field) []Service {
+func (p *parser) services(f field) ([]Service, []envLine) {
 	entries := p.fields(f.val, "services")
 	if f.val.Kind != yaml.MappingNode {
-		return nil
+		return nil, nil
 	}
 	switch n := len(entries); {
 	case n == 0:
@@ -288,20 +318,288 @@ func (p *parser) services(f field) []Service {
 		p.fail(f.key.Line, "services", "exactly one service must have public: true, found %d", public)
 	}
 	sort.Slice(out, func(a, b int) bool { return out[a].Name < out[b].Name })
+	return out, envs
+}
 
-	// References are checked here too, so a typo is reported with its line
-	// before anything runs.
+// references checks every ${...} with its line, so a typo or a value the
+// config does not provide is reported before anything runs. Data values
+// exist only for the data services the config asks for.
+func (p *parser) references(c *Config, envs []envLine) {
 	ports := map[string]int{}
-	for _, s := range out {
+	for _, s := range c.Services {
 		ports[s.Name] = s.Port
+	}
+	v := Values{PreviewURL: "x", PreviewHost: "x", Key: make([]byte, 32)}
+	if c.Data.Postgres != nil {
+		v.Postgres = &PostgresValues{}
+	}
+	if c.Data.Redis != nil {
+		v.Redis = &RedisValues{}
+	}
+	if c.Data.MinIO != nil {
+		v.MinIO = &MinIOValues{}
 	}
 	for _, ev := range envs {
 		if _, err := expand(ev.value, func(ref string) (string, error) {
-			return resolve(ref, ports, Values{PreviewURL: "x", PreviewHost: "x", Key: make([]byte, 32)})
+			// Secret values are entered later; here only the name is checked.
+			if name, ok := strings.CutPrefix(ref, "secrets."); ok && runnerapi.ValidSecretName(name) {
+				return "", nil
+			}
+			return resolve(ref, ports, v)
 		}); err != nil {
 			p.fail(ev.line, "services."+ev.service+".env."+ev.name, "%s", err)
 		}
 	}
+}
+
+// strs reads a list of text values; one becomes a list of one when single.
+func (p *parser) strs(f field, key string, single bool) ([]string, bool) {
+	if single && f.val.Kind == yaml.ScalarNode {
+		v, ok := p.text(f, key)
+		return []string{v}, ok
+	}
+	if f.val.Kind != yaml.SequenceNode {
+		p.fail(f.val.Line, key, "must be a list")
+		return nil, false
+	}
+	out := make([]string, 0, len(f.val.Content))
+	ok := true
+	for _, n := range f.val.Content {
+		if n.Kind != yaml.ScalarNode || n.ShortTag() == "!!null" {
+			p.fail(n.Line, key, "list items must be text values")
+			ok = false
+			continue
+		}
+		out = append(out, n.Value)
+	}
+	return out, ok
+}
+
+// command checks one shell command.
+func (p *parser) command(line int, key, v string) bool {
+	switch {
+	case strings.TrimSpace(v) == "":
+		p.fail(line, key, "must not be empty")
+	case len(v) > maxRunLen:
+		p.fail(line, key, "at most %d characters", maxRunLen)
+	case strings.ContainsRune(v, 0):
+		p.fail(line, key, "must not contain a NUL character")
+	default:
+		return true
+	}
+	return false
+}
+
+// paths reads a list of 1..limit clean repo paths (files or folders); the
+// repo root itself is refused.
+func (p *parser) paths(f field, key string, limit int) []string {
+	list, ok := p.strs(f, key, false)
+	if !ok {
+		return nil
+	}
+	if len(list) == 0 || len(list) > limit {
+		p.fail(f.val.Line, key, "must list 1 to %d paths, got %d", limit, len(list))
+		return nil
+	}
+	for _, v := range list {
+		if err := repoPath(v); err != nil {
+			p.fail(f.val.Line, key, "%q %s", v, err)
+			return nil
+		}
+	}
+	return list
+}
+
+// repoPath accepts a clean path inside the repo other than the root.
+func repoPath(v string) error {
+	if v == "" || v == "." {
+		return errors.New("must name a file or folder inside the repo, not the root")
+	}
+	_, err := cleanDir(v)
+	return err
+}
+
+func (p *parser) prepare(f field) *Prepare {
+	out := &Prepare{}
+	hasRun := false
+	for _, e := range p.fields(f.val, "prepare") {
+		k := "prepare." + e.name
+		switch e.name {
+		case "run":
+			hasRun = true
+			list, ok := p.strs(e, k, true)
+			if !ok {
+				continue
+			}
+			if len(list) == 0 || len(list) > maxPrepareRuns {
+				p.fail(e.val.Line, k, "must hold 1 to %d commands, got %d", maxPrepareRuns, len(list))
+				continue
+			}
+			for _, cmd := range list {
+				if !p.command(e.val.Line, k, cmd) {
+					list = nil
+					break
+				}
+			}
+			out.Run = list
+		case "watch":
+			out.Watch = p.paths(e, k, maxWatch)
+		case "secrets":
+			list, ok := p.strs(e, k, false)
+			if !ok {
+				continue
+			}
+			if len(list) > maxPrepareSecr {
+				p.fail(e.val.Line, k, "at most %d secrets, got %d", maxPrepareSecr, len(list))
+				continue
+			}
+			out.Secrets = p.unique(e.val.Line, k, list, func(n string) string {
+				if !runnerapi.ValidSecretName(n) {
+					return "is not a valid secret name: A-Z, 0-9 and _, starting with a letter (max 100)"
+				}
+				return ""
+			})
+		default:
+			p.fail(e.key.Line, "", "unknown key %q", k)
+		}
+	}
+	if f.val.Kind == yaml.MappingNode && !hasRun {
+		p.fail(f.key.Line, "prepare.run", "is required")
+	}
+	return out
+}
+
+// unique checks each name with bad ("" = fine) and refuses repeats; it
+// returns the names sorted.
+func (p *parser) unique(line int, key string, list []string, bad func(string) string) []string {
+	seen := map[string]bool{}
+	for _, n := range list {
+		if msg := bad(n); msg != "" {
+			p.fail(line, key, "%q %s", n, msg)
+			return nil
+		}
+		if seen[n] {
+			p.fail(line, key, "%q is listed twice", n)
+			return nil
+		}
+		seen[n] = true
+	}
+	out := append([]string(nil), list...)
+	sort.Strings(out)
+	return out
+}
+
+func (p *parser) data(f field) Data {
+	var d Data
+	for _, e := range p.fields(f.val, "data") {
+		k := "data." + e.name
+		switch e.name {
+		case "postgres":
+			d.Postgres = p.postgres(e, k)
+		case "redis":
+			d.Redis = &Redis{Version: 7}
+			for _, g := range p.fields(e.val, k) {
+				gk := k + "." + g.name
+				switch g.name {
+				case "version":
+					if v, ok := p.integer(g, gk); ok {
+						if v != 6 && v != 7 {
+							p.fail(g.val.Line, gk, "must be 6 or 7, got %d", v)
+						}
+						d.Redis.Version = v
+					}
+				case "prefix_env":
+					p.fail(g.key.Line, "", "%q is not supported yet", gk)
+				default:
+					p.fail(g.key.Line, "", "unknown key %q", gk)
+				}
+			}
+		case "minio":
+			d.MinIO = &MinIO{}
+			for _, g := range p.fields(e.val, k) {
+				gk := k + "." + g.name
+				if g.name != "seed" {
+					p.fail(g.key.Line, "", "unknown key %q", gk)
+					continue
+				}
+				if v, ok := p.text(g, gk); ok {
+					if err := repoPath(v); err != nil {
+						p.fail(g.val.Line, gk, "%s", err)
+					} else {
+						d.MinIO.Seed = v
+					}
+				}
+			}
+		default:
+			p.fail(e.key.Line, "", "unknown key %q", k)
+		}
+	}
+	return d
+}
+
+func (p *parser) postgres(f field, key string) *Postgres {
+	out := &Postgres{}
+	hasVersion := false
+	for _, g := range p.fields(f.val, key) {
+		k := key + "." + g.name
+		switch g.name {
+		case "version":
+			hasVersion = true
+			if v, ok := p.integer(g, k); ok {
+				if v < 13 || v > 18 {
+					p.fail(g.val.Line, k, "must be between 13 and 18, got %d", v)
+				}
+				out.Version = v
+			}
+		case "extensions":
+			if list, ok := p.strs(g, k, false); ok {
+				out.Extensions = p.unique(g.val.Line, k, list, func(n string) string {
+					if !pgExtensions[n] {
+						return "is not an allowed extension; allowed: " + strings.Join(sortedKeys(pgExtensions), ", ")
+					}
+					return ""
+				})
+			}
+		case "migrate":
+			if v, ok := p.text(g, k); ok && p.command(g.val.Line, k, v) {
+				out.Migrate = v
+			}
+		case "seed":
+			if g.val.Kind == yaml.ScalarNode {
+				if v, ok := p.text(g, k); ok && p.command(g.val.Line, k, v) {
+					out.SeedRun = v
+				}
+				continue
+			}
+			files := p.paths(g, k, maxSeedFiles)
+			for _, s := range files {
+				if !strings.HasSuffix(s, ".sql") {
+					p.fail(g.val.Line, k, "%q must be a .sql file; use one string for a seed command", s)
+					files = nil
+					break
+				}
+			}
+			out.SeedFiles = files
+		case "watch":
+			out.Watch = p.paths(g, k, maxWatch)
+		case "settings":
+			p.fail(g.key.Line, "", "%q is not supported yet", k)
+		default:
+			p.fail(g.key.Line, "", "unknown key %q", k)
+		}
+	}
+	if f.val.Kind == yaml.MappingNode && !hasVersion {
+		p.fail(f.key.Line, key+".version", "is required, such as 16")
+	}
+	return out
+}
+
+func sortedKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
 	return out
 }
 
@@ -322,17 +620,8 @@ func (p *parser) service(e field, key string) (Service, []envLine) {
 			}
 		case "run":
 			hasRun = true
-			if v, ok := p.text(f, k); ok {
-				switch {
-				case strings.TrimSpace(v) == "":
-					p.fail(f.val.Line, k, "must not be empty")
-				case len(v) > maxRunLen:
-					p.fail(f.val.Line, k, "at most %d characters", maxRunLen)
-				case strings.ContainsRune(v, 0):
-					p.fail(f.val.Line, k, "must not contain a NUL character")
-				default:
-					s.Run = v
-				}
+			if v, ok := p.text(f, k); ok && p.command(f.val.Line, k, v) {
+				s.Run = v
 			}
 		case "port":
 			hasPort = true
@@ -486,6 +775,40 @@ func resolve(ref string, ports map[string]int, v Values) (string, error) {
 			return fmt.Sprintf("http://%s:%d", name, port), nil
 		}
 	}
+	if field, ok := strings.CutPrefix(ref, "postgres."); ok {
+		if pg, known := postgresValue(field, v.Postgres); known {
+			if v.Postgres == nil {
+				return "", fmt.Errorf("${%s} has no value: it needs data.postgres", ref)
+			}
+			return pg, nil
+		}
+	}
+	if field, ok := strings.CutPrefix(ref, "redis."); ok {
+		if rd, known := redisValue(field, v.Redis); known {
+			if v.Redis == nil {
+				return "", fmt.Errorf("${%s} has no value: it needs data.redis", ref)
+			}
+			return rd, nil
+		}
+	}
+	if field, ok := strings.CutPrefix(ref, "minio."); ok {
+		if mn, known := minioValue(field, v.MinIO); known {
+			if v.MinIO == nil {
+				return "", fmt.Errorf("${%s} has no value: it needs data.minio", ref)
+			}
+			return mn, nil
+		}
+	}
+	if name, ok := strings.CutPrefix(ref, "secrets."); ok {
+		if !runnerapi.ValidSecretName(name) {
+			return "", fmt.Errorf("${%s}: secret names are A-Z, 0-9 and _, starting with a letter (max 100)", ref)
+		}
+		val, found := v.Secrets[name]
+		if !found {
+			return "", fmt.Errorf("${%s}: the project has no secret %s", ref, name)
+		}
+		return val, nil
+	}
 	if name, ok := strings.CutPrefix(ref, "random."); ok {
 		if !randomRE.MatchString(name) {
 			return "", fmt.Errorf("${%s}: random names are 1 to 40 of a-z, 0-9 and _", ref)
@@ -495,7 +818,72 @@ func resolve(ref string, ports map[string]int, v Values) (string, error) {
 		}
 		return runnerapi.Derive(v.Key, "random."+name), nil
 	}
-	return "", fmt.Errorf("unknown value ${%s}; use preview.url, preview.host, services.<name>.url or random.<name>", ref)
+	return "", fmt.Errorf("unknown value ${%s}; use preview.url, preview.host, services.<name>.url, random.<name>, "+
+		"postgres.url, postgres.host, postgres.port, postgres.user, postgres.password, postgres.database, "+
+		"redis.url, redis.host, redis.port, minio.endpoint, minio.url, minio.bucket, minio.access_key, minio.secret_key "+
+		"or secrets.<NAME>", ref)
+}
+
+// postgresValue returns ${postgres.<field>}; known is false for an unknown
+// field. p may be nil (the value is then "").
+func postgresValue(field string, p *PostgresValues) (val string, known bool) {
+	var x PostgresValues
+	if p != nil {
+		x = *p
+	}
+	switch field {
+	case "url":
+		return x.URL(), true
+	case "host":
+		return x.Host, true
+	case "port":
+		return strconv.Itoa(x.Port), true
+	case "user":
+		return x.User, true
+	case "password":
+		return x.Password, true
+	case "database":
+		return x.Database, true
+	}
+	return "", false
+}
+
+// redisValue returns ${redis.<field>}, as postgresValue.
+func redisValue(field string, r *RedisValues) (val string, known bool) {
+	var x RedisValues
+	if r != nil {
+		x = *r
+	}
+	switch field {
+	case "url":
+		return x.URL(), true
+	case "host":
+		return x.Host, true
+	case "port":
+		return strconv.Itoa(x.Port), true
+	}
+	return "", false
+}
+
+// minioValue returns ${minio.<field>}, as postgresValue.
+func minioValue(field string, m *MinIOValues) (val string, known bool) {
+	var x MinIOValues
+	if m != nil {
+		x = *m
+	}
+	switch field {
+	case "endpoint":
+		return x.Endpoint, true
+	case "url":
+		return x.URL(), true
+	case "bucket":
+		return x.Bucket, true
+	case "access_key":
+		return x.AccessKey, true
+	case "secret_key":
+		return x.SecretKey, true
+	}
+	return "", false
 }
 
 // expand fills every "${ref}" in s; "$${" writes a literal "${".

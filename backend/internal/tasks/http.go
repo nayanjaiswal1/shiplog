@@ -34,6 +34,7 @@ var errSpecs = map[error]httputil.ErrSpec{
 	ErrNoProject:           {Status: http.StatusUnprocessableEntity, Fields: map[string]string{"project": "No such project."}},
 	ErrRepoNotInProject:    {Status: http.StatusUnprocessableEntity, Fields: map[string]string{"repo": "This repo is not part of the project."}},
 	ErrNoRef:               {Status: http.StatusUnprocessableEntity, Fields: map[string]string{"ref": "No such branch or tag on GitHub."}},
+	ErrTooManySecrets:      {Status: http.StatusConflict, Message: "A project holds at most 100 secrets."},
 	github.ErrUnauthorized: {Status: http.StatusUnauthorized, Message: "GitHub rejected your token. Sign in again."},
 	github.ErrForbidden:    {Status: http.StatusForbidden, Message: "shiplog cannot read this repo on GitHub."},
 }
@@ -57,10 +58,14 @@ func (s *Service) Routes(r chi.Router) {
 	})
 }
 
-// ProjectRoutes mounts the preview-config approval inside /projects, next
-// to the project routes, under the same middleware as Routes.
+// ProjectRoutes mounts the preview-config approval and the project secrets
+// inside /projects, next to the project routes, under the same middleware
+// as Routes.
 func (s *Service) ProjectRoutes(r chi.Router) {
 	r.Post("/{slug}/preview-config/{sha256}/approve", s.handleApprove)
+	r.Get("/{slug}/secrets", s.handleListSecrets)
+	r.Put("/{slug}/secrets/{name}", s.handlePutSecret)
+	r.Delete("/{slug}/secrets/{name}", s.handleDeleteSecret)
 }
 
 func uid(r *http.Request) string { id, _ := auth.UserID(r.Context()); return id }
@@ -276,6 +281,7 @@ func (s *Service) RunnerRoutes(r chi.Router) {
 	r.Post(runnerapi.PathPoll, s.handlePoll)
 	r.Post(runnerapi.PathState, s.handleState)
 	r.Get(runnerapi.PathCode, s.handleCode)
+	r.Post(runnerapi.PathSecrets, s.handleRunnerSecrets)
 }
 
 // requireRunner authenticates "Authorization: Bearer slr_..." (401) and
@@ -325,9 +331,12 @@ func writeBare(w http.ResponseWriter, status int, v any) {
 
 func writeRunnerErr(w http.ResponseWriter, err error) {
 	var bad errBadReport
+	var conflict errConflict
 	switch {
 	case errors.As(err, &bad):
 		httputil.WriteError(w, http.StatusBadRequest, bad.msg)
+	case errors.As(err, &conflict):
+		httputil.WriteError(w, http.StatusConflict, conflict.msg)
 	case errors.Is(err, ErrNotFound):
 		httputil.WriteError(w, http.StatusNotFound, "Not found.")
 	case errors.Is(err, ErrBadClose):
