@@ -4,7 +4,7 @@ import { Check, ExternalLink } from "lucide-react";
 import { useTransition } from "react";
 import { toast } from "sonner";
 import { Button } from "@nayanjaiswal1/kit/ui/button";
-import { approveConfig, openTask } from "../actions";
+import { approveCommit, approveConfig, openTask } from "../actions";
 
 /**
  * Asks the API for a one-time link, then opens it in a new tab. The tab is opened before the
@@ -53,6 +53,26 @@ export function ApproveButton({ taskId, slug, sha256 }: { taskId: string; slug: 
     >
       <Check aria-hidden />
       {pending ? "Approving…" : "Approve and run"}
+    </Button>
+  );
+}
+
+/** Lets a fork PR preview run its current head (contract m5 §3.3). */
+export function ApproveCommitButton({ taskId, sha }: { taskId: string; sha: string }) {
+  const [pending, start] = useTransition();
+  return (
+    <Button
+      disabled={pending}
+      onClick={() =>
+        start(async () => {
+          const res = await approveCommit(taskId, sha);
+          if (res.ok) toast.success(`Commit ${sha.slice(0, 7)} approved. The runner updates the preview now.`);
+          else toast.error(res.error ?? "Could not approve the commit.");
+        })
+      }
+    >
+      <Check aria-hidden />
+      {pending ? "Approving…" : "Approve commit"}
     </Button>
   );
 }

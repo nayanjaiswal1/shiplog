@@ -1,26 +1,32 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { ArrowLeft, Circle, CircleX, FileCode2, History, TriangleAlert } from "lucide-react";
+import { ArrowLeft, Circle, CircleX, FileCode2, GitPullRequest, History, TriangleAlert } from "lucide-react";
 import { apiGet, apiTry } from "@nayanjaiswal1/kit/api/server";
 import { Card } from "@nayanjaiswal1/kit/ui/card";
 import { EmptyState } from "@nayanjaiswal1/kit/ui/empty-state";
 import { PageHeader } from "@nayanjaiswal1/kit/ui/page-header";
 import { RefreshPoller } from "@nayanjaiswal1/kit/ui/refresh-poller";
+import { SegmentedTabs } from "@nayanjaiswal1/kit/ui/segmented-tabs";
+import { Button } from "@nayanjaiswal1/kit/ui/button";
 import { DeleteButton } from "@/components/delete-button";
 import { RelativeTime } from "@/components/relative-time";
-import type { AgentKey, Page, TaskDetail, TaskEvent, TaskSummary } from "@/lib/types";
+import type { AgentKey, Page, TaskChanges, TaskDetail, TaskEvent, TaskSummary } from "@/lib/types";
 import { deleteTask } from "../actions";
 import { UUID } from "../ids";
 import { usableKeys } from "../../settings/coding-agents/rules";
 import { missingSecretNames } from "../../projects/[slug]/secrets/names";
 import { RepoRef, TaskStateChip } from "../state";
+import { forkWaiting, prChipLabel, prHeaderTitle } from "../pull-request";
+import { ChangesList } from "./changes";
 import { ChatPanel } from "./chat-panel";
 import { TaskDetails } from "./details";
 import { MoreMenu } from "./more-menu";
-import { ApproveButton, OpenPreviewButton } from "./task-actions";
+import { CreatePullRequest, PushChangesButton, PushStatus } from "./pull-request";
+import { ApproveButton, ApproveCommitButton, OpenPreviewButton } from "./task-actions";
 
 type Params = { params: Promise<{ id: string }> };
+type Props = Params & { searchParams: Promise<{ tab?: string }> };
 
 async function loadTask(id: string): Promise<TaskDetail> {
   if (!UUID.test(id)) notFound();
@@ -29,7 +35,7 @@ async function loadTask(id: string): Promise<TaskDetail> {
 
 export async function generateMetadata({ params }: Params): Promise<Metadata> {
   const task = await loadTask((await params).id);
-  return { title: `#${task.number} ${task.title}` };
+  return { title: task.kind === "pr" && task.pull_request ? prHeaderTitle(task.pull_request.number, task.title) : `#${task.number} ${task.title}` };
 }
 
 const LEVEL: Record<TaskEvent["level"], { icon: typeof Circle; className: string; label: string }> = {
@@ -38,19 +44,62 @@ const LEVEL: Record<TaskEvent["level"], { icon: typeof Circle; className: string
   error: { icon: CircleX, className: "text-destructive", label: "Error" },
 };
 
-export default async function TaskPage({ params }: Params) {
-  const task = await loadTask((await params).id);
+export default async function TaskPage({ params, searchParams }: Props) {
+  const [task, { tab }] = await Promise.all([loadTask((await params).id), searchParams]);
   const deleting = task.desired === "deleted";
   const closed = task.state === "closed";
   const missingSecrets = task.state === "failed" && task.project ? missingSecretNames(task.detail) : [];
   const approval = task.state === "needs_approval" && task.config && !task.config.approved ? task.config : null;
   const canChat = task.can_message && !deleting && !closed;
+  const pr = task.pull_request;
+  const isPr = task.kind === "pr";
+  // Push and Create PR (contract m5 §8): the agent's work of a task the caller may push, while it is open.
+  const hasWork = task.kind === "task" && Boolean(task.agent);
+  const canWork = hasWork && task.can_push && !deleting && !closed;
+  const changesRes = hasWork ? await apiTry<TaskChanges>(`/api/tasks/${task.id}/changes`) : null;
+  const changes = changesRes?.ok && changesRes.data ? { ...changesRes.data, changes: changesRes.data.changes ?? [] } : null;
+  // The API fixes the branch at the first successful push.
+  const branchLocked = Boolean(task.branch) && (Boolean(changes?.pushed_sha) || task.push?.status === "done");
   // Keys for the chat's picker. A failure only hides the picker: the API still chooses a key itself.
   const keys = canChat ? await apiTry<Page<AgentKey>>("/api/agent-keys") : null;
   const pickable = keys?.ok && keys.data ? usableKeys(keys.data.items ?? [], task.project?.slug) : [];
   // "Compare with…": the project's other tasks, newest first (first page). A failure only says so in the menu.
   const siblings = task.project && task.kind === "task" ? await apiTry<Page<TaskSummary>>(`/api/tasks?project=${task.project.slug}`) : null;
   const others = siblings?.ok && siblings.data ? (siblings.data.items ?? []).filter((t) => t.id !== task.id && t.kind === "task") : siblings ? null : [];
+
+  const events = (
+    <Card as="section" aria-labelledby="events" className="h-fit">
+      <div className="card-header">
+        <h2 id="events">Events</h2>
+        <span className="text-sm text-muted-foreground tabular-nums">{task.events.length}</span>
+      </div>
+      {task.events.length === 0 ? (
+        <EmptyState icon={<History />} title={task.runner ? "No events yet" : "Waiting for a runner"}>
+          {task.runner ? "The runner reports each step here as it works." : "The task starts as soon as one of the workspace's runners picks it up."}
+        </EmptyState>
+      ) : (
+        <ol className="timeline px-4 py-3" aria-live="polite">
+          {task.events.map((e) => {
+            const l = LEVEL[e.level];
+            return (
+              <li key={e.id} className="flex gap-3 py-2">
+                <span className={`timeline-node ${l.className}`}>
+                  <l.icon aria-hidden className="size-3" />
+                  <span className="sr-only">{l.label}</span>
+                </span>
+                <div className="flex min-w-0 flex-col">
+                  <span className="whitespace-pre-wrap break-words text-sm">{e.message}</span>
+                  <span className="text-xs text-muted-foreground">
+                    <RelativeTime iso={e.at} />
+                  </span>
+                </div>
+              </li>
+            );
+          })}
+        </ol>
+      )}
+    </Card>
+  );
 
   return (
     <>
@@ -61,7 +110,15 @@ export default async function TaskPage({ params }: Params) {
         Tasks
       </Link>
       <PageHeader
-        title={task.title}
+        title={
+          isPr && pr ? (
+            <a href={pr.url} target="_blank" rel="noreferrer" className="break-words text-foreground">
+              {prHeaderTitle(pr.number, task.title)}
+            </a>
+          ) : (
+            task.title
+          )
+        }
         badge={<TaskStateChip state={task.state} />}
         icon={<span className="font-mono text-xl text-muted-foreground tabular-nums sm:text-2xl">#{task.number}</span>}
         meta={
@@ -79,6 +136,22 @@ export default async function TaskPage({ params }: Params) {
         }
       >
         <div className="flex flex-wrap gap-2">
+          {pr && !isPr ? (
+            <Button asChild variant="outline">
+              <a href={pr.url} target="_blank" rel="noreferrer" className="hover:no-underline">
+                <GitPullRequest aria-hidden />
+                {prChipLabel(pr)}
+              </a>
+            </Button>
+          ) : null}
+          {canWork && !pr ? (
+            <CreatePullRequest
+              task={{ id: task.id, number: task.number, title: task.title, branch: task.branch, push: task.push }}
+              showButton={task.unpushed}
+              branchLocked={branchLocked}
+            />
+          ) : null}
+          {canWork && pr && task.unpushed ? <PushChangesButton taskId={task.id} push={task.push} /> : null}
           {task.kind === "task" && task.project ? (
             <MoreMenu taskId={task.id} others={others} moreOthers={Boolean(siblings?.data?.next_cursor)} />
           ) : null}
@@ -90,10 +163,13 @@ export default async function TaskPage({ params }: Params) {
                 confirm={
                   task.kind === "backend"
                     ? `Delete shared backend #${task.number}? Its namespace and data are removed. This cannot be undone.`
-                    : `Delete preview #${task.number}? Its namespace and everything running in it are removed. This cannot be undone.`
+                    : task.unpushed
+                      ? `Delete with unpushed work? Task #${task.number} has work that was never pushed; it is lost with its namespace. This cannot be undone.`
+                      : `Delete preview #${task.number}? Its namespace and everything running in it are removed. This cannot be undone.`
                 }
                 done={`Deleting preview #${task.number}`}
-                run={deleteTask.bind(null, task.id)}
+                run={deleteTask.bind(null, task.id, task.unpushed)}
+                orElse={{ code: "unpushed", confirm: "Delete with unpushed work?", run: deleteTask.bind(null, task.id, true) }}
               />
             ) : null}
             {/* A shared backend has no public link (contract §5.2). */}
@@ -104,6 +180,17 @@ export default async function TaskPage({ params }: Params) {
       </PageHeader>
 
       <div className="flex flex-col gap-6">
+        <PushStatus taskId={task.id} push={task.push} canRetry={canWork} retryOpensDialog={Boolean(task.push?.open_pr && !pr)} />
+        {isPr && forkWaiting(pr) && !closed && !deleting ? (
+          <div className="alert-warning flex-wrap">
+            <TriangleAlert aria-hidden className="mt-0.5 size-4 shrink-0 text-warning" />
+            <span className="min-w-0 flex-1 break-words">
+              Fork PR: commit <code>{pr.head_sha.slice(0, 7)}</code> waits for approval. Fork PRs get no project secrets.
+              {task.can_approve_commit ? null : <span className="block text-muted-foreground">An owner or admin approves it.</span>}
+            </span>
+            {task.can_approve_commit ? <ApproveCommitButton taskId={task.id} sha={pr.head_sha} /> : null}
+          </div>
+        ) : null}
         {task.detail ? (
           <p className={task.state === "failed" ? "alert-error break-words" : "break-words text-sm text-muted-foreground"}>
             {task.detail}
@@ -149,42 +236,35 @@ export default async function TaskPage({ params }: Params) {
         ) : null}
 
         <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_22rem]">
-          {closed && !task.agent ? null : (
+          {isPr || (closed && !task.agent) ? null : (
             <ChatPanel key={task.id} taskId={task.id} agent={task.agent} canMessage={task.can_message} open={!deleting && !closed} keys={pickable} />
           )}
-          <div className={closed && !task.agent ? "contents" : "flex min-w-0 flex-col gap-6"}>
-          <Card as="section" aria-labelledby="events" className="h-fit">
-            <div className="card-header">
-              <h2 id="events">Events</h2>
-              <span className="text-sm text-muted-foreground tabular-nums">{task.events.length}</span>
-            </div>
-            {task.events.length === 0 ? (
-              <EmptyState icon={<History />} title={task.runner ? "No events yet" : "Waiting for a runner"}>
-                {task.runner ? "The runner reports each step here as it works." : "The task starts as soon as one of the workspace's runners picks it up."}
-              </EmptyState>
-            ) : (
-              <ol className="timeline px-4 py-3" aria-live="polite">
-                {task.events.map((e) => {
-                  const l = LEVEL[e.level];
-                  return (
-                    <li key={e.id} className="flex gap-3 py-2">
-                      <span className={`timeline-node ${l.className}`}>
-                        <l.icon aria-hidden className="size-3" />
-                        <span className="sr-only">{l.label}</span>
-                      </span>
-                      <div className="flex min-w-0 flex-col">
-                        <span className="whitespace-pre-wrap break-words text-sm">{e.message}</span>
-                        <span className="text-xs text-muted-foreground">
-                          <RelativeTime iso={e.at} />
-                        </span>
+          <div className={isPr || (closed && !task.agent) ? "contents" : "flex min-w-0 flex-col gap-6"}>
+          {hasWork ? (
+            <SegmentedTabs
+              label="Task activity"
+              param="tab"
+              initial={tab}
+              tabs={[
+                { id: "events", label: "Events", content: events },
+                {
+                  id: "changes",
+                  label: "Changes",
+                  content: (
+                    <Card as="section" aria-labelledby="changes" className="h-fit overflow-hidden">
+                      <div className="card-header">
+                        <h2 id="changes">Changes</h2>
+                        {changes ? <span className="text-sm text-muted-foreground tabular-nums">{changes.changes.length}{changes.truncated ? "+" : ""}</span> : null}
                       </div>
-                    </li>
-                  );
-                })}
-              </ol>
-            )}
-          </Card>
-
+                      <ChangesList result={changes ? { ok: true, data: changes } : { ok: false, error: changesRes?.error ?? "Could not load the changes." }} />
+                    </Card>
+                  ),
+                },
+              ]}
+            />
+          ) : (
+            events
+          )}
           <Card as="section" aria-labelledby="runner" className="h-fit">
             <div className="card-header">
               <h2 id="runner">Runner</h2>

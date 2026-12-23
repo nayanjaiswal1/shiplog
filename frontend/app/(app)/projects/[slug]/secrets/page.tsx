@@ -1,28 +1,30 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { ArrowLeft, CircleAlert, KeyRound } from "lucide-react";
+import { ArrowLeft, CircleAlert, GitPullRequest, KeyRound } from "lucide-react";
 import { apiGet, apiTry } from "@nayanjaiswal1/kit/api/server";
 import { EmptyState } from "@nayanjaiswal1/kit/ui/empty-state";
 import { PageHeader } from "@nayanjaiswal1/kit/ui/page-header";
 import { DeleteButton } from "@/components/delete-button";
 import { RelativeTime } from "@/components/relative-time";
-import type { Page, ProjectDetail, ProjectSecret } from "@/lib/types";
+import type { Page, PrPreviews, ProjectDetail, ProjectSecret } from "@/lib/types";
 import { SLUG_PATTERN } from "@/lib/validation";
 import { activeWorkspace, canManage } from "@/lib/workspace";
 import { deleteSecret } from "./actions";
+import { PrPreviewsSwitch } from "./pr-previews-switch";
 import { SecretForm } from "./secret-form";
 
-export const metadata: Metadata = { title: "Secrets" };
+export const metadata: Metadata = { title: "Preview settings" };
 
 export default async function SecretsPage({ params }: { params: Promise<{ slug: string }> }) {
   const { slug } = await params;
   if (!SLUG_PATTERN.test(slug)) notFound();
   // At most MaxSecrets (100) per project, so the API answers in one page.
-  const [{ project }, list, ws] = await Promise.all([
+  const [{ project }, list, ws, previews] = await Promise.all([
     apiGet<ProjectDetail>(`/api/projects/${slug}`),
     apiTry<Page<ProjectSecret>>(`/api/projects/${slug}/secrets`),
     activeWorkspace(),
+    apiTry<PrPreviews>(`/api/projects/${slug}/pr-previews`),
   ]);
   const manage = canManage(ws);
   const secrets = list.data?.items ?? [];
@@ -33,9 +35,40 @@ export default async function SecretsPage({ params }: { params: Promise<{ slug: 
         <ArrowLeft aria-hidden className="size-4" />
         {project.name}
       </Link>
-      <PageHeader title="Secrets" description="Values that previews of this project read from their environment, such as tokens for private packages.">
+      <PageHeader title="Preview settings" description="PR previews, and the secrets that previews of this project read from their environment, such as tokens for private packages.">
         {manage && list.ok ? <SecretForm slug={project.slug} /> : null}
       </PageHeader>
+
+      <section aria-labelledby="pr-previews" className="card-base mb-6">
+        <div className="card-header">
+          <h2 id="pr-previews" className="flex items-center gap-2">
+            <GitPullRequest aria-hidden className="size-4" />
+            PR previews
+          </h2>
+          {previews.ok && previews.data && !previews.data.can_edit ? (
+            <span className={`chip ${previews.data.enabled ? "chip-success" : "chip-muted"}`}>
+              <span aria-hidden className="size-1.5 rounded-pill bg-current" />
+              {previews.data.enabled ? "On" : "Off"}
+            </span>
+          ) : null}
+        </div>
+        <div className="flex flex-col gap-3 p-4 text-sm sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex min-w-0 flex-col gap-1">
+            <p>Each PR opened on this project&rsquo;s repos gets its own preview. Label a PR &ldquo;no preview&rdquo; to skip it.</p>
+            {previews.ok && previews.data && !previews.data.can_edit ? (
+              <p className="text-muted-foreground">Owners and admins of this workspace turn PR previews on or off.</p>
+            ) : null}
+          </div>
+          {!previews.ok || !previews.data ? (
+            <p role="alert" className="alert-error break-words">
+              <CircleAlert aria-hidden className="mt-0.5 size-4 shrink-0" />
+              {previews.error ?? "Could not load the PR preview setting."}
+            </p>
+          ) : previews.data.can_edit ? (
+            <PrPreviewsSwitch slug={project.slug} enabled={previews.data.enabled} />
+          ) : null}
+        </div>
+      </section>
 
       {!list.ok ? (
         <p role="alert" className="alert-error">

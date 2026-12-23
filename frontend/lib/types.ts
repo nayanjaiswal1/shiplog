@@ -412,6 +412,10 @@ export interface TaskSummary {
   /** The coding agent's provider; "" without one. */
   agent: "" | AgentProvider;
   memory_mib: number;
+  /** Milestone 5: the task's GitHub PR; null without one. */
+  pr_number: number | null;
+  pr_url: string;
+  pr_state: PrState;
 }
 
 export interface TaskEvent {
@@ -451,11 +455,89 @@ export interface TaskDetail extends Omit<TaskSummary, "agent"> {
   disk_used_mib: number;
   /** Milestone 4: the template the task was made from; id "builtin:<slug>" for a built-in, "" for a deleted template. */
   template: TemplateRef | null;
+  /** Milestone 5 (openspec/changes/m5/contracts.md §6): the branch pushes go to; "" until the first push request. */
+  branch: string;
+  pull_request: PullRequest | null;
+  /** The latest push request. */
+  push: Push | null;
+  /** The agent's work has changes never pushed. */
+  unpushed: boolean;
+  /** May push, open a PR and delete: the creator, owners and admins. */
+  can_push: boolean;
+  /** May approve a fork PR's new commit: owners and admins. */
+  can_approve_commit: boolean;
+}
+
+// Milestone 5: GitHub PRs with preview links (openspec/changes/m5/contracts.md §6).
+
+/** "" without a PR. */
+export type PrState = "" | "open" | "closed" | "merged";
+
+export interface PullRequest {
+  number: number;
+  url: string;
+  state: Exclude<PrState, "">;
+  /** Opened from a fork: every new head waits for an owner or admin. */
+  fork: boolean;
+  head_sha: string;
+  /** The fork head last approved; "" before any. */
+  approved_sha: string;
+}
+
+type PushStatus = "queued" | "running" | "done" | "failed";
+/** Set when failed; "" otherwise. */
+type PushReason = "" | "rejected" | "permission" | "workflow" | "empty" | "error" | "pr";
+
+export interface Push {
+  id: number;
+  status: PushStatus;
+  branch: string;
+  /** The push also opens a PR. */
+  open_pr: boolean;
+  reason: PushReason;
+  detail: string;
+  head_sha: string;
+  created_at: string;
+  updated_at: string;
+}
+
+/** A file changed since the task's base commit (runnerapi.FileChange). */
+interface FileChange {
+  path: string;
+  added: number;
+  removed: number;
+  /** added and removed are 0. */
+  binary: boolean;
+}
+
+/** GET /api/tasks/{id}/changes. */
+export interface TaskChanges {
+  head: string;
+  pushed_head: string;
+  pushed_sha: string;
+  changes: FileChange[];
+  truncated: boolean;
+  unpushed: boolean;
+}
+
+/** GET /api/tasks/{id}/pull-request/draft. */
+export interface PullRequestDraft {
+  branch: string;
+  base: string;
+  title: string;
+  body: string;
+}
+
+/** GET /api/projects/{slug}/pr-previews. */
+export interface PrPreviews {
+  enabled: boolean;
+  can_edit: boolean;
 }
 
 // Milestone 3: settings, data choices, ledger and limits (openspec/changes/m3/contracts.md §5).
 
-export type TaskKind = "task" | "backend";
+/** "pr": the preview of a PR opened elsewhere (milestone 5). */
+export type TaskKind = "task" | "backend" | "pr";
 export type TaskType = "full" | "ui";
 export type DataChoice = "auto" | "shared" | "container";
 
