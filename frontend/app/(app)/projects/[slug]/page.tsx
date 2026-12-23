@@ -7,7 +7,7 @@ import { Card } from "@nayanjaiswal1/kit/ui/card";
 import { EmptyState } from "@nayanjaiswal1/kit/ui/empty-state";
 import { PageHeader } from "@nayanjaiswal1/kit/ui/page-header";
 import { RelativeTime } from "@/components/relative-time";
-import type { AgentKey, Page, ProjectDetail, Runner } from "@/lib/types";
+import type { AgentKey, Page, ProjectDetail, Runner, TaskLimitsView } from "@/lib/types";
 import { activeWorkspace, canManage } from "@/lib/workspace";
 import { StartPreview } from "../../tasks/start-preview";
 import { AddRepoForm } from "./add-repo-form";
@@ -26,12 +26,14 @@ const dateFmt = new Intl.DateTimeFormat("en", { day: "numeric", month: "short", 
 
 export default async function ProjectPage({ params }: Params) {
   const { slug } = await params;
-  // Runners: only the first page, to know whether one exists. Keys fill the Start preview key picker; failing to load them only hides it.
-  const [{ project, versions, unreleased }, ws, runners, keys] = await Promise.all([
+  // Runners: only the first page, to know whether one exists. Keys fill the Start preview key picker and limits its memory and disk
+  // hints; failing to load either only hides them.
+  const [{ project, versions, unreleased }, ws, runners, keys, limits] = await Promise.all([
     apiGet<ProjectDetail>(`/api/projects/${encodeURIComponent(slug)}`),
     activeWorkspace(),
     apiGet<Page<Runner>>("/api/runners"),
     apiTry<Page<AgentKey>>("/api/agent-keys"),
+    apiTry<TaskLimitsView>("/api/task-limits"),
   ]);
   const manage = canManage(ws);
   const [latest, previous] = versions;
@@ -75,7 +77,7 @@ export default async function ProjectPage({ params }: Params) {
           </Button>
         ) : null}
         {runners.items.length ? (
-          <StartPreview project={{ slug: project.slug, name: project.name }} keys={keys.data?.items ?? []} />
+          <StartPreview project={{ slug: project.slug, name: project.name }} keys={keys.data?.items ?? []} instance={limits.data?.instance} />
         ) : (
           <span className="flex flex-col items-start gap-1">
             <Button disabled aria-describedby="no-runner-hint">
