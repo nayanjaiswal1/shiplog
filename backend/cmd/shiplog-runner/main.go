@@ -22,6 +22,9 @@ import (
 	"github.com/nayanjaiswal1/kit/envconf"
 	"k8s.io/apimachinery/pkg/util/validation"
 
+	"github.com/nayanjaiswal1/shiplog/backend/internal/coding"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/coding/claude"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/coding/gateway"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/data"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/proxy"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/runner"
@@ -44,34 +47,62 @@ type settings struct {
 	postgresURL                     string
 	minioURL, minioKey, minioSecret string
 	dataNamespace                   string
+	gatewayAddr                     string
+	gatewayPort                     int
+	agentImage                      string
+	agentMemoryMiB                  int
+	turnTimeout                     time.Duration
+	storageClass                    string
 }
 
 // defaultImage is the toolchain image for configs without an image.
 const defaultImage = "ghcr.io/nayanjaiswal1/shiplog-toolchain:main"
 
+// agentImage is the toolchain plus the pinned coding agent CLIs.
+const agentImage = "ghcr.io/nayanjaiswal1/shiplog-agent:main"
+
 func load() (settings, error) {
 	var e envconf.Reader
 	s := settings{
-		apiURL:        e.Required("SHIPLOG_URL"),
-		token:         e.Required("SHIPLOG_RUNNER_TOKEN"),
-		previewURL:    e.Required("SHIPLOG_PREVIEW_URL"),
-		namespace:     e.Required("SHIPLOG_RUNNER_NAMESPACE"),
-		service:       e.String("SHIPLOG_RUNNER_SERVICE", "shiplog-runner"),
-		maxTasks:      e.Int("SHIPLOG_MAX_TASKS", 5),
-		taskMemoryMiB: e.Int("SHIPLOG_TASK_MEMORY_MIB", 4096),
-		taskCPUMilli:  e.Int("SHIPLOG_TASK_CPU_MILLI", 4000),
-		dataDir:       e.String("SHIPLOG_DATA_DIR", "/var/lib/shiplog-runner"),
-		codeCacheMiB:  e.Int("SHIPLOG_CODE_CACHE_MIB", 6144),
-		proxyAddr:     e.String("SHIPLOG_PROXY_ADDR", ":8080"),
-		codeAddr:      e.String("SHIPLOG_CODE_ADDR", ":8081"),
-		healthAddr:    e.String("SHIPLOG_HEALTH_ADDR", ":8082"),
-		kubeconfig:    e.String("KUBECONFIG", ""),
-		defaultImage:  e.String("SHIPLOG_DEFAULT_IMAGE", defaultImage),
-		postgresURL:   e.String("SHIPLOG_POSTGRES_ADMIN_URL", ""),
-		minioURL:      e.String("SHIPLOG_MINIO_URL", ""),
-		minioKey:      e.String("SHIPLOG_MINIO_ACCESS_KEY", ""),
-		minioSecret:   e.String("SHIPLOG_MINIO_SECRET_KEY", ""),
-		dataNamespace: "shiplog-data",
+		apiURL:         e.Required("SHIPLOG_URL"),
+		token:          e.Required("SHIPLOG_RUNNER_TOKEN"),
+		previewURL:     e.Required("SHIPLOG_PREVIEW_URL"),
+		namespace:      e.Required("SHIPLOG_RUNNER_NAMESPACE"),
+		service:        e.String("SHIPLOG_RUNNER_SERVICE", "shiplog-runner"),
+		maxTasks:       e.Int("SHIPLOG_MAX_TASKS", 5),
+		taskMemoryMiB:  e.Int("SHIPLOG_TASK_MEMORY_MIB", 4096),
+		taskCPUMilli:   e.Int("SHIPLOG_TASK_CPU_MILLI", 4000),
+		dataDir:        e.String("SHIPLOG_DATA_DIR", "/var/lib/shiplog-runner"),
+		codeCacheMiB:   e.Int("SHIPLOG_CODE_CACHE_MIB", 6144),
+		proxyAddr:      e.String("SHIPLOG_PROXY_ADDR", ":8080"),
+		codeAddr:       e.String("SHIPLOG_CODE_ADDR", ":8081"),
+		healthAddr:     e.String("SHIPLOG_HEALTH_ADDR", ":8082"),
+		kubeconfig:     e.String("KUBECONFIG", ""),
+		defaultImage:   e.String("SHIPLOG_DEFAULT_IMAGE", defaultImage),
+		postgresURL:    e.String("SHIPLOG_POSTGRES_ADMIN_URL", ""),
+		minioURL:       e.String("SHIPLOG_MINIO_URL", ""),
+		minioKey:       e.String("SHIPLOG_MINIO_ACCESS_KEY", ""),
+		minioSecret:    e.String("SHIPLOG_MINIO_SECRET_KEY", ""),
+		dataNamespace:  "shiplog-data",
+		gatewayAddr:    e.String("SHIPLOG_GATEWAY_ADDR", ":8083"),
+		agentImage:     e.String("SHIPLOG_AGENT_IMAGE", agentImage),
+		agentMemoryMiB: e.Int("SHIPLOG_AGENT_MEMORY_MIB", 1536),
+		storageClass:   e.String("SHIPLOG_STORAGE_CLASS", ""),
+	}
+	turn := e.String("SHIPLOG_TURN_TIMEOUT", runner.DefaultTurnTimeout.String())
+	if d, err := time.ParseDuration(turn); err != nil || d <= 0 || d > runner.MaxTurnTimeout {
+		e.Fail("SHIPLOG_TURN_TIMEOUT: want a duration such as 60m, at most %s, got %q", runner.MaxTurnTimeout, turn)
+	} else {
+		s.turnTimeout = d
+	}
+	if !imageRef(s.agentImage) {
+		e.Fail("SHIPLOG_AGENT_IMAGE: %q is not an image reference, such as %s", s.agentImage, agentImage)
+	}
+	if s.agentMemoryMiB < 256 {
+		e.Fail("SHIPLOG_AGENT_MEMORY_MIB: want at least 256, got %d", s.agentMemoryMiB)
+	}
+	if s.storageClass != "" && len(validation.IsDNS1123Subdomain(s.storageClass)) > 0 {
+		e.Fail("SHIPLOG_STORAGE_CLASS: %q is not a storage class name", s.storageClass)
 	}
 	// Set but empty turns the data egress rule off.
 	if v, ok := os.LookupEnv("SHIPLOG_DATA_NAMESPACE"); ok {
@@ -131,12 +162,14 @@ func load() (settings, error) {
 	if s.taskCPUMilli < 100 {
 		e.Fail("SHIPLOG_TASK_CPU_MILLI: want at least 100, got %d", s.taskCPUMilli)
 	}
-	for k, v := range map[string]string{"SHIPLOG_PROXY_ADDR": s.proxyAddr, "SHIPLOG_CODE_ADDR": s.codeAddr, "SHIPLOG_HEALTH_ADDR": s.healthAddr} {
+	for k, v := range map[string]string{"SHIPLOG_PROXY_ADDR": s.proxyAddr, "SHIPLOG_CODE_ADDR": s.codeAddr, "SHIPLOG_HEALTH_ADDR": s.healthAddr,
+		"SHIPLOG_GATEWAY_ADDR": s.gatewayAddr} {
 		if _, err := port(v); err != nil {
 			e.Fail("%s: %v", k, err)
 		}
 	}
 	s.codePort, _ = port(s.codeAddr)
+	s.gatewayPort, _ = port(s.gatewayAddr)
 	return s, e.Err()
 }
 
@@ -191,8 +224,10 @@ func run() error {
 		defer p.Close()
 	}
 	routes := proxy.NewTable()
+	api := runner.NewClient(s.apiURL, s.token)
+	gw := gateway.New(api.Usage, slog.Default())
 	r, err := runner.New(runner.Options{
-		API:           runner.NewClient(s.apiURL, s.token),
+		API:           api,
 		NewRuntime:    newRuntime,
 		Routes:        routes,
 		Version:       version,
@@ -206,6 +241,13 @@ func run() error {
 		DefaultImage:  s.defaultImage,
 		Postgres:      pg,
 		MinIO:         mn,
+		// The registry of coding agents, by provider name.
+		Agents:         map[string]coding.Agent{claude.Name: claude.New("")},
+		Gateway:        gw,
+		GatewayBase:    fmt.Sprintf("http://%s.%s.svc:%d", s.service, s.namespace, s.gatewayPort),
+		AgentImage:     s.agentImage,
+		AgentMemoryMiB: s.agentMemoryMiB,
+		TurnTimeout:    s.turnTimeout,
 	})
 	if err != nil {
 		return err
@@ -217,6 +259,8 @@ func run() error {
 		{Addr: s.proxyAddr, Handler: proxy.New(routes, strings.HasPrefix(s.previewURL, "https://")), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute},
 		{Addr: s.codeAddr, Handler: r.CodeHandler(), ReadHeaderTimeout: 10 * time.Second, WriteTimeout: 10 * time.Minute},
 		{Addr: s.healthAddr, Handler: r.HealthHandler(), ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second},
+		// No write timeout: model answers stream for minutes.
+		{Addr: s.gatewayAddr, Handler: gw, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute},
 	}
 	errc := make(chan error, len(servers))
 	for _, srv := range servers {
@@ -227,10 +271,16 @@ func run() error {
 		}()
 	}
 	slog.Info("shiplog-runner starting", "version", version, "api", s.apiURL, "proxy", s.proxyAddr, "code", s.codeAddr, "health", s.healthAddr,
+		"gateway", s.gatewayAddr, "agent_image", s.agentImage, "turn_timeout", s.turnTimeout.String(),
 		"max_tasks", s.maxTasks, "default_image", s.defaultImage, "postgres", pg != nil, "minio", mn != nil, "data_namespace", s.dataNamespace)
 
 	rctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	gwDone := make(chan struct{})
+	go func() {
+		defer close(gwDone)
+		gw.Run(rctx) // reports usage every 10 s, and once more at the end
+	}()
 	runc := make(chan error, 1)
 	go func() { runc <- r.Run(rctx) }()
 	ran := false
@@ -247,6 +297,7 @@ func run() error {
 			err = rerr
 		}
 	}
+	<-gwDone
 	slog.Info("shutting down")
 	shutdown, done := context.WithTimeout(context.Background(), 20*time.Second)
 	defer done()

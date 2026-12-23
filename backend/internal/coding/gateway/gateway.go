@@ -1,0 +1,554 @@
+// Package gateway is the runner's model gateway. A task's agent container
+// gets a pass valid for one turn instead of the model key; the gateway swaps
+// the pass for the real key, which only it holds, checks the key's limits,
+// forwards the request to the provider and counts the tokens used.
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/nayanjaiswal1/shiplog/backend/internal/coding"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/runnerapi"
+)
+
+// Bounds and timings.
+const (
+	MaxBody     = 32 << 20 // bytes of one request body
+	FlushEvery  = 10 * time.Second
+	passPrefix  = "slp_"
+	maxUsageBuf = 8 << 20 // bytes of a JSON answer read for its usage
+	maxSSELine  = 1 << 20 // longer server-sent lines are not parsed
+)
+
+// Key is a model key with its limits, as the API answered for one task.
+type Key struct {
+	ID      string
+	Version int64
+	Value   string
+	Limits  runnerapi.AgentLimits
+	// Task is the task UsedByTask counts for.
+	Task       string
+	UsedByTask int64 // tokens the API counted for Task on this key
+	UsedToday  int64 // tokens the API counted on this key today (UTC)
+}
+
+// Result is what happened to a pass's requests.
+type Result struct {
+	Limit      bool // a request was refused for a limit of the key
+	KeyRefused bool // the provider answered 401 or 403
+}
+
+// ReportFunc sends a task's counted usage to the API.
+type ReportFunc func(ctx context.Context, taskID string, rep runnerapi.UsageReport) error
+
+// Gateway holds keys and passes in memory. Its zero value is not usable;
+// call New.
+type Gateway struct {
+	report ReportFunc
+	client *http.Client
+	log    *slog.Logger
+	now    func() time.Time
+
+	mu      sync.Mutex
+	keys    map[string]*key
+	passes  map[[32]byte]*pass
+	headers []string // KeyHeader of every upstream a pass was issued for
+	usage   map[usageID]*runnerapi.UsageItem
+}
+
+type key struct {
+	Key
+	day        string // UTC date dayCounted is for
+	dayCounted int64  // tokens counted since UsedToday was read
+	tasks      map[string]*taskUse
+	requests   []time.Time // within the last minute
+}
+
+type taskUse struct{ base, counted int64 }
+
+type pass struct {
+	task    string
+	message int64
+	keyID   string
+	up      coding.Upstream
+	ctx     context.Context
+	cancel  context.CancelFunc
+	result  Result
+}
+
+type usageID struct {
+	task, key, model string
+	message          int64
+}
+
+// New returns a gateway that reports usage with report.
+func New(report ReportFunc, log *slog.Logger) *Gateway {
+	if log == nil {
+		log = slog.Default()
+	}
+	return &Gateway{
+		report: report, log: log, now: time.Now,
+		client: &http.Client{Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 10 * time.Minute, // a long answer that does not stream
+			IdleConnTimeout:       90 * time.Second,
+			MaxIdleConns:          20,
+		}},
+		keys: map[string]*key{}, passes: map[[32]byte]*pass{}, usage: map[usageID]*runnerapi.UsageItem{},
+	}
+}
+
+func hashPass(p string) [32]byte { return sha256.Sum256([]byte(p)) }
+
+func (g *Gateway) today() string { return g.now().UTC().Format(time.DateOnly) }
+
+// SetKey replaces a key's value and limits; what was counted on it since
+// the API's numbers is dropped, as k carries newer ones.
+// ponytail: counts not yet reported are dropped from the limits too, so a
+// key fetched again mid-flush may allow up to 10 s of usage more.
+func (g *Gateway) SetKey(k Key) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.setKey(k)
+}
+
+func (g *Gateway) setKey(k Key) {
+	if k.Limits.Models == nil {
+		k.Limits.Models = []string{}
+	}
+	cur := g.keys[k.ID]
+	if cur == nil {
+		cur = &key{tasks: map[string]*taskUse{}}
+		g.keys[k.ID] = cur
+	}
+	cur.Key, cur.day, cur.dayCounted = k, g.today(), 0
+	if k.Task != "" {
+		cur.tasks[k.Task] = &taskUse{base: k.UsedByTask}
+	}
+}
+
+// ForgetKey drops a key's value from memory and revokes its passes.
+func (g *Gateway) ForgetKey(id string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	delete(g.keys, id)
+	for h, p := range g.passes {
+		if p.keyID == id {
+			p.cancel()
+			delete(g.passes, h)
+		}
+	}
+}
+
+// Issue returns a new pass for one turn of the task's message with key k,
+// forwarded to up. A key the gateway does not hold yet is taken from k.
+func (g *Gateway) Issue(taskID string, messageID int64, k Key, up coding.Upstream) string {
+	var b [32]byte
+	_, _ = rand.Read(b[:]) // never fails since Go 1.24
+	p := passPrefix + base64.RawURLEncoding.EncodeToString(b[:])
+	ctx, cancel := context.WithCancel(context.Background())
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	cur := g.keys[k.ID]
+	if cur == nil {
+		g.setKey(k)
+	} else if _, ok := cur.tasks[taskID]; !ok {
+		cur.tasks[taskID] = &taskUse{base: k.UsedByTask}
+	}
+	g.passes[hashPass(p)] = &pass{task: taskID, message: messageID, keyID: k.ID, up: up, ctx: ctx, cancel: cancel}
+	if !slices.Contains(g.headers, up.KeyHeader) {
+		g.headers = append(g.headers, up.KeyHeader)
+	}
+	return p
+}
+
+// Revoke ends a pass: requests in flight with it are cut at once and new
+// ones refused. It returns what happened to the pass's requests.
+func (g *Gateway) Revoke(p string) Result {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	h := hashPass(p)
+	ps := g.passes[h]
+	if ps == nil {
+		return Result{}
+	}
+	ps.cancel()
+	delete(g.passes, h)
+	return ps.result
+}
+
+// RevokeTask ends every pass of the task.
+func (g *Gateway) RevokeTask(taskID string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for h, p := range g.passes {
+		if p.task == taskID {
+			p.cancel()
+			delete(g.passes, h)
+		}
+	}
+}
+
+// Run reports counted usage every FlushEvery until ctx ends, then once more.
+func (g *Gateway) Run(ctx context.Context) {
+	t := time.NewTicker(FlushEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			fctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			g.flush(fctx, "")
+			return
+		case <-t.C:
+			g.flush(ctx, "")
+		}
+	}
+}
+
+// Flush reports what was counted for the task now (a turn ended).
+func (g *Gateway) Flush(ctx context.Context, taskID string) { g.flush(ctx, taskID) }
+
+// flush reports the counted usage of one task, or of all with "". A failed
+// report keeps its counts for the next one.
+func (g *Gateway) flush(ctx context.Context, only string) {
+	g.mu.Lock()
+	byTask := map[string][]runnerapi.UsageItem{}
+	for id, it := range g.usage {
+		if only != "" && id.task != only {
+			continue
+		}
+		byTask[id.task] = append(byTask[id.task], *it)
+		delete(g.usage, id)
+	}
+	g.mu.Unlock()
+	for task, items := range byTask {
+		for len(items) > 0 {
+			n := min(len(items), runnerapi.MaxUsageItems)
+			if err := g.report(ctx, task, runnerapi.UsageReport{Items: items[:n]}); err != nil {
+				g.log.Warn("gateway: report usage", "task", task, "error", err)
+				g.mu.Lock()
+				for _, it := range items {
+					g.add(task, it)
+				}
+				g.mu.Unlock()
+				break
+			}
+			items = items[n:]
+		}
+	}
+}
+
+// add merges it into the pending usage; mu held.
+func (g *Gateway) add(task string, it runnerapi.UsageItem) {
+	id := usageID{task: task, key: it.KeyID, model: it.Model, message: it.MessageID}
+	cur := g.usage[id]
+	if cur == nil {
+		cur = &runnerapi.UsageItem{KeyID: it.KeyID, MessageID: it.MessageID, Model: it.Model}
+		g.usage[id] = cur
+	}
+	cur.Requests += it.Requests
+	cur.InputTokens += it.InputTokens
+	cur.OutputTokens += it.OutputTokens
+}
+
+// apiError answers in the provider's error shape, so the CLI shows it.
+func apiError(w http.ResponseWriter, code int, typ, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(map[string]any{"type": "error", "error": map[string]string{"type": typ, "message": msg}})
+}
+
+// lookup finds the live pass a request carries.
+func (g *Gateway) lookup(r *http.Request) (*pass, *key) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, h := range g.headers {
+		v := r.Header.Get(h)
+		if !strings.HasPrefix(v, passPrefix) {
+			continue
+		}
+		// A map lookup by hash: the time taken says nothing about the pass.
+		if p := g.passes[hashPass(v)]; p != nil && p.up.KeyHeader == h {
+			if k := g.keys[p.keyID]; k != nil {
+				return p, k
+			}
+		}
+	}
+	return nil, nil
+}
+
+// admit checks the key's limits for one request and counts it; it returns
+// the refusal message, "" when allowed.
+func (g *Gateway) admit(p *pass, k *key) string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := g.now()
+	if d := g.today(); k.day != d {
+		k.day, k.dayCounted, k.UsedToday = d, 0, 0
+	}
+	l := k.Limits
+	msg := ""
+	t := k.tasks[p.task]
+	if t == nil {
+		t = &taskUse{}
+		k.tasks[p.task] = t
+	}
+	if l.RequestsPerMinute > 0 {
+		k.requests = slices.DeleteFunc(k.requests, func(at time.Time) bool { return now.Sub(at) >= time.Minute })
+		if len(k.requests) >= l.RequestsPerMinute {
+			msg = fmt.Sprintf("shiplog: the key's limit of %d requests per minute was reached; wait a minute", l.RequestsPerMinute)
+		}
+	}
+	switch {
+	case msg != "":
+	case l.TaskTokens > 0 && t.base+t.counted >= l.TaskTokens:
+		msg = fmt.Sprintf("shiplog: the key's limit of %d tokens per task was reached", l.TaskTokens)
+	case l.DayTokens > 0 && k.UsedToday+k.dayCounted >= l.DayTokens:
+		msg = fmt.Sprintf("shiplog: the key's limit of %d tokens per day was reached", l.DayTokens)
+	}
+	if msg != "" {
+		p.result.Limit = true
+		return msg
+	}
+	if l.RequestsPerMinute > 0 {
+		k.requests = append(k.requests, now)
+	}
+	return ""
+}
+
+// count adds a forwarded request's tokens to the key and the pending usage.
+func (g *Gateway) count(p *pass, k *key, model string, u tokens) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	n := u.input + u.output
+	if t := k.tasks[p.task]; t != nil {
+		t.counted += n
+	}
+	if k.day == g.today() {
+		k.dayCounted += n
+	}
+	g.add(p.task, runnerapi.UsageItem{KeyID: k.ID, MessageID: p.message, Model: model, Requests: 1, InputTokens: u.input, OutputTokens: u.output})
+}
+
+func (g *Gateway) markRefused(p *pass) {
+	g.mu.Lock()
+	p.result.KeyRefused = true
+	g.mu.Unlock()
+}
+
+// forwarded request headers; every other one is dropped.
+var copyHeaders = []string{"Content-Type", "Anthropic-Version", "Anthropic-Beta", "Accept"}
+
+// dropped response headers: cookies and hop-by-hop.
+var dropHeaders = map[string]bool{"Set-Cookie": true, "Connection": true, "Keep-Alive": true, "Transfer-Encoding": true,
+	"Content-Length": true, "Proxy-Authenticate": true, "Trailer": true, "Upgrade": true}
+
+// ServeHTTP forwards one request of an agent container.
+func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	p, k := g.lookup(r)
+	if p == nil {
+		apiError(w, http.StatusUnauthorized, "authentication_error", "shiplog: pass not valid")
+		return
+	}
+	if r.Method != http.MethodPost || !slices.Contains(p.up.Paths, r.URL.Path) {
+		apiError(w, http.StatusNotFound, "not_found_error", "shiplog: only POST to "+strings.Join(p.up.Paths, ", ")+" is forwarded")
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, MaxBody+1))
+	if err != nil {
+		apiError(w, http.StatusBadRequest, "invalid_request_error", "shiplog: could not read the request")
+		return
+	}
+	if len(body) > MaxBody {
+		apiError(w, http.StatusRequestEntityTooLarge, "request_too_large", "shiplog: the request is larger than 32 MiB")
+		return
+	}
+	var req struct {
+		Model string `json:"model"`
+	}
+	if json.Unmarshal(body, &req) != nil || !coding.ValidModel(req.Model) {
+		apiError(w, http.StatusBadRequest, "invalid_request_error", "shiplog: the request needs a JSON body with a model")
+		return
+	}
+	g.mu.Lock()
+	models := k.Limits.Models
+	g.mu.Unlock()
+	if len(models) > 0 && !slices.Contains(models, req.Model) {
+		apiError(w, http.StatusForbidden, "permission_error", "shiplog: model not allowed by the key")
+		return
+	}
+	if msg := g.admit(p, k); msg != "" {
+		apiError(w, http.StatusTooManyRequests, "rate_limit_error", msg)
+		return
+	}
+
+	// Revoking the pass cuts the request at once.
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	defer context.AfterFunc(p.ctx, cancel)()
+	g.mu.Lock()
+	value := k.Value
+	g.mu.Unlock()
+	out, err := http.NewRequestWithContext(ctx, http.MethodPost, p.up.BaseURL+r.URL.Path, bytes.NewReader(body))
+	if err != nil {
+		apiError(w, http.StatusBadGateway, "api_error", "shiplog: could not build the request")
+		return
+	}
+	for _, h := range copyHeaders {
+		if v := r.Header.Values(h); len(v) > 0 {
+			out.Header[h] = v
+		}
+	}
+	out.Header.Set(p.up.KeyHeader, value)
+	res, err := g.client.Do(out)
+	if err != nil {
+		if ctx.Err() == nil {
+			g.log.Warn("gateway: upstream", "task", p.task, "error", err)
+		}
+		apiError(w, http.StatusBadGateway, "api_error", "shiplog: could not reach the provider")
+		return
+	}
+	defer res.Body.Close()
+	if res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden {
+		g.markRefused(p)
+	}
+	for h, v := range res.Header {
+		if !dropHeaders[http.CanonicalHeaderKey(h)] {
+			w.Header()[h] = v
+		}
+	}
+	w.WriteHeader(res.StatusCode)
+	u := newUsageReader(strings.HasPrefix(res.Header.Get("Content-Type"), "text/event-stream"))
+	fl, _ := w.(http.Flusher)
+	buf := make([]byte, 32<<10)
+	for {
+		n, rerr := res.Body.Read(buf)
+		if n > 0 {
+			u.write(buf[:n])
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				break
+			}
+			if fl != nil {
+				fl.Flush()
+			}
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	g.count(p, k, req.Model, u.tokens())
+}
+
+// tokens of one answer: input includes cache reads and writes.
+type tokens struct{ input, output int64 }
+
+type apiUsage struct {
+	InputTokens   int64 `json:"input_tokens"`
+	OutputTokens  int64 `json:"output_tokens"`
+	CacheCreation int64 `json:"cache_creation_input_tokens"`
+	CacheRead     int64 `json:"cache_read_input_tokens"`
+}
+
+// usageReader reads the usage from an answer as it streams past: from a
+// JSON body's "usage", or from the events message_start (message.usage)
+// and message_delta (usage, cumulative) of a stream.
+type usageReader struct {
+	sse  bool
+	buf  []byte // JSON body, or the current partial SSE line
+	over bool   // buf passed its bound
+	u    apiUsage
+}
+
+func newUsageReader(sse bool) *usageReader { return &usageReader{sse: sse} }
+
+func (r *usageReader) write(b []byte) {
+	if !r.sse {
+		if len(r.buf)+len(b) > maxUsageBuf {
+			r.over = true
+			return
+		}
+		r.buf = append(r.buf, b...)
+		return
+	}
+	for len(b) > 0 {
+		i := bytes.IndexByte(b, '\n')
+		if i < 0 {
+			r.appendLine(b)
+			return
+		}
+		r.appendLine(b[:i])
+		if !r.over {
+			r.line(r.buf)
+		}
+		r.buf, r.over, b = r.buf[:0], false, b[i+1:]
+	}
+}
+
+func (r *usageReader) appendLine(b []byte) {
+	if r.over || len(r.buf)+len(b) > maxSSELine {
+		r.over = true
+		return
+	}
+	r.buf = append(r.buf, b...)
+}
+
+func (r *usageReader) line(l []byte) {
+	data, ok := bytes.CutPrefix(bytes.TrimRight(l, "\r"), []byte("data:"))
+	if !ok {
+		return
+	}
+	var ev struct {
+		Type    string    `json:"type"`
+		Usage   *apiUsage `json:"usage"`
+		Message *struct {
+			Usage *apiUsage `json:"usage"`
+		} `json:"message"`
+	}
+	if json.Unmarshal(bytes.TrimSpace(data), &ev) != nil {
+		return
+	}
+	switch {
+	case ev.Type == "message_start" && ev.Message != nil && ev.Message.Usage != nil:
+		r.merge(*ev.Message.Usage)
+	case ev.Type == "message_delta" && ev.Usage != nil:
+		r.merge(*ev.Usage)
+	}
+}
+
+// merge keeps the largest of each count: message_delta repeats or grows
+// what message_start said.
+func (r *usageReader) merge(u apiUsage) {
+	r.u.InputTokens = max(r.u.InputTokens, u.InputTokens)
+	r.u.OutputTokens = max(r.u.OutputTokens, u.OutputTokens)
+	r.u.CacheCreation = max(r.u.CacheCreation, u.CacheCreation)
+	r.u.CacheRead = max(r.u.CacheRead, u.CacheRead)
+}
+
+func (r *usageReader) tokens() tokens {
+	if !r.sse && !r.over {
+		var body struct {
+			Usage *apiUsage `json:"usage"`
+		}
+		if json.Unmarshal(r.buf, &body) == nil && body.Usage != nil {
+			r.u = *body.Usage
+		}
+	}
+	return tokens{input: max(r.u.InputTokens+r.u.CacheCreation+r.u.CacheRead, 0), output: max(r.u.OutputTokens, 0)}
+}

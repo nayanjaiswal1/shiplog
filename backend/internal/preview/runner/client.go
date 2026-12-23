@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -157,4 +158,48 @@ func apiMessage(r io.Reader) string {
 		return env.Error
 	}
 	return strings.TrimSpace(string(b))
+}
+
+// AgentKey fetches the task's model key; the value stays in memory.
+func (c *Client) AgentKey(ctx context.Context, taskID string, req runnerapi.AgentKeyRequest) (runnerapi.AgentKeyResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	var out runnerapi.AgentKeyResponse
+	res, err := c.do(ctx, http.MethodPost, taskPath(runnerapi.PathAgentKey, taskID), req)
+	if err != nil {
+		return out, fmt.Errorf("agent key: %w", err)
+	}
+	defer res.Body.Close()
+	if err := json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&out); err != nil {
+		return out, fmt.Errorf("agent key: decode answer: %w", err)
+	}
+	return out, nil
+}
+
+// Message reports a message's status and events.
+func (c *Client) Message(ctx context.Context, taskID string, messageID int64, rep runnerapi.MessageReport) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if rep.Events == nil {
+		rep.Events = []runnerapi.AgentEvent{}
+	}
+	p := strings.Replace(taskPath(runnerapi.PathMessage, taskID), "{message}", strconv.FormatInt(messageID, 10), 1)
+	res, err := c.do(ctx, http.MethodPost, p, rep)
+	if err != nil {
+		return fmt.Errorf("report message %d: %w", messageID, err)
+	}
+	res.Body.Close()
+	return nil
+}
+
+// Usage reports what the gateway counted for the task.
+func (c *Client) Usage(ctx context.Context, taskID string, rep runnerapi.UsageReport) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	res, err := c.do(ctx, http.MethodPost, taskPath(runnerapi.PathUsage, taskID), rep)
+	if err != nil {
+		return fmt.Errorf("report usage: %w", err)
+	}
+	res.Body.Close()
+	return nil
 }

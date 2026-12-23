@@ -1,5 +1,6 @@
 # The runner: polls the shiplog API, runs previews in "sl-<instance>-" namespaces and serves
-# preview traffic (:8080, through the wildcard Ingress) and code downloads to task pods (:8081).
+# preview traffic (:8080, through the wildcard Ingress), code downloads to task pods (:8081) and
+# the model gateway of coding agents to task pods (:8083).
 # Settings: the shiplog-runner ConfigMap (SHIPLOG_URL, SHIPLOG_PREVIEW_URL, optional limits)
 # and the shiplog-runner Secret (SHIPLOG_RUNNER_TOKEN); optionally the shiplog-runner-data
 # Secret (shared Postgres and MinIO logins); see README.md.
@@ -50,6 +51,7 @@ spec:
             - { name: proxy, containerPort: 8080 }
             - { name: code, containerPort: 8081 }
             - { name: health, containerPort: 8082 }
+            - { name: gateway, containerPort: 8083 }
           startupProbe:
             httpGet: { path: /livez, port: health }
             periodSeconds: 5
@@ -93,9 +95,11 @@ spec:
   ports:
     - { name: proxy, port: 8080, targetPort: proxy }
     - { name: code, port: 8081, targetPort: code }
+    - { name: gateway, port: 8083, targetPort: gateway }
 ---
-# Preview traffic and health from anywhere; code downloads only from the runner's task
-# namespaces (each download also needs the task's secret).
+# Preview traffic and health from anywhere; code downloads and the model gateway only from the
+# runner's task namespaces (each download also needs the task's secret, each model request a
+# pass valid for one turn).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -110,4 +114,4 @@ spec:
     - from:
         - namespaceSelector:
             matchLabels: { app.kubernetes.io/managed-by: shiplog-runner }
-      ports: [{ port: 8081 }]
+      ports: [{ port: 8081 }, { port: 8083 }]
