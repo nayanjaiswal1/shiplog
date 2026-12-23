@@ -46,6 +46,34 @@ type Settings struct {
 	Env       map[string]string `json:"env"`
 	MemoryMiB int               `json:"memory_mib"` // the task's namespace memory
 	DiskMiB   int               `json:"disk_mib"`   // the task's code volume
+
+	// Milestone 4 (openspec/changes/m4/contracts.md). Stored rows from
+	// before it lack these; Normalize fills the lists.
+	Agent string `json:"agent"` // coding agent of the task's messages, e.g. "claude"
+	Model string `json:"model"` // default model of its messages; "" = the CLI's
+	// Rules are extra instructions, from every layer in order; the runner
+	// appends them to the agent's system note on every turn. Never nil.
+	Rules []string `json:"rules"`
+	// PromptBefore and PromptAfter wrap the first prompt (the API joins
+	// them when it creates the task); the runner ignores them.
+	PromptBefore string `json:"prompt_before"`
+	PromptAfter  string `json:"prompt_after"`
+	// Labels a runner must all have to claim the task; sorted, never nil.
+	Labels []string `json:"labels"`
+}
+
+// Normalize makes nil lists and maps empty, so the JSON shows [] and {}
+// for settings stored before a field existed.
+func (s *Settings) Normalize() {
+	if s.Env == nil {
+		s.Env = map[string]string{}
+	}
+	if s.Rules == nil {
+		s.Rules = []string{}
+	}
+	if s.Labels == nil {
+		s.Labels = []string{}
+	}
 }
 
 // DataSettings are the user's data choices: DataAuto, DataShared or

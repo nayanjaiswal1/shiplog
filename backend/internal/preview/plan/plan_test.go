@@ -178,3 +178,68 @@ func TestData(t *testing.T) {
 		t.Errorf("no shared minio: %s", modes(cs))
 	}
 }
+
+func TestMergeM4(t *testing.T) {
+	s, src, err := Merge(inst,
+		Layer{Source: SourceProject, Partial: Partial{Rules: []string{"Use existing components"}, Labels: &[]string{"gpu", "big"}}},
+		Layer{Source: SourceTemplate, Partial: Partial{Rules: []string{" Check at 375px "}, PromptAfter: ptr("Then run the tests.")}},
+		Layer{Source: SourceTask, Partial: Partial{Model: ptr("claude-opus-4-1"), Labels: &[]string{"big", "big"}}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Rules) != 2 || s.Rules[1] != "Check at 375px" || src["rules.0"] != SourceProject || src["rules.1"] != SourceTemplate {
+		t.Errorf("rules = %q sources %v", s.Rules, src)
+	}
+	if s.Agent != "claude" || src["agent"] != SourceBuiltIn || s.Model != "claude-opus-4-1" || src["model"] != SourceTask {
+		t.Errorf("agent %q model %q", s.Agent, s.Model)
+	}
+	if len(s.Labels) != 1 || s.Labels[0] != "big" || src["labels"] != SourceTask {
+		t.Errorf("labels = %q from %q, want the task's, deduplicated", s.Labels, src["labels"])
+	}
+	if s.PromptAfter != "Then run the tests." || src["prompt_after"] != SourceTemplate || s.PromptBefore != "" {
+		t.Errorf("prompt texts %q %q", s.PromptBefore, s.PromptAfter)
+	}
+	// An empty label list clears the earlier layer's.
+	s, _, err = Merge(inst, Layer{Source: SourceProject, Partial: Partial{Labels: &[]string{"gpu"}}}, Layer{Source: SourceTask, Partial: Partial{Labels: &[]string{}}})
+	if err != nil || len(s.Labels) != 0 || s.Labels == nil {
+		t.Errorf("cleared labels = %#v, %v", s.Labels, err)
+	}
+	// BuiltIn lists are never nil, so the JSON shows [].
+	if b := BuiltIn(inst); b.Rules == nil || b.Labels == nil {
+		t.Error("built-in lists are nil")
+	}
+}
+
+func TestMergeM4Refuses(t *testing.T) {
+	many := make([]string, MaxRules+1)
+	for i := range many {
+		many[i] = "r"
+	}
+	cases := []struct {
+		layers []Layer
+		field  string
+	}{
+		{[]Layer{{SourceTask, Partial{Agent: ptr("codex")}}}, "settings.agent"},
+		{[]Layer{{SourceTask, Partial{Model: ptr("a b")}}}, "settings.model"},
+		{[]Layer{{SourceTask, Partial{Rules: []string{"  "}}}}, "settings.rules"},
+		{[]Layer{{SourceTask, Partial{Rules: []string{strings.Repeat("x", MaxRule+1)}}}}, "settings.rules"},
+		{[]Layer{{SourceTask, Partial{Rules: many}}}, "settings.rules"},
+		// Each layer passes alone; together they pass the byte limit.
+		{[]Layer{
+			{SourceProject, Partial{Rules: []string{strings.Repeat("x", MaxRule), strings.Repeat("x", MaxRule)}}},
+			{SourceTemplate, Partial{Rules: []string{strings.Repeat("x", MaxRule), strings.Repeat("x", MaxRule)}}},
+			{SourceTask, Partial{Rules: []string{strings.Repeat("x", 200)}}},
+		}, "settings.rules"},
+		{[]Layer{{SourceTask, Partial{PromptBefore: ptr(strings.Repeat("x", MaxPromptText+1))}}}, "settings.prompt_before"},
+		{[]Layer{{SourceTask, Partial{Labels: &[]string{"GPU"}}}}, "settings.labels"},
+		{[]Layer{{SourceTask, Partial{Labels: &[]string{"a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"}}}}, "settings.labels"},
+	}
+	for _, tc := range cases {
+		_, _, err := Merge(inst, tc.layers...)
+		var fe *FieldError
+		if !errors.As(err, &fe) || fe.Field != tc.field {
+			t.Errorf("%+v: err = %v, want field %s", tc.layers, err, tc.field)
+		}
+	}
+}

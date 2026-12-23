@@ -378,6 +378,9 @@ type CreateInput struct {
 	IdempotencyKey string        // "" when absent
 	Message        *MessageInput // the first message for the agent; nil = none
 	Settings       plan.Partial  // the task's own settings layer
+	// Template is the chosen template (milestone 4): "" = none, a
+	// task_templates id, or "builtin:<slug>" (contracts m4 §3.2).
+	Template string
 }
 
 // Create starts a preview of in.Repo at in.Ref and returns the task's id.

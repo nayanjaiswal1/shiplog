@@ -13,6 +13,7 @@ import (
 	"github.com/nayanjaiswal1/shiplog/backend/internal/projects"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/releasenotes"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/report"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/tasks"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/users"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/workspaces"
 )
@@ -22,9 +23,11 @@ const Instructions = `shiplog answers "what shipped, and is it tested and docume
 Start with list_projects. compare_releases(project, from, to) groups the PRs released in (from, to] by feature into new/changed/fixed/removed/other and lists gaps; every classification and link carries the rule that produced it, so quote the rule when a result looks surprising. get_change explains one PR; feature_status summarises one feature; release_notes writes a tag's engineering release notes (saved in shiplog, not published). Data is as fresh as the project's last sync.`
 
 // Tools builds the tool list. Each token reads the workspace it was created
-// in, and sees only the projects its owner can read on GitHub.
-func Tools(ps *projects.Store, rp *report.Reports, ws *workspaces.Service, notes *releasenotes.Service) []mcp.Tool {
-	t := &tools{projects: ps, reports: rp, workspaces: ws, notes: notes}
+// in, and sees only the projects its owner can read on GitHub. ts serves
+// the task tools (create_task, task_status, send_task_message; contracts
+// m4 §7).
+func Tools(ps *projects.Store, rp *report.Reports, ws *workspaces.Service, notes *releasenotes.Service, ts *tasks.Service) []mcp.Tool {
+	t := &tools{projects: ps, reports: rp, workspaces: ws, notes: notes, tasks: ts}
 	str := func(desc string) map[string]any { return map[string]any{"type": "string", "description": desc} }
 	project := str("Project slug from list_projects.")
 	from := str("Older version tag, e.g. v0.3.0 (exclusive).")
@@ -86,6 +89,7 @@ type tools struct {
 	reports    *report.Reports
 	workspaces *workspaces.Service
 	notes      *releasenotes.Service
+	tasks      *tasks.Service
 }
 
 // scope resolves an MCP subject to its user and workspace and refreshes the

@@ -15,6 +15,7 @@ import (
 	"path"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -41,7 +42,27 @@ const (
 	// MaxEnvBytes caps the JSON of all env values together, so the merged
 	// settings fit the tasks.settings column (64 KiB, migration 013).
 	MaxEnvBytes = 32 << 10
+
+	// Milestone 4. Rules and the prompt texts together stay well inside
+	// the 64 KiB tasks.settings and task_templates.settings checks.
+	MaxRules      = 20
+	MaxRule       = 2000    // bytes of one rule
+	MaxRulesBytes = 8 << 10 // bytes of all final rules together
+	MaxPromptText = 4 << 10 // bytes of prompt_before and of prompt_after
+	MaxLabels     = 10
 )
+
+// Agents are the coding agents a task may use; the first is the built-in
+// default. ponytail: one agent until Codex arrives (milestone 6); then the
+// API passes the connected ones in Instance.
+var Agents = []string{"claude"}
+
+// ModelRE is a valid model name ("" = the CLI's default); the same rule as
+// tasks.agent_model.
+var ModelRE = regexp.MustCompile(`^[A-Za-z0-9._\[\]-]{0,100}$`)
+
+// LabelRE is a valid runner label.
+var LabelRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$`)
 
 // Instance holds the install's defaults and ceilings (API environment).
 type Instance struct {
@@ -68,6 +89,15 @@ type Partial struct {
 	Env       map[string]string `json:"env,omitempty"`
 	MemoryMiB *int              `json:"memory_mib,omitempty"`
 	DiskMiB   *int              `json:"disk_mib,omitempty"`
+
+	// Milestone 4. Rules are added to the earlier layers' rules; Labels
+	// replace them (a pointer, so [] clears).
+	Agent        *string   `json:"agent,omitempty"`
+	Model        *string   `json:"model,omitempty"`
+	Rules        []string  `json:"rules,omitempty"`
+	PromptBefore *string   `json:"prompt_before,omitempty"`
+	PromptAfter  *string   `json:"prompt_after,omitempty"`
+	Labels       *[]string `json:"labels,omitempty"`
 }
 
 // PartialData are a layer's data choices.
@@ -117,7 +147,9 @@ func ParseLayer(raw []byte) (Partial, error) {
 }
 
 // Sources maps each final field to its source: "type", "data.postgres",
-// "data.redis", "data.minio", "memory_mib", "disk_mib" and "env.<NAME>".
+// "data.redis", "data.minio", "memory_mib", "disk_mib", "env.<NAME>",
+// "agent", "model", "prompt_before", "prompt_after", "labels" and
+// "rules.<index>" (index into the final Rules).
 type Sources map[string]string
 
 // BuiltIn is the settings every task starts from.
@@ -126,6 +158,7 @@ func BuiltIn(in Instance) runnerapi.Settings {
 		Type: runnerapi.TypeFull,
 		Data: runnerapi.DataSettings{Postgres: runnerapi.DataAuto, Redis: runnerapi.DataAuto, MinIO: runnerapi.DataAuto},
 		Env:  map[string]string{}, MemoryMiB: in.MemoryMiB, DiskMiB: in.DiskMiB,
+		Agent: Agents[0], Rules: []string{}, Labels: []string{},
 	}
 }
 
@@ -137,7 +170,8 @@ var envNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,99}$`)
 func Merge(in Instance, layers ...Layer) (runnerapi.Settings, Sources, error) {
 	s := BuiltIn(in)
 	src := Sources{"type": SourceBuiltIn, "data.postgres": SourceBuiltIn, "data.redis": SourceBuiltIn,
-		"data.minio": SourceBuiltIn, "memory_mib": SourceBuiltIn, "disk_mib": SourceBuiltIn}
+		"data.minio": SourceBuiltIn, "memory_mib": SourceBuiltIn, "disk_mib": SourceBuiltIn,
+		"agent": SourceBuiltIn, "model": SourceBuiltIn, "prompt_before": SourceBuiltIn, "prompt_after": SourceBuiltIn, "labels": SourceBuiltIn}
 	for _, l := range layers {
 		p := l.Partial
 		if p.Type != nil {
@@ -194,6 +228,15 @@ func Merge(in Instance, layers ...Layer) (runnerapi.Settings, Sources, error) {
 			}
 			s.DiskMiB, src["disk_mib"] = *p.DiskMiB, l.Source
 		}
+		if err := mergeM4(&s, src, l); err != nil {
+			return s, nil, err
+		}
+	}
+	if len(s.Rules) > MaxRules {
+		return s, nil, fieldErr("settings.rules", "at most %d rules in all, counting the project's and the template's", MaxRules)
+	}
+	if n := rulesBytes(s.Rules); n > MaxRulesBytes {
+		return s, nil, fieldErr("settings.rules", "all rules together must be at most %d bytes, counting the project's and the template's", MaxRulesBytes)
 	}
 	if n, err := envBytes(s.Env); err != nil {
 		return s, nil, err
@@ -207,6 +250,72 @@ func Merge(in Instance, layers ...Layer) (runnerapi.Settings, Sources, error) {
 		s.DiskMiB, src["disk_mib"] = in.MaxDiskMiB, SourceCeiling
 	}
 	return s, src, nil
+}
+
+// mergeM4 applies a layer's milestone 4 fields (agent, model, rules,
+// prompt texts, labels).
+func mergeM4(s *runnerapi.Settings, src Sources, l Layer) error {
+	p := l.Partial
+	if p.Agent != nil {
+		if !slices.Contains(Agents, *p.Agent) {
+			return fieldErr("settings.agent", "must be one of %s", strings.Join(Agents, ", "))
+		}
+		s.Agent, src["agent"] = *p.Agent, l.Source
+	}
+	if p.Model != nil {
+		if !ModelRE.MatchString(*p.Model) {
+			return fieldErr("settings.model", "letters, digits and . _ - [ ], at most 100")
+		}
+		s.Model, src["model"] = *p.Model, l.Source
+	}
+	for _, r := range p.Rules {
+		r = strings.TrimSpace(r)
+		if r == "" || len(r) > MaxRule || !utf8.ValidString(r) || strings.ContainsRune(r, 0) {
+			return fieldErr("settings.rules", "each rule must be text of 1 to %d bytes", MaxRule)
+		}
+		src["rules."+strconv.Itoa(len(s.Rules))] = l.Source
+		s.Rules = append(s.Rules, r)
+	}
+	texts := []struct {
+		name string
+		v    *string
+		dst  *string
+	}{{"prompt_before", p.PromptBefore, &s.PromptBefore}, {"prompt_after", p.PromptAfter, &s.PromptAfter}}
+	for _, t := range texts {
+		if t.v == nil {
+			continue
+		}
+		if len(*t.v) > MaxPromptText || !utf8.ValidString(*t.v) || strings.ContainsRune(*t.v, 0) {
+			return fieldErr("settings."+t.name, "must be text of at most %d bytes", MaxPromptText)
+		}
+		*t.dst, src[t.name] = strings.TrimSpace(*t.v), l.Source
+	}
+	if p.Labels != nil {
+		labels := slices.Clone(*p.Labels)
+		if labels == nil {
+			labels = []string{}
+		}
+		for _, lb := range labels {
+			if !LabelRE.MatchString(lb) {
+				return fieldErr("settings.labels", "%q is not a label: lower-case letters, digits and -, at most 40", lb)
+			}
+		}
+		slices.Sort(labels)
+		labels = slices.Compact(labels)
+		if len(labels) > MaxLabels {
+			return fieldErr("settings.labels", "at most %d labels", MaxLabels)
+		}
+		s.Labels, src["labels"] = labels, l.Source
+	}
+	return nil
+}
+
+func rulesBytes(rules []string) int {
+	n := 0
+	for _, r := range rules {
+		n += len(r)
+	}
+	return n
 }
 
 // envBytes is the size of env as JSON, without HTML escapes (as the
