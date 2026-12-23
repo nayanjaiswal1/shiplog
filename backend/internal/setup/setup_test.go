@@ -59,7 +59,9 @@ func TestManifest(t *testing.T) {
 	decode := func(w *httptest.ResponseRecorder) (ManifestResponse, map[string]any) {
 		t.Helper()
 		var typed struct{ Data ManifestResponse }
-		var raw struct{ Data struct{ Manifest map[string]any } }
+		var raw struct {
+			Data struct{ Manifest map[string]any }
+		}
 		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &typed) != nil || json.Unmarshal(w.Body.Bytes(), &raw) != nil {
 			t.Fatalf("manifest: %d %s", w.Code, w.Body)
 		}
