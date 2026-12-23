@@ -24,15 +24,16 @@ Built against [contracts.md](contracts.md). A box is ticked only after its check
 - [x] 3.1 Jobs with Secrets, upload step, termination messages
 - [x] 3.2 Prepared archive unpacked into pods; `NoCode` services
 - [x] 3.3 Egress to the data namespace on 5432 and 9000 only
-- [ ] 3.4 RBAC for jobs and secrets; admission policy checked
-- [ ] 3.5 Toolchain Dockerfile and CI image build
+- [ ] 3.4 RBAC for jobs and secrets; admission policy checked (written in `rbac.yaml` and `admission.yaml`; `check-policy.sh` needs cluster)
+- [ ] 3.5 Toolchain Dockerfile and CI image build (written; the image build runs only in CI on main, not seen yet)
 - [ ] 3.6 Cluster tests (CI; needs cluster)
 
 ## 4. Data
 - [x] 4.1 Postgres template, task copy, REVOKE, extensions, delete
 - [x] 4.2 DB test: one task cannot open another's database; its own tables are its own; delete leaves nothing
-- [ ] 4.3 MinIO bucket, policy and login; delete
-- [ ] 4.4 `deploy/data` manifests and README
+- [x] 4.6 New databases are created closed (`ALLOW_CONNECTIONS false`) and opened only after `REVOKE`; PUBLIC loses CREATE on `public`; DB test connects as another task right after create and is refused
+- [ ] 4.3 MinIO bucket, policy, login, seeded tag; delete (built; policy unit-tested, the rest needs cluster: 4.5)
+- [ ] 4.4 `deploy/data` manifests and README (written, YAML parses; install needs cluster: 7.1)
 - [ ] 4.5 MinIO cluster test with a real 40-character secret (CI; needs cluster)
 
 ## 5. Runner
@@ -41,11 +42,12 @@ Built against [contracts.md](contracts.md). A box is ticked only after its check
 - [x] 5.3 Delete order and repair listing of data leftovers
 - [x] 5.4 Redaction of known values in reports
 - [x] 5.5 Unit tests with fake runtime, Postgres and MinIO, including the review cases in contracts §5 (poisoned cache, failed Job retried, template kept while built, secret inside the gzip refused, new commit without `watch`)
+- [x] 5.6 Review fixes with tests: a fresh task starts no service beside its first prepare; repair keeps archives assigned to tasks; the MinIO seed is redone until the bucket is marked seeded; the runner closes the Postgres pool on shutdown
 
 ## 6. Dashboard
 - [x] 6.1 Start preview on project pages
 - [x] 6.2 Project Secrets page
-- [ ] 6.3 375 px, light and dark, loading, empty and error states
+- [ ] 6.3 375 px, light and dark, loading, empty and error states (not yet checked in a browser)
 
 ## 7. On a real cluster (owner; needs cluster)
 - [ ] 7.1 Install `deploy/data` and the runner with data settings

@@ -98,19 +98,25 @@ func (f *fakePG) DropTemplate(_ context.Context, name string) error {
 
 // fakeMinIO is an in-memory data.MinIO.
 type fakeMinIO struct {
-	mu      sync.Mutex
-	buckets map[string]bool
-	puts    []string
-	deleted []string
+	mu         sync.Mutex
+	buckets    map[string]bool // bucket → seeded
+	failEnsure int             // the next failEnsure EnsureTasks fail after making the bucket
+	puts       []string
+	deleted    []string
 }
 
 func (f *fakeMinIO) Check(context.Context) error { return nil }
 func (f *fakeMinIO) EnsureTask(_ context.Context, inst, id, secret string) (config.MinIOValues, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	created := !f.buckets[id]
-	f.buckets[id] = true
-	return config.MinIOValues{Endpoint: "minio.shiplog-data.svc:9000", Bucket: data.TaskBucket(inst, id), AccessKey: data.TaskAccessKey(inst, id), SecretKey: secret}, created, nil
+	b := data.TaskBucket(inst, id)
+	seeded := f.buckets[b]
+	f.buckets[b] = seeded
+	if f.failEnsure > 0 {
+		f.failEnsure--
+		return config.MinIOValues{}, false, errors.New("attach policy: minio restarting")
+	}
+	return config.MinIOValues{Endpoint: "minio.shiplog-data.svc:9000", Bucket: b, AccessKey: data.TaskAccessKey(inst, id), SecretKey: secret}, seeded, nil
 }
 func (f *fakeMinIO) Put(_ context.Context, bucket, object string, r io.Reader, size int64) error {
 	b, err := io.ReadAll(r)
@@ -122,10 +128,16 @@ func (f *fakeMinIO) Put(_ context.Context, bucket, object string, r io.Reader, s
 	f.puts = append(f.puts, bucket+"/"+object)
 	return nil
 }
-func (f *fakeMinIO) DeleteTask(_ context.Context, _, id string) error {
+func (f *fakeMinIO) MarkSeeded(_ context.Context, bucket string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	delete(f.buckets, id)
+	f.buckets[bucket] = true
+	return nil
+}
+func (f *fakeMinIO) DeleteTask(_ context.Context, inst, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.buckets, data.TaskBucket(inst, id))
 	f.deleted = append(f.deleted, id)
 	return nil
 }
@@ -566,6 +578,10 @@ func TestSecretsAndServers(t *testing.T) {
 			"this runner has no shared MinIO; set SHIPLOG_MINIO_URL"},
 		"seed copied": {func(c *config.Config) { c.Data.MinIO = &config.MinIO{Seed: "seed"} }, func(r *Runner, _ *fakeAPI) {},
 			""},
+		// The bucket exists after the failed pass; the retry still seeds it.
+		"seed retried": {func(c *config.Config) { c.Data.MinIO = &config.MinIO{Seed: "seed"} }, func(r *Runner, _ *fakeAPI) {
+			r.opt.MinIO.(*fakeMinIO).failEnsure = 1
+		}, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r, api, rt, _, mn := dataRunner(t, tc.mod)
@@ -577,8 +593,8 @@ func TestSecretsAndServers(t *testing.T) {
 				waitState(t, api, taskID, "ready")
 				mn.mu.Lock()
 				defer mn.mu.Unlock()
-				if b := data.TaskBucket(inst, taskID); !equal(mn.puts, []string{b + "/a.txt", b + "/b/c.txt"}) {
-					t.Fatalf("puts %v", mn.puts)
+				if b := data.TaskBucket(inst, taskID); !equal(mn.puts, []string{b + "/a.txt", b + "/b/c.txt"}) || !mn.buckets[b] {
+					t.Fatalf("puts %v, seeded %v", mn.puts, mn.buckets[b])
 				}
 				return
 			}
@@ -640,5 +656,55 @@ func TestDeleteRemovesData(t *testing.T) {
 	}
 	if _, err := os.Stat(own); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("own archive kept: %v", err)
+	}
+}
+
+// A fresh task's services wait for its prepared archive: started beside
+// the prepare Job, their code init would find no archive and crash-loop.
+func TestFreshTaskServicesWaitForPrepare(t *testing.T) {
+	r, api, rt, _, _ := dataRunner(t, withPrepare)
+	rt.ready = true
+	r.handle(testCtx(t), runnerapi.PollResponse{Instance: inst, Tasks: []runnerapi.Task{branchTask(taskID, "main", commit, 2)}})
+	job(t, rt, taskID, "prepare-")
+	rt.mu.Lock()
+	svcs := rt.last[runtime.Namespace(inst, taskID)].Services
+	rt.mu.Unlock()
+	if len(svcs) != 0 {
+		t.Fatalf("services beside the first prepare: %+v", svcs)
+	}
+	finishPrepare(t, r, rt, taskID)
+	waitState(t, api, taskID, "ready")
+}
+
+// Repair drops old shared archives, but never one a task still uses.
+func TestRepairKeepsAssignedArchives(t *testing.T) {
+	r, _, _, _, _ := dataRunner(t, withPrepare)
+	used, idle := r.cache.preparedPath(taskID, "used", true), r.cache.preparedPath(taskID, "idle", true)
+	old := time.Now().Add(-2 * preparedMaxIdle)
+	for _, p := range []string{used, idle} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !r.assign(taskID, used) {
+		t.Fatal("assign refused an existing archive")
+	}
+	for _, p := range []string{used, idle} {
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.repair(testCtx(t))
+	if _, err := os.Stat(used); err != nil {
+		t.Fatalf("assigned archive dropped: %v", err)
+	}
+	if _, err := os.Stat(idle); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("idle archive kept: %v", err)
+	}
+	if r.assign(taskID, idle) {
+		t.Fatal("assign accepted a dropped archive")
 	}
 }

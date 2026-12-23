@@ -184,11 +184,15 @@ func (c *cache) preparedPath(taskID, key string, shared bool) string {
 	return filepath.Join(c.prepared, taskID, key+".tar.gz")
 }
 
-// dropUnused deletes shared prepared archives not used since before.
-func (c *cache) dropUnused(before time.Time) []string {
+// dropUnused deletes shared prepared archives not used since before,
+// except those in inUse (assigned to a task whose pods may restart later).
+func (c *cache) dropUnused(before time.Time, inUse map[string]bool) []string {
 	files, _ := filepath.Glob(filepath.Join(c.prepared, "*.tar.gz"))
 	var dropped []string
 	for _, f := range files {
+		if inUse[f] {
+			continue
+		}
 		if fi, err := os.Stat(f); err == nil && fi.ModTime().Before(before) && os.Remove(f) == nil {
 			dropped = append(dropped, filepath.Base(f))
 		}

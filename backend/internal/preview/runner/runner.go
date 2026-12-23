@@ -920,7 +920,14 @@ func (r *Runner) repair(ctx context.Context) {
 	rt, inst := r.rt, r.instance
 	r.mu.Unlock()
 	r.repairData(ctx, inst)
-	if n := r.cache.dropUnused(time.Now().Add(-preparedMaxIdle)); len(n) > 0 {
+	r.mu.Lock()
+	inUse := map[string]bool{}
+	for _, p := range r.prepared {
+		inUse[p] = true
+	}
+	n := r.cache.dropUnused(time.Now().Add(-preparedMaxIdle), inUse)
+	r.mu.Unlock()
+	if len(n) > 0 {
 		r.log.Info("repair: dropped prepared archives unused for 7 days", "archives", n)
 	}
 	found, err := rt.List(ctx, inst)

@@ -220,6 +220,44 @@ func TestPostgresTaskLifecycle(t *testing.T) {
 	if _, err := connectAs(t, v1, v2.Database); err == nil {
 		t.Fatal("task 1 connected to task 2's database")
 	}
+	// Right after create, before EnsureTask goes on, a new copy is closed
+	// to every other login (a session let in then would stay).
+	n3, err := taskName(instance, id3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pg.createClosed(ctx, n3, tpl); err != nil {
+		t.Fatalf("createClosed: %v", err)
+	}
+	if _, err := connectAs(t, v1, n3); err == nil {
+		t.Fatal("task 1 connected to a database just created")
+	}
+	var allow, publicConnect bool
+	if err := pg.pool.QueryRow(ctx, `SELECT datallowconn, has_database_privilege('public', oid, 'CONNECT') FROM pg_database WHERE datname = $1`, n3).Scan(&allow, &publicConnect); err != nil {
+		t.Fatal(err)
+	}
+	if allow || publicConnect {
+		t.Fatalf("new database: allow_connections %v, PUBLIC connect %v", allow, publicConnect)
+	}
+	if v3, err := pg.EnsureTask(ctx, instance, id3, tpl, "pw-three"); err != nil {
+		t.Fatalf("EnsureTask 3 after a closed create: %v", err)
+	} else if _, err := connectAs(t, v3, n3); err != nil {
+		t.Fatalf("task 3 login after EnsureTask: %v", err)
+	}
+	if _, err := connectAs(t, v1, n3); err == nil {
+		t.Fatal("task 1 connected to task 3's database")
+	}
+	if err := pg.DeleteTask(ctx, instance, id3); err != nil {
+		t.Fatalf("DeleteTask 3: %v", err)
+	}
+	// No copy lets PUBLIC create in its public schema (PG < 15 default).
+	var publicCreate bool
+	if err := c1.QueryRow(ctx, `SELECT has_schema_privilege('public', 'public', 'CREATE')`).Scan(&publicCreate); err != nil {
+		t.Fatal(err)
+	}
+	if publicCreate {
+		t.Fatal("PUBLIC may create in the copy's public schema")
+	}
 	if _, err := connectAs(t, v1, "postgres"); err == nil {
 		t.Fatal("task login connected to the postgres database")
 	}

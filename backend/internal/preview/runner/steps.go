@@ -12,6 +12,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/config"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/data"
@@ -143,15 +144,6 @@ func (r *Runner) steps(ctx context.Context, rt runtime.Runtime, t task, ts *task
 		}
 	}
 	vals.Postgres = g.postgres
-	if pg == nil || g.postgres != nil {
-		// Every value is known: the services a Job runs beside are final.
-		svcs, _, err := r.services(cfg, image, vals)
-		if err != nil {
-			r.fail(ctx, t, ts, err.Error())
-			return config.Values{}, false
-		}
-		ts.services = svcs
-	}
 
 	base := r.baseSpec(t, cfg, inst, ns)
 	var st runtime.Status
@@ -328,11 +320,13 @@ func walkCode(path string, fn func(name string, h *tar.Header, body io.Reader) e
 	}
 }
 
-// minio makes the task's bucket and copies the seed into a new one.
+// minio makes the task's bucket and copies the seed into it until one
+// copy completes; the bucket is then marked, so later passes and
+// generations leave what the preview wrote alone.
 func (r *Runner) minio(ctx context.Context, t task, ts *taskState, mn *config.MinIO, inst string) bool {
 	if mn.Seed != "" {
-		// Checked before the bucket exists: a bucket made without its seed
-		// would not be seeded by a later pass.
+		// Checked before the bucket is made: a seed too big fails the task
+		// before any data exists.
 		files, size := 0, int64(0)
 		err := walkCode(r.cache.path(t.ID), func(name string, h *tar.Header, _ io.Reader) error {
 			if under(name, []string{mn.Seed}) {
@@ -356,27 +350,30 @@ func (r *Runner) minio(ctx context.Context, t task, ts *taskState, mn *config.Mi
 	if ts.state != runnerapi.StateReady && r.reportStep(ctx, t, ts, "Creating data", "") {
 		return false // a running preview (runner restart) stays ready meanwhile
 	}
-	v, created, err := r.opt.MinIO.EnsureTask(ctx, inst, t.ID, secret)
+	v, seeded, err := r.opt.MinIO.EnsureTask(ctx, inst, t.ID, secret)
 	if err != nil {
 		r.passing(ctx, t, ts, fmt.Errorf("create the task's bucket: %w", err))
 		return false
 	}
-	if created && mn.Seed != "" {
-		err := walkCode(r.cache.path(t.ID), func(name string, h *tar.Header, body io.Reader) error {
-			if !under(name, []string{mn.Seed}) {
+	if !seeded {
+		// A half-done copy is redone by the next pass: Put overwrites.
+		if mn.Seed != "" {
+			err := walkCode(r.cache.path(t.ID), func(name string, h *tar.Header, body io.Reader) error {
+				if !under(name, []string{mn.Seed}) {
+					return nil
+				}
+				obj := strings.TrimPrefix(name, mn.Seed+"/")
+				if err := r.opt.MinIO.Put(ctx, v.Bucket, obj, body, h.Size); err != nil {
+					return fmt.Errorf("copy %s into the bucket: %w", name, err)
+				}
 				return nil
+			})
+			if err != nil {
+				r.passing(ctx, t, ts, err)
+				return false
 			}
-			obj := strings.TrimPrefix(name, mn.Seed+"/")
-			if err := r.opt.MinIO.Put(ctx, v.Bucket, obj, body, h.Size); err != nil {
-				return fmt.Errorf("copy %s into the bucket: %w", name, err)
-			}
-			return nil
-		})
-		if err != nil {
-			// Remove the half-seeded bucket so the next pass makes and seeds it again.
-			if derr := r.opt.MinIO.DeleteTask(ctx, inst, t.ID); derr != nil {
-				err = errors.Join(err, fmt.Errorf("remove the half-seeded bucket: %w", derr))
-			}
+		}
+		if err := r.opt.MinIO.MarkSeeded(ctx, v.Bucket); err != nil {
 			r.passing(ctx, t, ts, err)
 			return false
 		}
@@ -405,7 +402,7 @@ func (r *Runner) prepare(ctx context.Context, rt runtime.Runtime, t task, ts *ta
 	k := ts.gen.keys
 	path := r.cache.preparedPath(t.ID, k.prepare, k.shared)
 	lock, name := "p:"+k.prepare, "prepare-"+k.prepare[:12]
-	if _, err := os.Stat(path); err == nil {
+	if r.assign(t.ID, path) {
 		// Built, maybe by this task's Job, which has then sent it and is
 		// ending: drop it.
 		if slices.ContainsFunc(ts.jobs, func(j runtime.Job) bool { return j.Name == name }) {
@@ -415,7 +412,6 @@ func (r *Runner) prepare(ctx context.Context, rt runtime.Runtime, t task, ts *ta
 			}
 		}
 		r.unlock(lock, t.ID)
-		r.assign(t.ID, path)
 		ts.gen.prepared = true
 		return true
 	}
@@ -477,12 +473,11 @@ func (r *Runner) prepare(ctx context.Context, rt runtime.Runtime, t task, ts *ta
 		r.passing(ctx, t, ts, fmt.Errorf("remove the finished prepare: %w", err))
 		return false
 	}
-	if _, err := os.Stat(path); err != nil {
+	if !r.assign(t.ID, path) {
 		r.after(ctx, r.startRecheck, t.ID, ts)
 		return false
 	}
 	r.unlock(lock, t.ID)
-	r.assign(t.ID, path)
 	ts.gen.prepared = true
 	return true
 }
@@ -704,10 +699,18 @@ func (r *Runner) forget(id string) {
 	delete(r.prepared, id)
 }
 
-func (r *Runner) assign(id, path string) {
+// assign gives the task the prepared archive at path and marks it used
+// now; false when it is not there. Under mu, so repair (which drops unused
+// archives under mu too) never removes one between the check and here.
+func (r *Runner) assign(id, path string) bool {
 	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := time.Now()
+	if os.Chtimes(path, now, now) != nil {
+		return false
+	}
 	r.prepared[id] = path
-	r.mu.Unlock()
+	return true
 }
 
 func (r *Runner) uploadProblem(id string) string {

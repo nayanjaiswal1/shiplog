@@ -187,6 +187,9 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	if p, ok := pg.(*data.PG); ok {
+		defer p.Close()
+	}
 	routes := proxy.NewTable()
 	r, err := runner.New(runner.Options{
 		API:           runner.NewClient(s.apiURL, s.token),
@@ -269,13 +272,16 @@ func dataServers(ctx context.Context, s settings) (data.Postgres, data.MinIO, er
 		pg = p
 	}
 	if s.minioURL != "" {
+		var m *data.S3
 		u, err := url.Parse(s.minioURL)
-		if err != nil {
-			return nil, nil, fmt.Errorf("SHIPLOG_MINIO_URL: %w", err)
+		if err == nil {
+			m, err = data.NewMinIO(u.Host, s.minioKey, s.minioSecret, u.Scheme == "https")
 		}
-		m, err := data.NewMinIO(u.Host, s.minioKey, s.minioSecret, u.Scheme == "https")
 		if err != nil {
-			return nil, nil, fmt.Errorf("shared MinIO: %w", err)
+			if p, ok := pg.(*data.PG); ok {
+				p.Close()
+			}
+			return nil, nil, fmt.Errorf("shared MinIO (SHIPLOG_MINIO_URL): %w", err)
 		}
 		mn = m
 	}

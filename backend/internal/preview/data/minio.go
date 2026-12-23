@@ -13,11 +13,15 @@ import (
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
+	"github.com/minio/minio-go/v7/pkg/tags"
 
 	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/config"
 )
 
 var _ MinIO = (*S3)(nil)
+
+// seededTag is the bucket tag MarkSeeded sets.
+const seededTag = "shiplog-seeded"
 
 // taskSecretLen is the length of TaskSecretKey, the most MinIO accepts.
 const taskSecretLen = 40
@@ -88,14 +92,8 @@ func (s *S3) EnsureTask(ctx context.Context, instance, taskID, secretKey string)
 	if err != nil {
 		return config.MinIOValues{}, false, fmt.Errorf("find bucket %s: %w", bucket, err)
 	}
-	created := false
 	if !exists {
-		err := s.mc.MakeBucket(ctx, bucket, minio.MakeBucketOptions{})
-		switch {
-		case err == nil:
-			created = true
-		case minio.ToErrorResponse(err).Code == "BucketAlreadyOwnedByYou":
-		default:
+		if err := s.mc.MakeBucket(ctx, bucket, minio.MakeBucketOptions{}); err != nil && minio.ToErrorResponse(err).Code != "BucketAlreadyOwnedByYou" {
 			return config.MinIOValues{}, false, fmt.Errorf("make bucket %s: %w", bucket, err)
 		}
 	}
@@ -114,7 +112,30 @@ func (s *S3) EnsureTask(ctx context.Context, instance, taskID, secretKey string)
 			return config.MinIOValues{}, false, fmt.Errorf("attach policy %s to %s: %w", bucket, user, err)
 		}
 	}
-	return config.MinIOValues{Endpoint: s.endpoint, Secure: s.secure, Bucket: bucket, AccessKey: user, SecretKey: secretKey}, created, nil
+	seeded := false
+	tg, err := s.mc.GetBucketTagging(ctx, bucket)
+	switch {
+	case err == nil:
+		seeded = tg.ToMap()[seededTag] == "true"
+	case minio.ToErrorResponse(err).Code != minio.NoSuchTagSet:
+		return config.MinIOValues{}, false, fmt.Errorf("read tags of bucket %s: %w", bucket, err)
+	}
+	return config.MinIOValues{Endpoint: s.endpoint, Secure: s.secure, Bucket: bucket, AccessKey: user, SecretKey: secretKey}, seeded, nil
+}
+
+// MarkSeeded implements MinIO.
+func (s *S3) MarkSeeded(ctx context.Context, bucket string) error {
+	if !taskBucketRe.MatchString(bucket) {
+		return fmt.Errorf("invalid task bucket %q", bucket)
+	}
+	tg, err := tags.MapToBucketTags(map[string]string{seededTag: "true"})
+	if err != nil {
+		return fmt.Errorf("seeded tag: %w", err)
+	}
+	if err := s.mc.SetBucketTagging(ctx, bucket, tg); err != nil {
+		return fmt.Errorf("mark bucket %s seeded: %w", bucket, err)
+	}
+	return nil
 }
 
 // Put implements MinIO. Only task buckets are written.

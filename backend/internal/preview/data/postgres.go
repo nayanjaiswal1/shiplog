@@ -179,29 +179,48 @@ func (p *PG) BeginTemplate(ctx context.Context, name string, extensions []string
 	if err := p.execFormatted(ctx, `SELECT format('CREATE ROLE %s LOGIN PASSWORD %L', $1::text, $2::text)`, id, password); err != nil {
 		return config.PostgresValues{}, fmt.Errorf("create template role %s: %w", name, err)
 	}
-	if _, err := p.pool.Exec(ctx, "CREATE DATABASE "+id); err != nil {
-		return config.PostgresValues{}, fmt.Errorf("create template database %s: %w", name, err)
+	if err := p.createClosed(ctx, name, ""); err != nil {
+		return config.PostgresValues{}, err
 	}
 	if err := p.setComment(ctx, name, commentBuilding); err != nil {
 		return config.PostgresValues{}, err
 	}
 	for _, stmt := range []string{
-		"REVOKE CONNECT ON DATABASE " + id + " FROM PUBLIC",
 		"GRANT CONNECT, TEMPORARY ON DATABASE " + id + " TO " + id,
+		"ALTER DATABASE " + id + " ALLOW_CONNECTIONS true",
 	} {
 		if _, err := p.pool.Exec(ctx, stmt); err != nil {
-			return config.PostgresValues{}, fmt.Errorf("template %s grants: %w", name, err)
+			return config.PostgresValues{}, fmt.Errorf("open template %s: %w", name, err)
 		}
 	}
-	stmts := make([]string, 0, len(extensions)+1)
+	stmts := make([]string, 0, len(extensions)+2)
 	for _, ext := range extensions {
 		stmts = append(stmts, "CREATE EXTENSION IF NOT EXISTS "+ident(ext))
 	}
-	stmts = append(stmts, "ALTER SCHEMA public OWNER TO "+id)
+	// Before Postgres 15, PUBLIC may create in public; no copy carries that.
+	stmts = append(stmts, "REVOKE ALL ON SCHEMA public FROM PUBLIC", "ALTER SCHEMA public OWNER TO "+id)
 	if err := p.execIn(ctx, name, stmts...); err != nil {
 		return config.PostgresValues{}, fmt.Errorf("prepare template %s: %w", name, err)
 	}
 	return config.PostgresValues{Host: p.host, Port: p.port, User: name, Password: password, Database: name}, nil
+}
+
+// createClosed creates database name (from template, when given) that
+// accepts no connection, then takes CONNECT from PUBLIC. A new database
+// starts with the default ACL (PUBLIC may connect) and REVOKE does not end
+// sessions already open, so it opens (ALLOW_CONNECTIONS true) only after.
+func (p *PG) createClosed(ctx context.Context, name, template string) error {
+	stmt := "CREATE DATABASE " + ident(name) + " ALLOW_CONNECTIONS false"
+	if template != "" {
+		stmt = "CREATE DATABASE " + ident(name) + " TEMPLATE " + ident(template) + " ALLOW_CONNECTIONS false"
+	}
+	if _, err := p.pool.Exec(ctx, stmt); err != nil {
+		return fmt.Errorf("create database %s: %w", name, err)
+	}
+	if _, err := p.pool.Exec(ctx, "REVOKE CONNECT ON DATABASE "+ident(name)+" FROM PUBLIC"); err != nil {
+		return fmt.Errorf("revoke connect on %s: %w", name, err)
+	}
+	return nil
 }
 
 // execIn runs statements as the administrator connected to database db.
@@ -290,12 +309,19 @@ func (p *PG) EnsureTask(ctx context.Context, instance, taskID, template, passwor
 		return config.PostgresValues{}, fmt.Errorf("set task role %s: %w", n, err)
 	}
 	if !dbExists {
-		if _, err := p.pool.Exec(ctx, "CREATE DATABASE "+id+" TEMPLATE "+ident(template)); err != nil {
-			return config.PostgresValues{}, fmt.Errorf("copy template %s to %s: %w", template, n, err)
+		if err := p.createClosed(ctx, n, template); err != nil {
+			return config.PostgresValues{}, fmt.Errorf("copy template %s: %w", template, err)
 		}
 	}
-	if _, err := p.pool.Exec(ctx, "REVOKE CONNECT ON DATABASE "+id+" FROM PUBLIC"); err != nil {
-		return config.PostgresValues{}, fmt.Errorf("revoke connect on %s: %w", n, err)
+	// Repeated on an existing database: a pass that ended between create
+	// and here left it closed.
+	for _, stmt := range []string{
+		"REVOKE CONNECT ON DATABASE " + id + " FROM PUBLIC",
+		"ALTER DATABASE " + id + " ALLOW_CONNECTIONS true",
+	} {
+		if _, err := p.pool.Exec(ctx, stmt); err != nil {
+			return config.PostgresValues{}, fmt.Errorf("open task database %s: %w", n, err)
+		}
 	}
 	if owner != n {
 		if err := p.handOver(ctx, n, template); err != nil {

@@ -54,12 +54,19 @@ func TestMinIOTaskLogins(t *testing.T) {
 		return TaskSecretKey(runnerapi.Derive(key, "minio"))
 	}
 	s1, s2 := secret(), secret()
-	v1, created, err := s.EnsureTask(ctx, instance, id1, s1)
-	if err != nil || !created {
-		t.Fatalf("EnsureTask 1 = %v, %v", created, err)
+	v1, seeded, err := s.EnsureTask(ctx, instance, id1, s1)
+	if err != nil || seeded {
+		t.Fatalf("EnsureTask 1 = %v, %v", seeded, err)
 	}
-	if _, created, err = s.EnsureTask(ctx, instance, id1, s1); err != nil || created {
-		t.Fatalf("EnsureTask 1 again = %v, %v", created, err)
+	// Not marked: a repeat (a retry after a failed pass) still seeds.
+	if _, seeded, err = s.EnsureTask(ctx, instance, id1, s1); err != nil || seeded {
+		t.Fatalf("EnsureTask 1 again = %v, %v", seeded, err)
+	}
+	if err := s.MarkSeeded(ctx, v1.Bucket); err != nil {
+		t.Fatalf("MarkSeeded: %v", err)
+	}
+	if _, seeded, err = s.EnsureTask(ctx, instance, id1, s1); err != nil || !seeded {
+		t.Fatalf("EnsureTask 1 after MarkSeeded = %v, %v", seeded, err)
 	}
 	v2, _, err := s.EnsureTask(ctx, instance, id2, s2)
 	if err != nil {
