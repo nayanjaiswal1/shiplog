@@ -17,8 +17,8 @@ No dates: milestone 1 is there to find out how hard the rest is.
 
 **Owner decisions still open:**
 
-- Make `kit` public, with its history, under Apache-2.0? Until then, step 2 needs a read-only GitHub token on the ideapad.
-- Licence for shiplog, and a fresh public history or the existing one ([open-source.md](../open-source.md#decisions-for-the-owner)).
+- ~~Make `kit` public, with its history, under Apache-2.0?~~ Decided 2026-12-23: kit stays private. MindForge previews read it with the `KIT_READ_TOKEN` project secret ([config.md](config.md#private-packages-kit_read_token)).
+- ~~Licence for shiplog~~ Decided 2026-12-23: Apache-2.0 ([`LICENSE`](../../LICENSE)). Still open: a fresh public history or the existing one ([open-source.md](../open-source.md#decisions-for-the-owner)).
 
 **Agreed on 2026-12-22:** AI keys stay encrypted in shiplog and in the runner's memory. The agent gets only a pass for its own task and provider, through the gateway. Keys can be paused, limited, replaced and deleted, with effect on the next request. Subscription logins are allowed but warned about, and an admin can turn them off. Details: [security.md](security.md#5-model-credentials).
 
@@ -34,14 +34,14 @@ No dates: milestone 1 is there to find out how hard the rest is.
 
 **Open decisions (owner):**
 
-- Licence and visibility of kit: until kit is public, MindForge needs a `KIT_READ_TOKEN` project secret (`prepare.secrets`); the owner decides whether to make kit public and which licence.
-- Toolchain image registry and owner, and publishing: CI builds `ghcr.io/<owner>/shiplog-toolchain` on main; the owner confirms the registry path, the package visibility and that the `SHIPLOG_DEFAULT_IMAGE` default (`ghcr.io/nayanjaiswal1/shiplog-toolchain:main`) is right.
+- ~~Licence and visibility of kit~~ Decided 2026-12-23: kit stays private; MindForge uses the `KIT_READ_TOKEN` project secret (`prepare.secrets`).
+- ~~Toolchain image registry and owner~~ Decided 2026-12-23: `ghcr.io/nayanjaiswal1/shiplog-toolchain`, tags `:main` and `:sha-<short>`, built by CI on main; `SHIPLOG_DEFAULT_IMAGE` stays `ghcr.io/nayanjaiswal1/shiplog-toolchain:main`. Package visibility is still the owner's.
 - Installing `deploy/data` on the real cluster (Postgres and MinIO admin Secrets `shiplog-data-postgres`, `shiplog-data-minio`, runner Secret `shiplog-runner-data`), the PVC sizes (20 Gi each) and the storage class: owner action, tasks 7.1 to 7.3.
-- Which MinIO release tag to pin, and whether its licence (AGPL) is acceptable for this deployment.
+- ~~Which MinIO release tag to pin~~ Decided 2026-12-23: keep `RELEASE.2025-04-22T22-12-26Z`, the last community image, cluster-internal only ([deploy/data](../../deploy/data/README.md#minio-image)). Still open: whether its licence (AGPL) is acceptable for this deployment.
 - The cluster tests (runtime 3.6, MinIO 4.5) and running MindForge end to end can only be run by CI or the owner on a real cluster.
 - New Go dependencies `minio-go` and `madmin-go/v3` (data piece); the owner may prefer a different MinIO admin approach.
 - `cmd/shiplog-runner` wires `data.NewPostgres` and `data.NewMinIO` by their contract signatures; any later merge of the data or runner pieces must run `go build ./...` and `go vet -tags=cluster ./...` before ticking task boxes.
-- Still open from 2026-12-22: which Postgres major the shared server runs (the contract assumes 16; MindForge's dv preview uses 17); whether MindForge's `migrate` works with only `DATABASE_URL`/`PG*` set (else a `data.postgres.env` key, a contract change); public browser links to MinIO files (not in 1b); and the security trade-offs (the runner holds the shared Postgres superuser login, secret values sit as env values in task Deployment specs, the upload scan does not open nested archives or encoded forms).
+- Still open from 2026-12-22 (the Postgres major was decided on 2026-12-23: the shared server runs 17): whether MindForge's `migrate` works with only `DATABASE_URL`/`PG*` set (else a `data.postgres.env` key, a contract change); public browser links to MinIO files (not in 1b); and the security trade-offs (the runner holds the shared Postgres superuser login, secret values sit as env values in task Deployment specs, the upload scan does not open nested archives or encoded forms).
 
 ### Status of milestone 2, Claude in the task (2026-12-23)
 
@@ -103,6 +103,27 @@ No dates: milestone 1 is there to find out how hard the rest is.
 - Compare lists changed files from the agent's `file_changed` events, not a git diff, so files changed by shell commands are missed until milestone 5's changes endpoint.
 - A UI-only task with labels waits if its shared backend is already on a runner without those labels. Confirm this edge case is acceptable.
 - Still open from earlier milestones: kit visibility and licence, the shiplog licence, registries for the toolchain and agent images, installing `deploy/data`, and all real-cluster checks (m4 tasks.md §5) that need the owner or CI.
+
+### Status of milestone 5, GitHub PRs with preview links (in progress, 2026-12-24)
+
+**In progress** (branch `feat/tasks-m5`, [task list](../../openspec/changes/m5/tasks.md), [contract](../../openspec/changes/m5/contracts.md)): the contract, the migration, the runner protocol and the `gitprovider` types are committed. The pieces being built: the GitHub provider, the API (push, PR, changes, webhooks, one-minute check, fork approval), the runner (workspace git, bundle, push Job), the dashboard, and the deploy and docs changes.
+
+**Owner decisions of 2026-12-23, applied:** Postgres 17 (`postgres:17.7-bookworm`) for `deploy/data`; MinIO kept on its last community image, cluster-internal, with a `ponytail:` note naming the upgrade path; the toolchain image `ghcr.io/nayanjaiswal1/shiplog-toolchain` with tags `:main` and `:sha-<short>` built by CI on main (all CI images now use the 7-character short commit); kit stays private and MindForge reads it with `KIT_READ_TOKEN`; Apache-2.0 in `LICENSE`, with no header in each file.
+
+**Unverified:** nothing has run on a cluster or against GitHub. CI has not run the new image tags. The real checks (tasks.md §6: open, push, close and fork on a test repo; a hostile git hook cannot get the token; nothing is force-pushed; a PR made elsewhere gets a preview) need the owner or CI.
+
+**Open decisions (owner):**
+
+- Change the GitHub App's permissions to Contents: write and Pull requests: write, and accept them on each installation ([hosting.md](../hosting.md#write-access-for-tasks-milestone-5)). Nothing in this milestone changes GitHub settings.
+- No Workflows permission: a push that changes `.github/workflows` fails and names the files. Confirm, or grant it knowing an agent could then change CI.
+- No GitHub deployment status yet; the PR comment carries the link (ponytail). Add it with the Deployments permission when the PR page should show an environment.
+- The PR body is prefilled from the agent's last reply (ponytail). Confirm, or ask the agent for a description in its own turn.
+- A PR that changes `.shiplog/` keeps today's approval of each config hash, not "the base branch's version until approved".
+- While kit is private, a MindForge PR preview gets no `prepare.secrets` and fails at `prepare`. Decide whether PR previews of MindForge are wanted before kit is public.
+- MinIO gets no security fixes on its pinned image. Before going public, pick an image built from source or another S3 server with the MinIO admin API; also whether the AGPL is acceptable.
+- Visibility of the GHCR packages (backend, frontend, runner, toolchain, agent): private today; the cluster needs a pull secret.
+- Not in milestone 5 ([contract §10](../../openspec/changes/m5/contracts.md#10-not-in-milestone-5)): "Open as task" on a PR made elsewhere, automatic draft PRs, the patch download on delete, "N commits behind" and Update, GitLab.
+- Still open from earlier milestones: a fresh public history or the existing one, installing `deploy/data`, and all real-cluster checks.
 
 ## Order
 

@@ -2,7 +2,7 @@
 # Go, Node 22 and Bun, Python 3, git, psql, curl, tar and gzip on Debian bookworm.
 # Tools live outside /home/sl, which is an empty volume in task pods; what a project installs
 # there (Go modules, Bun globals) is kept by prepare. Built by CI as
-# ghcr.io/<owner>/shiplog-toolchain:{main,sha-<commit>}.
+# ghcr.io/nayanjaiswal1/shiplog-toolchain:{main,sha-<short>} (first 7 characters of the commit).
 FROM golang:1.26.5-bookworm AS go
 FROM node:22.12.0-bookworm-slim AS node
 FROM oven/bun:1.4.5-debian AS bun

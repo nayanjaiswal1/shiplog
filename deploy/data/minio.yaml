@@ -36,6 +36,10 @@ spec:
       containers:
         - name: minio
           # Pinned by release tag; see README.md, "MinIO image".
+          # ponytail: last free community image (MinIO publishes no newer ones), so no security
+          # fixes after it. Reachable only inside the cluster (networkpolicy.yaml). Upgrade path:
+          # an image built from MinIO source, or another S3 server with the MinIO admin API
+          # (users and policies), which preview/data uses.
           image: quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z
           args: [server, /data, --address, ":9000", --certs-dir, /tmp/certs]
           env:

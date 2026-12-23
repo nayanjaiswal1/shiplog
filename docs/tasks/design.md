@@ -10,7 +10,7 @@ Nothing here has been built or measured. Points marked **check** must be proved 
 |---|---|
 | "Metadata only. Source code is never stored." | Still true for the server and its database, with one addition: chat events can quote code, so they are kept only as long as the task. Code itself lives on the runner's machine, in the task's volume. |
 | "No model cost" | Still true for shiplog: the user's own key or login pays |
-| GitHub App permissions are read-only | Tasks need write access to Contents, Pull requests and Deployments. Existing installs must approve it. Without it, everything except tasks keeps working. |
+| GitHub App permissions are read-only | Tasks need write access to Contents and Pull requests (Deployments later). Existing installs must approve it. Without it, everything except pushing and PRs keeps working. |
 | `opened` / `synchronize` PR webhooks change nothing (`ghsync/webhook.go`, `route()`) | They also create or update a preview |
 | "Agent" means the browser agent (`internal/agent`, `/agent`) | Unchanged. New code says **coding agent** (`internal/coding`). |
 
@@ -363,17 +363,27 @@ They are queued and sent as the next turn. **Stop** ends the process, keeps the 
 
 ## 11. Git
 
-- The workspace has a normal clone with **no** credentials. The agent may commit; it cannot push. At the end of each turn the runner commits anything left over, so no work is lost.
+As built in milestone 5 ([contract §3](../../openspec/changes/m5/contracts.md#3-flows)).
+
+- **A synthetic base commit.** The code arrives as GitHub's tar archive, without history. Before the agent's first turn the runner runs, in the agent container and with no token: `git init -b shiplog`, `git add -A` (the repo's own `.gitignore` applies), one commit `shiplog base <commit>`, tag `shiplog-base`. It does this only when `/code/.git` does not exist yet.
+- The agent may commit on that branch; it must not push, move `shiplog-base` or add remotes. Its system note says so.
+- **After every turn** (done, failed or stopped) and before a push, the runner commits what is left, so no work is lost, and reports the work: `HEAD` and `git diff --numstat shiplog-base HEAD` (path, lines added and removed, binary). The API stores only these numbers in `tasks.changes`, at most 256 KiB, never file content. The Changes tab and Compare read them.
 - **Getting work out safely.** The agent controls the workspace's `.git` folder, and git runs programs named in its config and hooks. So a token must never be used there:
-  1. Inside the task's container, with no token: `git bundle create` for the task branch.
-  2. In a clean throwaway container: fetch from the bundle into a fresh clone.
-  3. Check that the branch name is the task's and the history starts from the known base commit.
-  4. Push with a short-lived token limited to that repo. Never force.
+  1. In the agent container, with no token: `git bundle create - HEAD refs/tags/shiplog-base`, streamed into the runner's cache.
+  2. The API mints a push token: this repo only, Contents write, at most one hour.
+  3. A clean throwaway Job (the toolchain image, no code, no code volume, the token only in its Secret, 256 MiB, 10 minutes) fetches the bundle into a fresh repo with no hooks, and the base commit from GitHub.
+  4. It checks that `shiplog-base` is the root of the bundle's history, then **replays** each first-parent commit after it onto the real base commit, as a diff, keeping author, dates and message. Files left out of the archive by `export-ignore` are therefore never pushed as deletions. The replay is deterministic, so a second push makes the same commits and is a fast-forward.
+  5. Push to `refs/heads/<branch>`. Never forced: a branch that moved on GitHub is rejected. Then revoke the token.
+- Reasons a push fails, shown with a sentence: `rejected` (the branch moved), `permission` (the App lacks write access), `workflow` (GitHub refuses changes to workflow files from Apps), `empty` (nothing to push), `error`, and `pr` (pushed, but opening the PR failed; asking again opens it).
 - **The API** opens the PR and writes the comment, so the runner never holds a token that can do that.
-- PR title and body are drafted by the agent and shown for editing first. Automatic draft PRs skip that step.
-- Shiplog never merges or approves a PR.
+- The PR title and body are prefilled (the task's title, the agent's last reply and a link to the task) and shown for editing first. ponytail: the agent's last reply stands in for a drafted description; ask the agent in a dedicated turn if replies prove a poor fit.
+- Default branch: `task/<number>-<slug of the title>`, editable until the first successful push.
+- Deleting a task with unpushed work asks first.
+- Shiplog never merges, approves or closes a PR.
 
 ## 12. PR previews
+
+When a project turns on **PR previews**, each PR on its repos gets its own preview task (kind `pr`): no agent, full stack, `ref` `pull/<number>`.
 
 | Event | Result |
 |---|---|
@@ -382,11 +392,12 @@ They are queued and sent as the next turn. **Stop** ends the process, keeps the 
 | Closed, merged | Remove everything |
 | Marked with a "no preview" label | Remove, do not recreate |
 
-- Installs without a public address receive no webhooks, so the runner asks the API every minute and the API checks open PRs with a conditional request.
-- One comment for each PR, found by a hidden marker and edited in place, plus a GitHub deployment status.
-- Webhook handling keeps today's rules: verified, stored once by delivery id, queued in the same transaction.
-- **Fork PRs** wait for approval of **each new commit** and get no secrets.
-- A PR that changes `.shiplog/` uses the base branch's version until an admin approves the new one.
+- A PR that shiplog opened for a task is not previewed twice: the task itself follows it, and closing or merging the PR deletes the task (its record, chat and PR link stay).
+- Webhooks queue a sync job for the PR, in the transaction that records the delivery (verified, stored once by delivery id, as today). The job reads the PR from GitHub, so the order of events does not matter.
+- **One-minute check.** Installs without a public address receive no webhooks, so the API itself lists open PRs every `SHIPLOG_PR_CHECK_INTERVAL` (default one minute) with a conditional request, and queues the sync job for each PR that changed. The runner is not involved.
+- One comment for each PR, found by a hidden marker and edited in place, with the link and the preview's state. ponytail: no GitHub deployment status yet; the comment carries the link. Add it with the Deployments permission when the PR page should show an environment.
+- **Fork PRs** wait for an owner's or admin's approval of **each new commit** and get no secrets.
+- A PR that changes `.shiplog/` keeps today's approval of each config hash. "The base branch's version until an admin approves the new one" is not built.
 - A `localhost` link works only on that machine, and the comment says so.
 
 ## 13. Cleanup
@@ -414,7 +425,7 @@ The runner keeps its records in a local file until it can report to the API, so 
 
 ## 14. Tables
 
-Migration `008_tasks.sql`. All queries go through the project's workspace and the existing visibility check. Sketch:
+Migration `008_tasks.sql`, extended by later milestones (milestone 5 below). All queries go through the project's workspace and the existing visibility check. Sketch:
 
 ```sql
 CREATE TABLE runners (
@@ -466,14 +477,12 @@ CREATE TABLE tasks (
     project_id   UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     repo_id      UUID NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
     number       INT  NOT NULL,                      -- 1, 2, 3 within the project
-    kind         TEXT NOT NULL CHECK (kind IN ('task', 'pr_preview')),
+    kind         TEXT NOT NULL CHECK (kind IN ('task', 'backend', 'pr')),
     title        TEXT NOT NULL,
     prompt       TEXT NOT NULL DEFAULT '',
     settings     JSONB NOT NULL,                     -- final, never changed by a template edit
     sources      JSONB NOT NULL,
     base_sha     TEXT NOT NULL DEFAULT '',
-    branch       TEXT NOT NULL,
-    pr_number    INT,
     desired      TEXT NOT NULL DEFAULT 'running' CHECK (desired IN ('running', 'stopped', 'deleted')),
     state        TEXT NOT NULL DEFAULT 'queued',
     state_reason TEXT NOT NULL DEFAULT '',
@@ -486,8 +495,6 @@ CREATE TABLE tasks (
     updated_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (project_id, number)
 );
-CREATE UNIQUE INDEX tasks_open_pr_idx ON tasks (repo_id, pr_number)
-    WHERE pr_number IS NOT NULL AND state <> 'closed';
 CREATE INDEX tasks_due_idx ON tasks (created_at) WHERE state = 'queued';
 
 CREATE TABLE task_messages (
@@ -569,6 +576,40 @@ CREATE TABLE agent_credentials (
 
 **A trap to solve in the migration:** deleting a project or workspace cascades to its tasks, and the record of what to clean up would vanish with them. So deleting a project with live tasks is refused until those tasks are closed, and the runner's local record is a second line of defence.
 
+**Milestone 5** (`015_tasks_m5.sql`, [contract §2](../../openspec/changes/m5/contracts.md#2-schema-015_tasks_m5sql-the-only-migration)):
+
+```sql
+ALTER TABLE tasks
+    ADD COLUMN branch            TEXT NOT NULL DEFAULT '',   -- fixed once a push succeeded
+    ADD COLUMN pr_number         INT,                        -- PR opened for the task, or the PR a kind 'pr' task shows
+    ADD COLUMN pr_url            TEXT NOT NULL DEFAULT '',
+    ADD COLUMN pr_state          TEXT NOT NULL DEFAULT '',   -- '', open, closed, merged
+    ADD COLUMN pr_head_sha       TEXT NOT NULL DEFAULT '',
+    ADD COLUMN pr_fork           BOOLEAN NOT NULL DEFAULT false,
+    ADD COLUMN pr_approved_sha   TEXT NOT NULL DEFAULT '',   -- fork PRs: the last head an admin approved
+    ADD COLUMN pr_approved_by    UUID,
+    ADD COLUMN pr_comment_id     BIGINT,                     -- the one preview comment
+    ADD COLUMN work_head         TEXT NOT NULL DEFAULT '',   -- the workspace's HEAD after the last turn
+    ADD COLUMN changes           JSONB NOT NULL DEFAULT '[]',-- numstat only: path, added, removed, binary; at most 256 KiB
+    ADD COLUMN changes_truncated BOOLEAN NOT NULL DEFAULT false,
+    ADD COLUMN pushed_work_head  TEXT NOT NULL DEFAULT '',
+    ADD COLUMN pushed_sha        TEXT NOT NULL DEFAULT '';
+ALTER TABLE projects ADD COLUMN pr_previews BOOLEAN NOT NULL DEFAULT false;
+
+CREATE TABLE task_pushes (                           -- one row per push request
+    id         BIGSERIAL PRIMARY KEY,
+    task_id    UUID NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    status     TEXT NOT NULL,                        -- queued, running, done, failed
+    branch     TEXT NOT NULL,
+    open_pr    BOOLEAN NOT NULL,                     -- with pr_title, pr_body, pr_draft
+    reason     TEXT NOT NULL,                        -- rejected, permission, workflow, empty, error, pr
+    detail     TEXT NOT NULL,
+    head_sha   TEXT NOT NULL
+);                                                   -- at most one queued or running per task
+```
+
+A task has **unpushed** work when it has an agent, `changes` is not empty and `work_head <> pushed_work_head`. A PR preview runs one task per open PR of a project repo, and a PR belongs to at most one task of a workspace for ever.
+
 `users.anthropic_key_enc` already exists for the browser agent. Reuse it as the Claude API key instead of asking twice.
 
 ## 15. API
@@ -583,10 +624,15 @@ Same rules as today: session or MCP token, CSRF for browsers, keyset pages, `[]`
 | `GET /api/tasks/{id}` | detail with resources |
 | `POST /api/tasks/{id}/messages` | send a message; may change agent, model or rules |
 | `POST /api/tasks/{id}/stop`, `/continue`, `/restart`, `/reset-data` | actions |
-| `POST /api/tasks/{id}/pull-request` | title, body, draft |
+| `GET /api/tasks/{id}/pull-request/draft` | prefilled branch, base, title and body |
+| `POST /api/tasks/{id}/pull-request` | branch, title, body, draft: push, then open the PR (`202` with the push) |
+| `POST /api/tasks/{id}/push` | push new work to the task's branch (`202`) |
+| `POST /api/tasks/{id}/approve-commit` | owners and admins: run a fork PR's new commit |
+| `GET/PUT /api/projects/{slug}/pr-previews` | PR previews on or off (owners and admins change it) |
 | `DELETE /api/tasks/{id}?discard=true` | delete; without `discard`, unpushed work gives `409` |
 | `GET /api/tasks/{id}/events` | live stream, continues from `Last-Event-ID` |
-| `GET /api/tasks/{id}/changes`, `/logs?service=` | changed files, logs; asked from the runner and not stored |
+| `GET /api/tasks/{id}/changes` | changed files with line counts, as the runner reported them after the last turn (stored, no content) |
+| `GET /api/tasks/{id}/logs?service=` | logs; asked from the runner and not stored |
 | `GET/POST/PATCH/DELETE /api/task-templates` | templates |
 | `GET/PUT /api/projects/{id}/preview-config`, `POST …/approve` | config |
 | `PUT/DELETE /api/projects/{id}/secrets/{name}` | write-only secrets |
@@ -598,10 +644,12 @@ The live stream follows the browser agent, which already uses server-sent events
 | Path | Purpose |
 |---|---|
 | `POST /api/runner/hello` | version, capacity; gets limits |
-| `POST /api/runner/poll` | waits up to 25 seconds for work: tasks to match, messages, questions such as "send changes for task 12" |
+| `POST /api/runner/poll` | waits up to 25 seconds for work: tasks to match, messages, push requests |
 | `POST /api/runner/tasks/{id}/events` | batches of events and state, with sequence numbers |
-| `POST /api/runner/tasks/{id}/answers/{request}` | changes and logs that were asked for |
-| `POST /api/runner/tasks/{id}/tokens` | clone or push token for that task's repo only |
+| `POST /api/runner/tasks/{id}/answers/{request}` | logs that were asked for |
+| `POST /api/runner/tasks/{id}/work` | the workspace's HEAD and changed files after a turn |
+| `POST /api/runner/tasks/{id}/pushes/{push}` | push state: running, done or failed with a reason |
+| `POST /api/runner/tasks/{id}/pushes/{push}/token` | push token for that task's repo only, while that push runs |
 | `POST /api/runner/tasks/{id}/secrets` | values that task's config names |
 
 A runner can ask only about tasks assigned to it. API and runner refuse to work together if their major versions differ, and say which one to update.

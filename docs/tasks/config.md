@@ -64,7 +64,7 @@ prepare:
     - go install github.com/air-verse/air@latest   # pin the version in the real file
     - cd frontend && bun install --frozen-lockfile
   watch: [backend/go.sum, frontend/bun.lock]
-  secrets: [KIT_READ_TOKEN]           # private kit packages; not needed once kit is public
+  secrets: [KIT_READ_TOKEN]           # kit is private; see "Private packages" below
 
 services:
   backend:
@@ -126,8 +126,29 @@ types:
 | Secrets | Six values are required at start | Whether `ENCRYPTION_KEY` accepts 64 hex characters |
 | MinIO | Endpoint format is not checked yet | Host and port, or a full address; public links to files |
 | Piston, lab proxy | Separate services in the current setup | Which pages break without them |
-| Postgres version | Compose uses 16; the `dv` preview uses 17 | Which one production uses |
+| Postgres version | The shared server in `deploy/data` runs 17 (owner decision of 2026-12-23); the `dv` preview uses 17 | Which one production uses |
 | `pg_stat_statements` | Can be created on any server | Reading from it needs a server start-up setting; turn that on in the shared server |
+
+### Private packages: `KIT_READ_TOKEN`
+
+kit (`github.com/nayanjaiswal1/kit`) stays private (owner decision of 2026-12-23). MindForge previews read it through the project secret `KIT_READ_TOKEN`:
+
+1. Make a fine-grained GitHub token with an expiry, for the repo `nayanjaiswal1/kit` only, with read-only Contents.
+2. An admin adds it on the MindForge project's Secrets page as `KIT_READ_TOKEN`.
+3. The config lists it in `prepare.secrets`. `prepare` gets it as the environment variable `KIT_READ_TOKEN`, and its commands point git at it through git's environment, not a file:
+
+```sh
+export GOPRIVATE='github.com/nayanjaiswal1/*' GIT_CONFIG_COUNT=2 \
+  GIT_CONFIG_KEY_0="url.https://x-access-token:${KIT_READ_TOKEN}@github.com/nayanjaiswal1/.insteadOf" \
+  GIT_CONFIG_VALUE_0=https://github.com/nayanjaiswal1/ \
+  GIT_CONFIG_KEY_1="url.https://x-access-token:${KIT_READ_TOKEN}@github.com/nayanjaiswal1/.insteadOf" \
+  GIT_CONFIG_VALUE_1=ssh://git@github.com/nayanjaiswal1/
+```
+
+- Do not use `git config --global`: it writes the token into `~/.gitconfig`, which is part of the prepared result, and the upload check refuses a result that contains a secret.
+- Only `prepare` of the base branch gets it. Services, the agent, other branches and image layers never do; they reuse the prepared result.
+- PR previews (milestone 5) have their own `prepare` without `prepare.secrets`, so a MindForge PR preview cannot download kit and fails at `prepare`.
+- CI reads kit with the `KIT_DEPLOY_KEY` deploy key instead (`.github/workflows/ci.yml`).
 
 ## Example: smallest possible
 
