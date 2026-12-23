@@ -2,11 +2,13 @@ package kubernetes
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	corev1ac "k8s.io/client-go/applyconfigurations/core/v1"
 
 	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/runtime"
@@ -86,13 +88,52 @@ func codeClaim(ns string, labels map[string]string, lim runtime.Limits, class st
 
 // ensureClaim creates the code volume once. A PVC's class and size are
 // fixed once bound, so a later Spec with other limits keeps the first one
-// (the quota still bounds it); the runner may create but not patch PVCs.
+// (the quota still bounds it). An existing one only gets its labels set
+// (a task taking a waiting workspace): the runner may patch a PVC's
+// labels, and the admission policy refuses any change to its spec.
 func (r *Runtime) ensureClaim(ctx context.Context, ns string, labels map[string]string, lim runtime.Limits) error {
-	_, err := r.c.CoreV1().PersistentVolumeClaims(ns).Create(ctx, codeClaim(ns, labels, lim, r.set.StorageClass), metav1.CreateOptions{FieldManager: fieldManager})
-	if err != nil && !apierrors.IsAlreadyExists(err) {
+	pvcs := r.c.CoreV1().PersistentVolumeClaims(ns)
+	_, err := pvcs.Create(ctx, codeClaim(ns, labels, lim, r.set.StorageClass), metav1.CreateOptions{FieldManager: fieldManager})
+	if err == nil {
+		return nil
+	}
+	if !apierrors.IsAlreadyExists(err) {
 		return fmt.Errorf("create code volume: %w", err)
 	}
+	have, err := pvcs.Get(ctx, claimName, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("get code volume: %w", err)
+	}
+	patch := labelPatch(have.Labels, labels)
+	if patch == nil {
+		return nil
+	}
+	if _, err := pvcs.Patch(ctx, claimName, types.MergePatchType, patch, metav1.PatchOptions{FieldManager: fieldManager}); err != nil {
+		return fmt.Errorf("relabel code volume: %w", err)
+	}
 	return nil
+}
+
+// labelPatch is the JSON merge patch that turns have into want for the
+// labels the runner sets (want's keys, LabelTask and LabelPool); nil when
+// nothing differs. Other labels are left alone.
+func labelPatch(have, want map[string]string) []byte {
+	change := map[string]any{}
+	for k, v := range want {
+		if have[k] != v {
+			change[k] = v
+		}
+	}
+	for _, k := range []string{runtime.LabelTask, runtime.LabelPool} {
+		if _, ok := have[k]; ok && want[k] == "" {
+			change[k] = nil
+		}
+	}
+	if len(change) == 0 {
+		return nil
+	}
+	b, _ := json.Marshal(map[string]any{"metadata": map[string]any{"labels": change}}) // strings only: cannot fail
+	return b
 }
 
 // volumeContainer is the "code" init container of a service pod with code.

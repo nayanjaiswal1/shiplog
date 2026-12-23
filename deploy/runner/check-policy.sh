@@ -57,7 +57,10 @@ denied 'reading secrets cluster-wide' kubectl $as get secrets -A
 refused 'deleting namespace "shiplog-policy-victim"' kubectl $as delete namespace shiplog-policy-victim --wait=false
 refused "$ns without Pod Security restricted" apply_namespace "$ns" '{}'
 refused "$ns with an old Pod Security version" apply_namespace "$ns" '{ pod-security.kubernetes.io/enforce: restricted, pod-security.kubernetes.io/enforce-version: v1.0 }'
-allowed "$ns" apply_namespace "$ns" '{ pod-security.kubernetes.io/enforce: restricted, pod-security.kubernetes.io/enforce-version: latest }'
+allowed "$ns as a waiting workspace" apply_namespace "$ns" '{ pod-security.kubernetes.io/enforce: restricted, pod-security.kubernetes.io/enforce-version: latest, shiplog.dev/pool: p }'
+# Milestone 6: a task takes the waiting workspace by swapping its label.
+allowed "swapping the pool label for a task's on $ns" apply_namespace "$ns" '{ pod-security.kubernetes.io/enforce: restricted, pod-security.kubernetes.io/enforce-version: latest, shiplog.dev/task: t }'
+refused 'labelling namespace "shiplog-policy-victim"' kubectl $as label namespace shiplog-policy-victim shiplog.dev/task=t
 refused "binding the task role to another account in $ns" rolebinding other shiplog-runner-task default
 denied "binding the admin role in $ns" rolebinding admin admin shiplog-runner
 allowed "binding the task role to the runner in $ns" rolebinding shiplog-runner-task shiplog-runner-task shiplog-runner
@@ -79,11 +82,22 @@ denied "Job in \"default\"" kubectl $as -n default create job x --image=busybox:
 # The code volume and exec (milestone 2): only in the runner's namespaces.
 allowed "PersistentVolumeClaim in $ns" claim "$ns" code
 allowed "reading PersistentVolumeClaims in $ns" kubectl $as -n "$ns" get pvc
+allowed "labelling the PersistentVolumeClaim in $ns" kubectl $as -n "$ns" label pvc code shiplog.dev/pool=p
+allowed "swapping the PersistentVolumeClaim's pool label for a task's in $ns" kubectl $as -n "$ns" label pvc code shiplog.dev/pool- shiplog.dev/task=t
+# An unbound claim's spec is refused by the API server itself before the policy sees it, so
+# either may answer here; the policy's own rule holds for a bound one.
+denied "resizing the PersistentVolumeClaim in $ns" kubectl $as -n "$ns" patch pvc code -p '{"spec":{"resources":{"requests":{"storage":"2Mi"}}}}'
 allowed "deleting a PersistentVolumeClaim in $ns" kubectl $as -n "$ns" delete pvc code --wait=false
 denied 'PersistentVolumeClaim in "default"' claim default x
 denied 'PersistentVolumeClaim in "shiplog-policy-victim"' claim shiplog-policy-victim x
 denied 'reading PersistentVolumeClaims cluster-wide' kubectl $as get pvc -A
 denied 'reading PersistentVolumes' kubectl $as get pv
+# Asleep (milestone 6): Deployments are scaled by patching replicas.
+allowed "Deployment in $ns" kubectl $as -n "$ns" create deployment d --image=busybox:1.37 --replicas=1 -- sleep 600
+allowed "scaling the Deployment to zero in $ns" kubectl $as -n "$ns" patch deployment d -p '{"spec":{"replicas":0}}'
+allowed "scaling the Deployment back in $ns" kubectl $as -n "$ns" patch deployment d -p '{"spec":{"replicas":1}}'
+kubectl -n shiplog-policy-victim create deployment victim-d --image=busybox:1.37 --replicas=0 -- sleep 600 >/dev/null
+denied 'scaling a Deployment in "shiplog-policy-victim"' kubectl $as -n shiplog-policy-victim patch deployment victim-d -p '{"spec":{"replicas":1}}'
 kubectl -n shiplog-policy-victim run victim --image=busybox:1.37 --restart=Never -- sleep 600 >/dev/null
 kubectl -n shiplog-policy-victim wait --for=condition=Ready pod/victim --timeout=120s >/dev/null
 denied 'exec into a pod in "shiplog-policy-victim"' kubectl $as -n shiplog-policy-victim exec victim -- true

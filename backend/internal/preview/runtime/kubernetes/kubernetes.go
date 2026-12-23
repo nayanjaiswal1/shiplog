@@ -2,14 +2,17 @@
 // its quota, limit defaults, network rules, Pod Security level and code
 // volume, then a Deployment and (unless its port is 0) a ClusterIP Service
 // for each service and a batch Job for each Job. Every object but Jobs,
-// their Secrets and the code volume (created once, never changed) is made
-// with server-side apply, so Ensure repeats safely.
+// their Secrets and the code volume (created once, only its labels change)
+// is made with server-side apply, so Ensure repeats safely. A waiting
+// workspace (Spec.Pool) is the same namespace labelled with its project
+// instead of a task, until a task takes it.
 package kubernetes
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/url"
 	"path"
@@ -147,11 +150,25 @@ func (r *Runtime) validate(s runtime.Spec) (runtime.Limits, error) {
 	if s.Instance != r.set.Instance {
 		return runtime.Limits{}, fmt.Errorf("instance %q is not this runner's %q", s.Instance, r.set.Instance)
 	}
-	if s.TaskID == "" || len(validation.IsValidLabelValue(s.TaskID)) > 0 {
+	if (s.TaskID == "") == (s.Pool == "") {
+		return runtime.Limits{}, errors.New("exactly one of task id and pool must be set")
+	}
+	if s.TaskID != "" && len(validation.IsValidLabelValue(s.TaskID)) > 0 {
 		return runtime.Limits{}, fmt.Errorf("bad task id %q", s.TaskID)
 	}
-	if want := runtime.Namespace(s.Instance, s.TaskID); s.Namespace != want {
-		return runtime.Limits{}, fmt.Errorf("namespace %q, want %q", s.Namespace, want)
+	if s.Pool != "" && len(validation.IsValidLabelValue(s.Pool)) > 0 {
+		return runtime.Limits{}, fmt.Errorf("bad pool %q", s.Pool)
+	}
+	if !strings.HasPrefix(s.Namespace, "sl-"+s.Instance+"-") {
+		return runtime.Limits{}, fmt.Errorf("namespace %q must start with sl-%s-", s.Namespace, s.Instance)
+	}
+	switch pool := isPoolName(s.Instance, s.Namespace); {
+	case s.Pool != "" && !pool:
+		return runtime.Limits{}, fmt.Errorf("namespace %q is not a waiting workspace's name", s.Namespace)
+	case s.Pool != "" && len(s.Jobs) > 0:
+		return runtime.Limits{}, errors.New("a waiting workspace runs no Jobs")
+	case s.TaskID != "" && !pool && s.Namespace != runtime.Namespace(s.Instance, s.TaskID):
+		return runtime.Limits{}, fmt.Errorf("namespace %q, want %q or a waiting workspace's", s.Namespace, runtime.Namespace(s.Instance, s.TaskID))
 	}
 	if errs := validation.IsDNS1123Label(s.Namespace); len(errs) > 0 {
 		return runtime.Limits{}, fmt.Errorf("namespace %q: %s", s.Namespace, strings.Join(errs, "; "))
@@ -322,7 +339,77 @@ func (r *Runtime) apiAddress(ctx context.Context) (hostPort, error) {
 	return a, nil
 }
 
-// Ensure makes the task's namespace match s.
+// isPoolName reports a waiting workspace's namespace name, as made by
+// runtime.PoolNamespace: "sl-<instance>-w" and 31 characters of [a-z2-7].
+// A task's own name never matches: a task id has no "w".
+func isPoolName(instance, ns string) bool {
+	rest, ok := strings.CutPrefix(ns, "sl-"+instance+"-w")
+	if !ok || len(rest) != 31 {
+		return false
+	}
+	return strings.Trim(rest, "abcdefghijklmnopqrstuvwxyz234567") == ""
+}
+
+// checkOwner checks, for a waiting workspace's name, who holds the
+// namespace now. A pool Spec may create it or re-apply it while it carries
+// LabelPool of the same project and no task; a task may take an existing
+// one that carries LabelPool, or re-apply one it already took. A task's own
+// namespace needs no check.
+func (r *Runtime) checkOwner(ctx context.Context, s runtime.Spec) error {
+	if !isPoolName(s.Instance, s.Namespace) {
+		return nil
+	}
+	ns, err := r.c.CoreV1().Namespaces().Get(ctx, s.Namespace, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		if s.Pool != "" {
+			return nil
+		}
+		return errors.New("a task takes only an existing waiting workspace, and this one does not exist")
+	}
+	if err != nil {
+		return fmt.Errorf("get namespace: %w", err)
+	}
+	l := ns.Labels
+	if l[runtime.LabelManagedBy] != runtime.ManagedBy || l[runtime.LabelInstance] != s.Instance {
+		return errors.New("namespace is not this runner's")
+	}
+	switch task, pool := l[runtime.LabelTask], l[runtime.LabelPool]; {
+	case s.Pool != "" && task != "":
+		return fmt.Errorf("waiting workspace was taken by task %s", task)
+	case s.Pool != "" && pool != s.Pool:
+		return fmt.Errorf("waiting workspace belongs to project %q, not %q", pool, s.Pool)
+	case s.TaskID != "" && task != "" && task != s.TaskID:
+		return fmt.Errorf("waiting workspace was taken by task %s", task)
+	case s.TaskID != "" && task == "" && pool == "":
+		return errors.New("namespace is neither a waiting workspace nor this task's")
+	}
+	return nil
+}
+
+// baseLabels are the labels of the namespace and every object in it:
+// LabelPool for a waiting workspace, LabelTask for a task, never both.
+func baseLabels(s runtime.Spec) map[string]string {
+	if s.Pool != "" {
+		return map[string]string{runtime.LabelManagedBy: runtime.ManagedBy, runtime.LabelInstance: s.Instance, runtime.LabelPool: s.Pool}
+	}
+	return labelsFor(s.Instance, s.TaskID)
+}
+
+// selectorLabels select a service's pods. A Deployment's selector cannot
+// change, so in a waiting workspace's namespace it leaves out LabelPool and
+// LabelTask and survives the swap; a task's own namespace keeps the
+// selector it always had.
+func selectorLabels(s runtime.Spec, service string) map[string]string {
+	if !isPoolName(s.Instance, s.Namespace) {
+		return serviceLabels(s.Instance, s.TaskID, service)
+	}
+	return map[string]string{runtime.LabelManagedBy: runtime.ManagedBy, runtime.LabelInstance: s.Instance, runtime.LabelService: service}
+}
+
+// Ensure makes the namespace match s. With TaskID on a waiting workspace
+// it takes it: the namespace's apply, the first write, swaps LabelPool for
+// LabelTask, and every apply after it re-labels its object the same way
+// (server-side apply drops the labels this field manager no longer sets).
 func (r *Runtime) Ensure(ctx context.Context, s runtime.Spec) error {
 	lim, err := r.validate(s)
 	if err != nil {
@@ -332,7 +419,10 @@ func (r *Runtime) Ensure(ctx context.Context, s runtime.Spec) error {
 	if err != nil {
 		return fmt.Errorf("ensure %s: %w", s.Namespace, err)
 	}
-	base := labelsFor(s.Instance, s.TaskID)
+	if err := r.checkOwner(ctx, s); err != nil {
+		return fmt.Errorf("ensure %s: %w", s.Namespace, err)
+	}
+	base := baseLabels(s)
 	cv1 := r.c.CoreV1()
 
 	ns, err := cv1.Namespaces().Apply(ctx, namespaceAC(s.Namespace, base), applyOpts())
@@ -370,7 +460,8 @@ func (r *Runtime) Ensure(ctx context.Context, s runtime.Spec) error {
 	want, wantSvc := map[string]bool{}, map[string]bool{}
 	for _, svc := range s.Services {
 		want[svc.Name] = true
-		l := serviceLabels(s.Instance, s.TaskID, svc.Name)
+		l := maps.Clone(base)
+		l[runtime.LabelService] = svc.Name
 		if svc.Port != 0 {
 			wantSvc[svc.Name] = true
 			if _, err := cv1.Services(s.Namespace).Apply(ctx, serviceAC(s.Namespace, l, svc), applyOpts()); err != nil {
@@ -379,7 +470,7 @@ func (r *Runtime) Ensure(ctx context.Context, s runtime.Spec) error {
 		}
 		p := parts(svc.MemoryMiB, !svc.NoCode, true)
 		p.svc = &svc
-		dep := deploymentAC(s.Namespace, l, svc, p)
+		dep := deploymentAC(s.Namespace, l, selectorLabels(s, svc.Name), svc, p)
 		if _, err := r.c.AppsV1().Deployments(s.Namespace).Apply(ctx, dep, applyOpts()); err != nil {
 			return fmt.Errorf("ensure %s: apply deployment %s: %w", s.Namespace, svc.Name, err)
 		}
@@ -427,10 +518,12 @@ func untilBound(ctx context.Context, f func() error) error {
 	}
 }
 
-// prune deletes this task's Deployments whose service is no longer in the
-// spec (the config changed), and Services not in wantSvc (gone, or Port 0).
+// prune deletes the namespace's Deployments whose service is no longer in
+// the spec (the config changed), and Services not in wantSvc (gone, or Port
+// 0). It selects by instance only, so a waiting workspace's objects the
+// taking task does not re-apply go too.
 func (r *Runtime) prune(ctx context.Context, s runtime.Spec, want, wantSvc map[string]bool) error {
-	opts := metav1.ListOptions{LabelSelector: labels.SelectorFromSet(labelsFor(s.Instance, s.TaskID)).String()}
+	opts := metav1.ListOptions{LabelSelector: labels.SelectorFromSet(labels.Set{runtime.LabelManagedBy: runtime.ManagedBy, runtime.LabelInstance: s.Instance}).String()}
 	// ponytail: unpaged lists; a task namespace holds at most a few of our
 	// objects (quota and config cap them), page if that ever changes.
 	deps, err := r.c.AppsV1().Deployments(s.Namespace).List(ctx, opts)
@@ -485,8 +578,15 @@ func (r *Runtime) Status(ctx context.Context, namespace string) (runtime.Status,
 	if err != nil {
 		return st, fmt.Errorf("status %s: list pods: %w", namespace, err)
 	}
+	asleep := map[string]bool{}
 	for _, d := range deps.Items {
 		name := d.Labels[runtime.LabelService]
+		if d.Spec.Replicas != nil && *d.Spec.Replicas == 0 {
+			// Scaled to zero by Spec.Asleep: not ready, and its pods going
+			// away are no problem.
+			st.Ready[name], asleep[name] = false, true
+			continue
+		}
 		if portless(&d) {
 			st.Ready[name] = appRunning(pods.Items, name)
 		} else {
@@ -502,6 +602,9 @@ func (r *Runtime) Status(ctx context.Context, namespace string) (runtime.Status,
 		return st, fmt.Errorf("status %s: %w", namespace, err)
 	}
 	for _, p := range pods.Items {
+		if p.Labels[labelJob] == "" && asleep[p.Labels[runtime.LabelService]] {
+			continue
+		}
 		for _, m := range podProblems(&p) {
 			if m.retried {
 				st.Waiting = append(st.Waiting, m.text)
@@ -715,11 +818,16 @@ func (r *Runtime) List(ctx context.Context, instance string) ([]runtime.Found, e
 			return nil, fmt.Errorf("list namespaces: %w", err)
 		}
 		for _, ns := range page.Items {
-			out = append(out, runtime.Found{
+			f := runtime.Found{
 				Namespace: ns.Name,
 				TaskID:    ns.Labels[runtime.LabelTask],
+				Pool:      ns.Labels[runtime.LabelPool],
 				Deleting:  ns.DeletionTimestamp != nil || ns.Status.Phase == corev1.NamespaceTerminating,
-			})
+			}
+			if f.Pool != "" {
+				f.TaskID = ""
+			}
+			out = append(out, f)
 		}
 		if cont = page.Continue; cont == "" {
 			return out, nil
