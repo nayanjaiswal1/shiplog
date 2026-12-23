@@ -10,8 +10,10 @@
 # <instance> comes from the ConfigMap shiplog-runner-instance in namespace shiplog-runner
 # (key "instance", shown on the runner in the dashboard). The runner cannot edit it: it has
 # no rights on ConfigMaps. Without that ConfigMap every runner write is refused.
-# The rule holds for every kind the runner writes, Jobs and Secrets (rbac.yaml) included, so
-# those exist only in its own namespaces too.
+# The rule holds for every kind the runner writes, Jobs, Secrets and PersistentVolumeClaims
+# (rbac.yaml) included, so those exist only in its own namespaces too; it holds for exec as
+# well (a CONNECT on pods/exec). A PVC's storageClassName is not checked: the quota bounds its
+# size and the class is the operator's SHIPLOG_STORAGE_CLASS.
 # Needs Kubernetes 1.30 or later (admissionregistration.k8s.io/v1).
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy

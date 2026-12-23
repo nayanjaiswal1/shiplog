@@ -1,8 +1,9 @@
 // Package kubernetes runs tasks in Kubernetes: one namespace per task with
-// its quota, limit defaults, network rules and Pod Security level, then a
-// Deployment and a ClusterIP Service for each service and a batch Job for
-// each Job. Every object but Jobs and their Secrets (created once, never
-// changed) is made with server-side apply, so Ensure repeats safely.
+// its quota, limit defaults, network rules, Pod Security level and code
+// volume, then a Deployment and (unless its port is 0) a ClusterIP Service
+// for each service and a batch Job for each Job. Every object but Jobs,
+// their Secrets and the code volume (created once, never changed) is made
+// with server-side apply, so Ensure repeats safely.
 package kubernetes
 
 import (
@@ -97,6 +98,9 @@ func New(client k8s.Interface, s Settings) (*Runtime, error) {
 	if s.CodePort < 1 || s.CodePort > 65535 {
 		return nil, fmt.Errorf("kubernetes runtime: code port %d out of range", s.CodePort)
 	}
+	if s.GatewayPort < 0 || s.GatewayPort > 65535 || (s.GatewayPort != 0 && s.GatewayPort == s.CodePort) {
+		return nil, fmt.Errorf("kubernetes runtime: gateway port %d out of range or equal to the code port", s.GatewayPort)
+	}
 	if len(s.RunnerLabels) == 0 {
 		s.RunnerLabels = DefaultRunnerLabels
 	}
@@ -182,15 +186,19 @@ func (r *Runtime) validate(s runtime.Spec) (runtime.Limits, error) {
 			return lim, fmt.Errorf("service %s: bad image %q", svc.Name, svc.Image)
 		case strings.TrimSpace(svc.Run) == "":
 			return lim, fmt.Errorf("service %s: empty run", svc.Name)
-		case svc.Port < 1 || svc.Port > 65535:
+		case svc.Port < 0 || svc.Port > 65535:
 			return lim, fmt.Errorf("service %s: port %d out of range", svc.Name, svc.Port)
+		case svc.Port == 0 && svc.ReadyPath != "":
+			return lim, fmt.Errorf("service %s: a ready path needs a port", svc.Name)
+		case svc.PersistentHome && svc.NoCode:
+			return lim, fmt.Errorf("service %s: a persistent home needs the code volume, but the service has no code", svc.Name)
 		case svc.NoCode && svc.Dir != "":
 			return lim, fmt.Errorf("service %s: dir is set but the service has no code", svc.Name)
 		case svc.Dir != "" && (path.IsAbs(svc.Dir) || path.Clean(svc.Dir) != svc.Dir || svc.Dir == ".." || strings.HasPrefix(svc.Dir, "../")):
 			return lim, fmt.Errorf("service %s: dir %q must be a clean relative path inside the repo", svc.Name, svc.Dir)
 		case svc.ReadyPath != "" && !strings.HasPrefix(svc.ReadyPath, "/"):
 			return lim, fmt.Errorf("service %s: ready path %q must start with /", svc.Name, svc.ReadyPath)
-		case svc.ReadySecs < 1:
+		case svc.Port != 0 && svc.ReadySecs < 1:
 			return lim, fmt.Errorf("service %s: ready timeout must be positive", svc.Name)
 		case svc.MemoryMiB < 16:
 			return lim, fmt.Errorf("service %s: memory %d MiB is below 16", svc.Name, svc.MemoryMiB)
@@ -338,24 +346,32 @@ func (r *Runtime) Ensure(ctx context.Context, s runtime.Spec) error {
 	if _, err := r.c.NetworkingV1().NetworkPolicies(s.Namespace).Apply(ctx, networkPolicyAC(s.Namespace, base, r.set), applyOpts()); err != nil {
 		return fmt.Errorf("ensure %s: apply network policy: %w", s.Namespace, err)
 	}
+	if err := r.ensureClaim(ctx, s.Namespace, base, lim); err != nil {
+		return fmt.Errorf("ensure %s: %w", s.Namespace, err)
+	}
 
 	sh := shareOf(lim, len(s.Services)+len(s.Jobs))
 	parts := func(memMiB int, code, prepare bool) podParts {
 		return podParts{spec: s, api: api, helper: r.set.HelperImage, sh: sh, memMiB: memMiB, code: code, prepare: prepare}
 	}
-	want := map[string]bool{}
+	want, wantSvc := map[string]bool{}, map[string]bool{}
 	for _, svc := range s.Services {
 		want[svc.Name] = true
 		l := serviceLabels(s.Instance, s.TaskID, svc.Name)
-		if _, err := cv1.Services(s.Namespace).Apply(ctx, serviceAC(s.Namespace, l, svc), applyOpts()); err != nil {
-			return fmt.Errorf("ensure %s: apply service %s: %w", s.Namespace, svc.Name, err)
+		if svc.Port != 0 {
+			wantSvc[svc.Name] = true
+			if _, err := cv1.Services(s.Namespace).Apply(ctx, serviceAC(s.Namespace, l, svc), applyOpts()); err != nil {
+				return fmt.Errorf("ensure %s: apply service %s: %w", s.Namespace, svc.Name, err)
+			}
 		}
-		dep := deploymentAC(s.Namespace, l, svc, parts(svc.MemoryMiB, !svc.NoCode, true))
+		p := parts(svc.MemoryMiB, !svc.NoCode, true)
+		p.svc = &svc
+		dep := deploymentAC(s.Namespace, l, svc, p)
 		if _, err := r.c.AppsV1().Deployments(s.Namespace).Apply(ctx, dep, applyOpts()); err != nil {
 			return fmt.Errorf("ensure %s: apply deployment %s: %w", s.Namespace, svc.Name, err)
 		}
 	}
-	if err := r.prune(ctx, s, want); err != nil {
+	if err := r.prune(ctx, s, want, wantSvc); err != nil {
 		return err
 	}
 	if err := r.ensureJobs(ctx, s, func(memMiB int, prepare bool) podParts { return parts(memMiB, true, prepare) }); err != nil {
@@ -392,9 +408,9 @@ func untilBound(ctx context.Context, f func() error) error {
 	}
 }
 
-// prune deletes this task's Deployments and Services whose service is no
-// longer in the spec (the config changed).
-func (r *Runtime) prune(ctx context.Context, s runtime.Spec, want map[string]bool) error {
+// prune deletes this task's Deployments whose service is no longer in the
+// spec (the config changed), and Services not in wantSvc (gone, or Port 0).
+func (r *Runtime) prune(ctx context.Context, s runtime.Spec, want, wantSvc map[string]bool) error {
 	opts := metav1.ListOptions{LabelSelector: labels.SelectorFromSet(labelsFor(s.Instance, s.TaskID)).String()}
 	// ponytail: unpaged lists; a task namespace holds at most a few of our
 	// objects (quota and config cap them), page if that ever changes.
@@ -414,7 +430,7 @@ func (r *Runtime) prune(ctx context.Context, s runtime.Spec, want map[string]boo
 		return fmt.Errorf("ensure %s: list services: %w", s.Namespace, err)
 	}
 	for _, sv := range svcs.Items {
-		if name := sv.Labels[runtime.LabelService]; !want[name] {
+		if name := sv.Labels[runtime.LabelService]; !wantSvc[name] {
 			if err := r.c.CoreV1().Services(s.Namespace).Delete(ctx, sv.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
 				return fmt.Errorf("ensure %s: delete old service %s: %w", s.Namespace, sv.Name, err)
 			}
@@ -446,18 +462,22 @@ func (r *Runtime) Status(ctx context.Context, namespace string) (runtime.Status,
 	if err != nil {
 		return st, fmt.Errorf("status %s: list deployments: %w", namespace, err)
 	}
+	pods, err := r.c.CoreV1().Pods(namespace).List(ctx, opts)
+	if err != nil {
+		return st, fmt.Errorf("status %s: list pods: %w", namespace, err)
+	}
 	for _, d := range deps.Items {
 		name := d.Labels[runtime.LabelService]
-		st.Ready[name] = deploymentReady(&d)
+		if portless(&d) {
+			st.Ready[name] = appRunning(pods.Items, name)
+		} else {
+			st.Ready[name] = deploymentReady(&d)
+		}
 		for _, c := range d.Status.Conditions {
 			if c.Type == appsv1.DeploymentReplicaFailure && c.Status == corev1.ConditionTrue {
 				st.Problems = append(st.Problems, fmt.Sprintf("%s: %s: %s", name, c.Reason, short(c.Message)))
 			}
 		}
-	}
-	pods, err := r.c.CoreV1().Pods(namespace).List(ctx, opts)
-	if err != nil {
-		return st, fmt.Errorf("status %s: list pods: %w", namespace, err)
 	}
 	if st.Jobs, err = r.jobStatuses(ctx, namespace, opts, pods.Items); err != nil {
 		return st, fmt.Errorf("status %s: %w", namespace, err)
@@ -476,6 +496,33 @@ func (r *Runtime) Status(ctx context.Context, namespace string) (runtime.Status,
 	slices.Sort(st.Waiting)
 	st.Waiting = slices.Compact(st.Waiting)
 	return st, nil
+}
+
+// portless reports a Port 0 service's Deployment: its app container has no
+// ports (deploymentAC).
+func portless(d *appsv1.Deployment) bool {
+	for _, c := range d.Spec.Template.Spec.Containers {
+		if c.Name == "app" {
+			return len(c.Ports) == 0
+		}
+	}
+	return false
+}
+
+// appRunning reports whether a pod of the service, not being deleted, has
+// its app container running and ready.
+func appRunning(pods []corev1.Pod, service string) bool {
+	for _, p := range pods {
+		if p.Labels[runtime.LabelService] != service || p.Labels[labelJob] != "" || p.DeletionTimestamp != nil {
+			continue
+		}
+		for _, c := range p.Status.ContainerStatuses {
+			if c.Name == "app" && c.State.Running != nil && c.Ready {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func deploymentReady(d *appsv1.Deployment) bool {
