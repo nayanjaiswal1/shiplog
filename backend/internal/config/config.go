@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nayanjaiswal1/kit/envconf"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/plan"
 )
 
 // Config is the server configuration.
@@ -59,6 +60,11 @@ type Config struct {
 	ReconcileEvery time.Duration
 	// BrowserURL is the headless Chrome DevTools address for AI test runs; empty turns them off.
 	BrowserURL string
+	// Tasks (milestone 3): the default and ceiling of a task's memory and
+	// disk, and how many tasks a person may have queued when no task limit
+	// says otherwise.
+	TaskInstance  plan.Instance
+	TaskMaxQueued int
 }
 
 // Load reads and validates the environment, reporting every problem at once.
@@ -100,7 +106,15 @@ func Load() (*Config, error) {
 		ReconcileEvery:         r.Duration("SHIPLOG_RECONCILE_EVERY", 6*time.Hour),
 		ChromePath:             r.String("SHIPLOG_CHROME_PATH", ""),
 		ChromeNoSandbox:        r.Bool("SHIPLOG_CHROME_NO_SANDBOX"),
+		TaskInstance: plan.Instance{
+			MemoryMiB:    r.Int("SHIPLOG_TASK_DEFAULT_MEMORY_MIB", 4096),
+			MaxMemoryMiB: r.Int("SHIPLOG_TASK_MAX_MEMORY_MIB", 8192),
+			DiskMiB:      r.Int("SHIPLOG_TASK_DEFAULT_DISK_MIB", 10240),
+			MaxDiskMiB:   r.Int("SHIPLOG_TASK_MAX_DISK_MIB", 20480),
+		},
+		TaskMaxQueued: r.Int("SHIPLOG_TASK_MAX_QUEUED", 20),
 	}
+	c.validateTasks(&r)
 	switch c.AgentProvider {
 	case "anthropic":
 		if c.AgentAPIKey == "" {
@@ -179,6 +193,24 @@ func (c *Config) validatePublicURL(r *envconf.Reader) {
 	}
 	if u.Scheme != "https" && !IsLoopbackAddr(u.Hostname()) {
 		r.Fail("SHIPLOG_PUBLIC_URL must be https unless it is a loopback URL")
+	}
+}
+
+// taskMemoryCeiling is the largest memory a task may hold (the tasks table's
+// memory_mib check).
+const taskMemoryCeiling = 16777216
+
+// validateTasks checks the task defaults and ceilings; a bad value stops the
+// API at start.
+func (c *Config) validateTasks(r *envconf.Reader) {
+	if err := c.TaskInstance.Check(); err != nil {
+		r.Fail("SHIPLOG_TASK_DEFAULT_MEMORY_MIB, _MAX_MEMORY_MIB, _DEFAULT_DISK_MIB, _MAX_DISK_MIB: %v", err)
+	}
+	if c.TaskInstance.MaxMemoryMiB > taskMemoryCeiling {
+		r.Fail("SHIPLOG_TASK_MAX_MEMORY_MIB must be at most %d", taskMemoryCeiling)
+	}
+	if c.TaskMaxQueued < 0 || c.TaskMaxQueued > 1000 {
+		r.Fail("SHIPLOG_TASK_MAX_QUEUED must be between 0 and 1000")
 	}
 }
 

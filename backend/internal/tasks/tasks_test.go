@@ -26,6 +26,7 @@ import (
 	"github.com/nayanjaiswal1/kit/secrets"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/coding"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/manifest"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/plan"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/projects"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/runnerapi"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/store/migrations"
@@ -38,9 +39,10 @@ const (
 	archive = "\x1f\x8b fake tarball bytes"
 )
 
-// fakeGitHub knows users alice, bob and carol; acme/app has branch main and
-// a tarball at mainSHA, served through a redirect like GitHub's codeload.
-func fakeGitHub(t *testing.T) *httptest.Server {
+// fakeGitHub knows users alice, bob and carol; acme/app has branch main, a
+// tarball at mainSHA, served through a redirect like GitHub's codeload, and
+// at mainSHA the preview.yml *previewYML ("" = none).
+func fakeGitHub(t *testing.T, previewYML *string) *httptest.Server {
 	people := map[string]int{"alice": 1, "bob": 2, "carol": 3}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		who := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer tok-")
@@ -57,6 +59,8 @@ func fakeGitHub(t *testing.T) *httptest.Server {
 			http.Redirect(w, r, "/codeload/acme/app.tar.gz", http.StatusFound)
 		case r.URL.Path == "/codeload/acme/app.tar.gz":
 			_, _ = io.WriteString(w, archive)
+		case r.URL.Path == "/repos/acme/app/contents/.shiplog/preview.yml" && r.URL.Query().Get("ref") == mainSHA && *previewYML != "":
+			_, _ = io.WriteString(w, *previewYML)
 		default:
 			http.NotFound(w, r)
 		}
@@ -72,13 +76,15 @@ type env struct {
 	alice, bob, carol string // user ids
 	team, other       string // workspace ids: alice owns team (bob member); carol owns other
 	owner, member     workspaces.Current
+	previewYML        string // served by the fake GitHub at mainSHA; "" = none
 }
 
 func setup(t *testing.T) *env {
 	t.Helper()
 	ctx := context.Background()
 	pool := dbtest.New(t, migrations.FS)
-	gh := fakeGitHub(t)
+	e := &env{ctx: ctx, pool: pool}
+	gh := fakeGitHub(t, &e.previewYML)
 	vault, err := secrets.New(strings.Repeat("k", 32), "")
 	if err != nil {
 		t.Fatal(err)
@@ -86,7 +92,7 @@ func setup(t *testing.T) *env {
 	us := users.New(pool, vault, gh.URL)
 	ws := workspaces.New(pool, us, nil)
 	store := projects.NewStore(pool)
-	e := &env{ctx: ctx, pool: pool, s: New(pool, vault, ws, store, map[string]coding.Agent{"claude": fakeAgent{}})}
+	e.s = New(pool, vault, ws, store, map[string]coding.Agent{"claude": fakeAgent{}}, Options{Instance: testInstance, MaxQueued: 20})
 	for _, u := range []*string{&e.alice, &e.bob, &e.carol} {
 		login := map[*string]string{&e.alice: "alice", &e.bob: "bob", &e.carol: "carol"}[u]
 		if *u, err = us.UpsertFromToken(ctx, "tok-"+login); err != nil {
@@ -143,6 +149,8 @@ func (e *env) poll(t *testing.T, c caller, maxTasks int) runnerapi.PollResponse 
 	}
 	return resp
 }
+
+var testInstance = plan.Instance{MemoryMiB: 1024, MaxMemoryMiB: 8192, DiskMiB: 10240, MaxDiskMiB: 20480}
 
 var hostRE = regexp.MustCompile(`^\d+-app-[a-z2-7]{10}$`)
 
@@ -212,7 +220,7 @@ func TestVisibility(t *testing.T) {
 	all := pagination.Params{Limit: 50}
 
 	// bob is a member but cannot read acme/app on GitHub.
-	if page, err := e.s.List(e.ctx, e.member, e.bob, all); err != nil || len(page.Items) != 0 {
+	if page, err := e.s.List(e.ctx, e.member, e.bob, ListFilter{}, all); err != nil || len(page.Items) != 0 {
 		t.Fatalf("bob list: %+v %v", page, err)
 	}
 	if _, err := e.s.Get(e.ctx, e.member, e.bob, id); !errors.Is(err, ErrNotFound) {
@@ -231,7 +239,7 @@ func TestVisibility(t *testing.T) {
 	}
 
 	dbtest.Exec(t, e.pool, `UPDATE repo_access SET readable = true WHERE user_id = $1`, e.bob)
-	page, err := e.s.List(e.ctx, e.member, e.bob, all)
+	page, err := e.s.List(e.ctx, e.member, e.bob, ListFilter{}, all)
 	if err != nil || len(page.Items) != 1 || page.Items[0].Project == nil || page.Items[0].CreatedBy.Login != "alice" {
 		t.Fatalf("bob list after access: %+v %v", page, err)
 	}
@@ -246,10 +254,10 @@ func TestVisibility(t *testing.T) {
 	// Without its project, a task stays visible to owners and its creator only.
 	bobs := e.create(t, e.member, e.bob, "")
 	dbtest.Exec(t, e.pool, `DELETE FROM projects WHERE workspace_id = $1`, e.team)
-	if page, _ := e.s.List(e.ctx, e.member, e.bob, all); len(page.Items) != 1 || page.Items[0].ID != bobs || page.Items[0].Project != nil {
+	if page, _ := e.s.List(e.ctx, e.member, e.bob, ListFilter{}, all); len(page.Items) != 1 || page.Items[0].ID != bobs || page.Items[0].Project != nil {
 		t.Fatalf("orphaned tasks for bob: %+v", page.Items)
 	}
-	if page, _ := e.s.List(e.ctx, e.owner, e.alice, all); len(page.Items) != 2 {
+	if page, _ := e.s.List(e.ctx, e.owner, e.alice, ListFilter{}, all); len(page.Items) != 2 {
 		t.Fatalf("orphaned tasks for owner: %+v", page.Items)
 	}
 }
@@ -261,7 +269,7 @@ func TestListPaginates(t *testing.T) {
 		e.create(t, e.owner, e.alice, "")
 	}
 	p := pagination.Params{Limit: 2}
-	first, err := e.s.List(e.ctx, e.owner, e.alice, p)
+	first, err := e.s.List(e.ctx, e.owner, e.alice, ListFilter{}, p)
 	if err != nil || len(first.Items) != 2 || first.NextCursor == "" || first.Items[0].Number != 3 {
 		t.Fatalf("first page: %+v %v", first, err)
 	}
@@ -269,7 +277,7 @@ func TestListPaginates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	last, err := e.s.List(e.ctx, e.owner, e.alice, next)
+	last, err := e.s.List(e.ctx, e.owner, e.alice, ListFilter{}, next)
 	if err != nil || len(last.Items) != 1 || last.NextCursor != "" || last.Items[0].Number != 1 {
 		t.Fatalf("last page: %+v %v", last, err)
 	}

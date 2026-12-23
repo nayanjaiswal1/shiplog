@@ -23,6 +23,7 @@ import (
 	"github.com/nayanjaiswal1/kit/secrets"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/coding"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/github"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/plan"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/projects"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/runnerapi"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/workspaces"
@@ -45,7 +46,24 @@ var (
 	ErrRepoNotInProject = errors.New("tasks: repo not in project")
 	// ErrNoRef means GitHub has no such branch or tag in the repo.
 	ErrNoRef = errors.New("tasks: no such ref")
+	// ErrQueueFull means the person has as many queued tasks as allowed.
+	ErrQueueFull = errors.New("tasks: queue full")
+	// ErrBackendInUse means a shared backend still has UI-only tasks.
+	ErrBackendInUse = errors.New("tasks: backend in use")
 )
+
+// queueFull is ErrQueueFull with the count the person sees.
+type queueFull struct{ queued int }
+
+func (e queueFull) Error() string {
+	return fmt.Sprintf("You have %d tasks waiting. Wait for one to start, or delete one.", e.queued)
+}
+
+func (e queueFull) Is(target error) bool { return target == ErrQueueFull }
+
+// errNoDefaultBranch: a UI-only task needs the head of the repo's default
+// branch for its shared backend.
+var errNoDefaultBranch = fieldError("settings.type", "The repo's default branch is not known yet; sync the project first.")
 
 // PageSize bounds every list.
 const PageSize = 50
@@ -56,6 +74,12 @@ const onlineWindow = 60 * time.Second
 // idempotencyWindow is how long an Idempotency-Key returns the first task.
 const idempotencyWindow = 24 * time.Hour
 
+// Options are the install's task settings (contracts m3 §9).
+type Options struct {
+	Instance  plan.Instance // defaults and ceilings of memory and disk
+	MaxQueued int           // queued tasks per person when no task limit says otherwise
+}
+
 // Service reads and writes tasks and runners.
 type Service struct {
 	pool     *pgxpool.Pool
@@ -63,15 +87,17 @@ type Service struct {
 	ws       *workspaces.Service
 	projects *projects.Store
 	agents   map[string]coding.Agent // by provider name
+	opts     Options
 
 	stopPolls chan struct{} // closed when the server shuts down
 	stopOnce  sync.Once
 }
 
 // New returns a Service. vault encrypts each task's preview key and the
-// agent keys; agents are the coding agents by provider name.
-func New(pool *pgxpool.Pool, vault *secrets.Vault, ws *workspaces.Service, store *projects.Store, agents map[string]coding.Agent) *Service {
-	return &Service{pool: pool, vault: vault, ws: ws, projects: store, agents: agents, stopPolls: make(chan struct{})}
+// agent keys; agents are the coding agents by provider name; opts are
+// checked by the caller (plan.Instance.Check).
+func New(pool *pgxpool.Pool, vault *secrets.Vault, ws *workspaces.Service, store *projects.Store, agents map[string]coding.Agent, opts Options) *Service {
+	return &Service{pool: pool, vault: vault, ws: ws, projects: store, agents: agents, opts: opts, stopPolls: make(chan struct{})}
 }
 
 // StopPolls answers every held runner poll at once and stops new ones from
@@ -105,6 +131,12 @@ type Summary struct {
 	CreatedBy *UserRef    `json:"created_by"`
 	CreatedAt time.Time   `json:"created_at"`
 	UpdatedAt time.Time   `json:"updated_at"`
+	Kind      string      `json:"kind"` // runnerapi.KindTask | KindBackend
+	Type      string      `json:"type"` // runnerapi.TypeFull | TypeUI
+	// AgentName is "" or the provider. In Detail, the agent object
+	// (Detail.Agent, milestone 2) takes the "agent" key instead.
+	AgentName string `json:"agent"`
+	MemoryMiB int    `json:"memory_mib"`
 }
 
 // RunnerRef is the runner a task is assigned to.
@@ -140,6 +172,33 @@ type Detail struct {
 	CanApprove bool        `json:"can_approve"`
 	Agent      *TaskAgent  `json:"agent"`
 	CanMessage bool        `json:"can_message"`
+
+	Settings    runnerapi.Settings `json:"settings"`
+	Sources     plan.Sources       `json:"sources"`
+	Choices     []runnerapi.Choice `json:"choices"`
+	Resources   []TaskResource     `json:"resources"`
+	Backend     *BackendRef        `json:"backend"`  // a UI-only task's shared backend
+	UITasks     int                `json:"ui_tasks"` // a backend's UI-only tasks
+	DiskUsedMiB int                `json:"disk_used_mib"`
+}
+
+// TaskResource is one cleanup-ledger row of a task.
+type TaskResource struct {
+	Kind      string    `json:"kind"`
+	Name      string    `json:"name"`
+	State     string    `json:"state"`
+	Shared    bool      `json:"shared"`
+	Attempts  int       `json:"attempts"`
+	Error     string    `json:"error"`
+	UpdatedAt time.Time `json:"updated_at"`
+	Stuck     bool      `json:"stuck"` // attempts >= runnerapi.FailedAttempts
+}
+
+// BackendRef names a UI-only task's shared backend.
+type BackendRef struct {
+	ID     string `json:"id"`
+	Number int64  `json:"number"`
+	State  string `json:"state"`
 }
 
 // maxTimeline is how many events a task's detail shows.
@@ -154,7 +213,7 @@ const visibleTask = `t.workspace_id = $1 AND (
 	OR (p.id IS NOT NULL AND ` + projects.Visible + `))`
 
 const summaryCols = `t.id::text, t.number, t.title, p.slug, p.name, t.repo, t.ref, t.commit_sha,
-	t.desired, t.state, t.detail, u.login, t.created_at, t.updated_at`
+	t.desired, t.state, t.detail, u.login, t.created_at, t.updated_at, t.kind, t.type, t.agent, t.memory_mib`
 
 const summaryFrom = `FROM tasks t
 	LEFT JOIN projects p ON p.id = t.project_id
@@ -164,7 +223,7 @@ func scanSummary(row pgx.Row, extra ...any) (Summary, error) {
 	var s Summary
 	var slug, name, login *string
 	dest := append([]any{&s.ID, &s.Number, &s.Title, &slug, &name, &s.Repo, &s.Ref, &s.Commit,
-		&s.Desired, &s.State, &s.Detail, &login, &s.CreatedAt, &s.UpdatedAt}, extra...)
+		&s.Desired, &s.State, &s.Detail, &login, &s.CreatedAt, &s.UpdatedAt, &s.Kind, &s.Type, &s.AgentName, &s.MemoryMiB}, extra...)
 	if err := row.Scan(dest...); err != nil {
 		return s, err
 	}
@@ -177,12 +236,48 @@ func scanSummary(row pgx.Row, extra ...any) (Summary, error) {
 	return s, nil
 }
 
+// ListFilter narrows a task list; "" fields do not filter. Values are
+// checked by the handler (parseListFilter).
+type ListFilter struct {
+	Project string // slug
+	State   string // a task state, or "open" (not closed)
+	Type    string // runnerapi.TypeFull, TypeUI, or "backend" (kind backend)
+	Agent   string // a provider, or "none"
+}
+
 // List returns one page of the tasks the caller may see, newest first.
-func (s *Service) List(ctx context.Context, cur workspaces.Current, userID string, p pagination.Params) (pagination.Page[Summary], error) {
+func (s *Service) List(ctx context.Context, cur workspaces.Current, userID string, f ListFilter, p pagination.Params) (pagination.Page[Summary], error) {
 	p.Limit = min(p.Limit, PageSize)
+	where := visibleTask
+	args := []any{cur.ID, userID, cur.CanManage()}
+	arg := func(v any) string { args = append(args, v); return "$" + strconv.Itoa(len(args)) }
+	if f.Project != "" {
+		where += ` AND p.slug = ` + arg(f.Project)
+	}
+	switch f.State {
+	case "":
+	case "open":
+		where += ` AND t.state <> 'closed'`
+	default:
+		where += ` AND t.state = ` + arg(f.State)
+	}
+	switch f.Type {
+	case "":
+	case runnerapi.KindBackend:
+		where += ` AND t.kind = 'backend'`
+	default:
+		where += ` AND t.kind = 'task' AND t.type = ` + arg(f.Type)
+	}
+	switch f.Agent {
+	case "":
+	case "none":
+		where += ` AND t.agent = ''`
+	default:
+		where += ` AND t.agent = ` + arg(f.Agent)
+	}
 	page, err := pagination.Query(ctx, s.pool, p, pagination.Keyset[Summary]{
-		Select:  `SELECT ` + summaryCols + ` ` + summaryFrom + ` WHERE ` + visibleTask,
-		Args:    []any{cur.ID, userID, cur.CanManage()},
+		Select:  `SELECT ` + summaryCols + ` ` + summaryFrom + ` WHERE ` + where,
+		Args:    args,
 		TimeCol: "t.created_at", IDCol: "t.id",
 		Scan: func(r pgx.Rows) (Summary, error) { return scanSummary(r) },
 		Key:  func(t Summary) (time.Time, string) { return t.CreatedAt, t.ID },
@@ -200,16 +295,22 @@ func (s *Service) Get(ctx context.Context, cur workspaces.Current, userID, id st
 	var runnerOnline *bool
 	var previewHost, cfgSHA string
 	var cfgApproved bool
+	var backendID, backendState *string
+	var backendNumber *int64
 	row := s.pool.QueryRow(ctx,
 		`SELECT `+summaryCols+`, t.created_by::text, r.id::text, r.name, r.last_seen_at > now() - $5::interval, r.preview_url,
-		        t.preview_host, t.config_sha256, c.body, c.approved_at IS NOT NULL
+		        t.preview_host, t.config_sha256, c.body, c.approved_at IS NOT NULL,
+		        t.settings, t.sources, t.choices, t.disk_used_mib, b.id::text, b.number, b.state,
+		        (SELECT count(*) FROM tasks ut WHERE `+backendUsers("t.id")+`)
 		 `+summaryFrom+`
 		 LEFT JOIN runners r ON r.id = t.runner_id
 		 LEFT JOIN preview_configs c ON c.project_id = t.project_id AND c.sha256 = t.config_sha256
+		 LEFT JOIN tasks b ON b.id = t.backend_task_id
 		 WHERE `+visibleTask+` AND t.id = $4`,
 		cur.ID, userID, cur.CanManage(), id, onlineWindow.String())
 	sum, err := scanSummary(row, &createdBy, &runnerID, &runnerName, &runnerOnline, &previewTmpl,
-		&previewHost, &cfgSHA, &cfgBody, &cfgApproved)
+		&previewHost, &cfgSHA, &cfgBody, &cfgApproved,
+		&d.Settings, &d.Sources, &d.Choices, &d.DiskUsedMiB, &backendID, &backendNumber, &backendState, &d.UITasks)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return d, ErrNotFound
 	}
@@ -217,6 +318,15 @@ func (s *Service) Get(ctx context.Context, cur workspaces.Current, userID, id st
 		return d, fmt.Errorf("tasks: get: %w", err)
 	}
 	d.Summary = sum
+	if backendID != nil {
+		d.Backend = &BackendRef{ID: *backendID, Number: *backendNumber, State: *backendState}
+	}
+	if d.Choices == nil {
+		d.Choices = []runnerapi.Choice{}
+	}
+	if d.Resources, err = s.resources(ctx, id); err != nil {
+		return d, err
+	}
 	if runnerID != nil {
 		d.Runner = &RunnerRef{ID: *runnerID, Name: *runnerName, Online: runnerOnline != nil && *runnerOnline}
 		if sum.State == runnerapi.StateReady && *previewTmpl != "" {
@@ -265,32 +375,26 @@ type CreateInput struct {
 	Title          string        // "" defaults to Ref
 	IdempotencyKey string        // "" when absent
 	Message        *MessageInput // the first message for the agent; nil = none
+	Settings       plan.Partial  // the task's own settings layer
 }
 
 // Create starts a preview of in.Repo at in.Ref and returns the task's id.
 // With an IdempotencyKey the caller already used within 24 hours, it
-// returns that first task instead.
+// returns that first task instead. A UI-only task gets the project repo's
+// shared backend in the same transaction (contracts m3 §5.2).
 func (s *Service) Create(ctx context.Context, cur workspaces.Current, userID string, in CreateInput) (string, error) {
+	settings, sources, err := plan.Merge(s.opts.Instance, plan.Layer{Source: plan.SourceTask, Partial: in.Settings})
+	if err != nil {
+		return "", err
+	}
 	if in.IdempotencyKey != "" {
 		if id, err := s.byIdempotencyKey(ctx, s.pool, cur.ID, userID, in.IdempotencyKey); err != nil || id != "" {
 			return id, err
 		}
 	}
-	p, err := s.projects.Get(ctx, cur.ID, userID, in.Project)
-	if errors.Is(err, projects.ErrNotFound) {
-		return "", ErrNoProject
-	}
+	p, repo, err := s.projectRepo(ctx, cur, userID, in.Project, in.Repo)
 	if err != nil {
-		return "", fmt.Errorf("tasks: project: %w", err)
-	}
-	repo := ""
-	for _, r := range p.Repos {
-		if strings.EqualFold(r.FullName, in.Repo) {
-			repo = strings.ToLower(r.FullName)
-		}
-	}
-	if repo == "" {
-		return "", ErrRepoNotInProject
+		return "", err
 	}
 	var hasRunner bool
 	if err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM runners WHERE workspace_id = $1)`, cur.ID).Scan(&hasRunner); err != nil {
@@ -299,24 +403,28 @@ func (s *Service) Create(ctx context.Context, cur workspaces.Current, userID str
 	if !hasRunner {
 		return "", ErrNoRunner
 	}
+	// Checked again under the workspace lock; this one spares GitHub calls.
+	if err := s.checkQueue(ctx, s.pool, cur.ID, userID); err != nil {
+		return "", err
+	}
 	gh, err := s.ws.GitHub(ctx, cur.ID, userID)
 	if err != nil {
 		return "", fmt.Errorf("tasks: github client: %w", err)
 	}
-	commit, err := gh.RefCommit(ctx, repo, in.Ref)
-	if errors.Is(err, github.ErrNotFound) || errors.Is(err, github.ErrInvalid) {
-		return "", ErrNoRef
-	}
+	commit, err := refCommit(ctx, gh, repo.FullName, in.Ref)
 	if err != nil {
-		return "", fmt.Errorf("tasks: resolve ref: %w", err)
+		return "", err
 	}
-	key := make([]byte, 32)
-	if _, err := rand.Read(key); err != nil {
-		return "", fmt.Errorf("tasks: preview key: %w", err)
-	}
-	sealed, err := s.vault.Encrypt(key)
-	if err != nil {
-		return "", fmt.Errorf("tasks: encrypt preview key: %w", err)
+	var baseHead string
+	if settings.Type == runnerapi.TypeUI {
+		if repo.DefaultBranch == "" {
+			return "", errNoDefaultBranch
+		}
+		if baseHead, err = refCommit(ctx, gh, repo.FullName, repo.DefaultBranch); errors.Is(err, ErrNoRef) {
+			return "", errNoDefaultBranch
+		} else if err != nil {
+			return "", err
+		}
 	}
 	title := in.Title
 	if title == "" {
@@ -328,8 +436,15 @@ func (s *Service) Create(ctx context.Context, cur workspaces.Current, userID str
 		return "", fmt.Errorf("tasks: begin: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
-	// The workspace row lock serialises creates: numbers stay gap-free and a
-	// repeated Idempotency-Key cannot race past the check below.
+	if settings.Type == runnerapi.TypeUI {
+		// Retiring an old backend bumps a generation; this lock goes first.
+		if err := lockGenerations(ctx, tx); err != nil {
+			return "", err
+		}
+	}
+	// The workspace row lock serialises creates: numbers stay gap-free, the
+	// queue limit holds and a repeated Idempotency-Key cannot race past the
+	// check below.
 	if _, err := tx.Exec(ctx, `SELECT 1 FROM workspaces WHERE id = $1 FOR UPDATE`, cur.ID); err != nil {
 		return "", fmt.Errorf("tasks: lock workspace: %w", err)
 	}
@@ -338,20 +453,23 @@ func (s *Service) Create(ctx context.Context, cur workspaces.Current, userID str
 			return id, err
 		}
 	}
-	var number int64
-	if err := tx.QueryRow(ctx, `SELECT COALESCE(max(number), 0) + 1 FROM tasks WHERE workspace_id = $1`, cur.ID).Scan(&number); err != nil {
-		return "", fmt.Errorf("tasks: next number: %w", err)
+	if err := s.checkQueue(ctx, tx, cur.ID, userID); err != nil {
+		return "", err
 	}
-	var id string
-	err = tx.QueryRow(ctx,
-		`INSERT INTO tasks (workspace_id, project_id, number, title, created_by, repo, ref, commit_sha,
-		                    preview_host, preview_key_enc, idempotency_key)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id::text`,
-		cur.ID, p.ID, number, title, userID, repo, in.Ref, commit,
-		previewHost(number, p.Slug), base64.StdEncoding.EncodeToString(sealed), in.IdempotencyKey,
-	).Scan(&id)
+	nt := newTask{
+		workspaceID: cur.ID, projectID: p.ID, slug: p.Slug, kind: runnerapi.KindTask, title: title, createdBy: &userID,
+		repo: repo.FullName, ref: in.Ref, commit: commit, settings: settings, sources: sources, idempotencyKey: in.IdempotencyKey,
+	}
+	if settings.Type == runnerapi.TypeUI {
+		backendID, err := s.sharedBackend(ctx, tx, cur.ID, p.ID, p.Slug, repo.FullName, repo.DefaultBranch, baseHead)
+		if err != nil {
+			return "", err
+		}
+		nt.backendID = &backendID
+	}
+	id, err := s.insertTask(ctx, tx, nt)
 	if err != nil {
-		return "", fmt.Errorf("tasks: insert: %w", err)
+		return "", err
 	}
 	if in.Message != nil {
 		if _, err := startAgent(ctx, tx, cur.ID, userID, id, &p.ID, "", "", *in.Message, false); err != nil {
@@ -362,6 +480,189 @@ func (s *Service) Create(ctx context.Context, cur workspaces.Current, userID str
 		return "", fmt.Errorf("tasks: commit: %w", err)
 	}
 	return id, nil
+}
+
+// projectRepo finds a project the caller may see and one of its repos; the
+// repo's FullName comes back in lower case.
+func (s *Service) projectRepo(ctx context.Context, cur workspaces.Current, userID, slug, fullName string) (projects.Project, projects.Repo, error) {
+	p, err := s.projects.Get(ctx, cur.ID, userID, slug)
+	if errors.Is(err, projects.ErrNotFound) {
+		return p, projects.Repo{}, ErrNoProject
+	}
+	if err != nil {
+		return p, projects.Repo{}, fmt.Errorf("tasks: project: %w", err)
+	}
+	for _, r := range p.Repos {
+		if strings.EqualFold(r.FullName, fullName) {
+			r.FullName = strings.ToLower(r.FullName)
+			return p, r, nil
+		}
+	}
+	return p, projects.Repo{}, ErrRepoNotInProject
+}
+
+// refCommit resolves a branch or tag; ErrNoRef when GitHub has none.
+func refCommit(ctx context.Context, gh *github.Client, repo, ref string) (string, error) {
+	commit, err := gh.RefCommit(ctx, repo, ref)
+	if errors.Is(err, github.ErrNotFound) || errors.Is(err, github.ErrInvalid) {
+		return "", ErrNoRef
+	}
+	if err != nil {
+		return "", fmt.Errorf("tasks: resolve ref: %w", err)
+	}
+	return commit, nil
+}
+
+// checkQueue refuses a new task when the person already has as many queued
+// as their limit (contracts m3 §5.4).
+func (s *Service) checkQueue(ctx context.Context, q querier, workspaceID, userID string) error {
+	var queued, limit int
+	if err := q.QueryRow(ctx,
+		`SELECT (SELECT count(*) FROM tasks WHERE workspace_id = $1 AND created_by = $2 AND `+queuedTask+`),
+		        COALESCE((SELECT max_queued FROM task_limits WHERE workspace_id = $1 AND user_id = $2),
+		                 (SELECT max_queued FROM task_limits WHERE workspace_id = $1 AND user_id IS NULL), $3)`,
+		workspaceID, userID, s.opts.MaxQueued).Scan(&queued, &limit); err != nil {
+		return fmt.Errorf("tasks: queue check: %w", err)
+	}
+	if queued >= limit {
+		return queueFull{queued}
+	}
+	return nil
+}
+
+// queuedTask is "a person's task waiting for a runner" (contracts m3 §5.4).
+const queuedTask = `kind = 'task' AND state = 'queued' AND desired = 'running' AND runner_id IS NULL`
+
+// backendUsers is the SQL condition "task ut uses the backend <id>": a
+// UI-only task that is not closed and still wanted.
+func backendUsers(id string) string {
+	return `ut.backend_task_id = ` + id + ` AND ut.state <> 'closed' AND ut.desired = 'running'`
+}
+
+// newTask is a row for insertTask.
+type newTask struct {
+	workspaceID, projectID, slug, kind, title string
+	createdBy, backendID                      *string // nil = NULL
+	repo, ref, commit, idempotencyKey         string
+	settings                                  runnerapi.Settings
+	sources                                   plan.Sources
+}
+
+// insertTask inserts a task with the workspace's next number and a new
+// preview key. The caller holds the workspace row lock.
+func (s *Service) insertTask(ctx context.Context, tx pgx.Tx, n newTask) (string, error) {
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		return "", fmt.Errorf("tasks: preview key: %w", err)
+	}
+	sealed, err := s.vault.Encrypt(key)
+	if err != nil {
+		return "", fmt.Errorf("tasks: encrypt preview key: %w", err)
+	}
+	var number int64
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(max(number), 0) + 1 FROM tasks WHERE workspace_id = $1`, n.workspaceID).Scan(&number); err != nil {
+		return "", fmt.Errorf("tasks: next number: %w", err)
+	}
+	var id string
+	err = tx.QueryRow(ctx,
+		`INSERT INTO tasks (workspace_id, project_id, number, title, created_by, repo, ref, commit_sha,
+		                    preview_host, preview_key_enc, idempotency_key, kind, settings, sources, backend_task_id)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING id::text`,
+		n.workspaceID, n.projectID, number, n.title, n.createdBy, n.repo, n.ref, n.commit,
+		previewHost(number, n.slug), base64.StdEncoding.EncodeToString(sealed), n.idempotencyKey,
+		n.kind, n.settings, n.sources, n.backendID,
+	).Scan(&id)
+	if err != nil {
+		return "", fmt.Errorf("tasks: insert: %w", err)
+	}
+	return id, nil
+}
+
+// sharedBackend returns the open shared backend of the project repo for a
+// new UI-only task, making one at head (the default branch's commit) when
+// there is none, or when the one there is older and unused (contracts m3
+// §5.2). The caller holds lockGenerations and the workspace row lock.
+//
+// ponytail: a shared backend with users is not updated to a newer base
+// commit; a new one starts once its users are gone. Upgrade: update in place
+// when no UI-only task is working (design §7.7).
+func (s *Service) sharedBackend(ctx context.Context, tx pgx.Tx, workspaceID, projectID, slug, repo, branch, head string) (string, error) {
+	var id, commit string
+	err := tx.QueryRow(ctx,
+		`SELECT id::text, commit_sha FROM tasks
+		 WHERE workspace_id = $1 AND project_id = $2 AND repo = $3 AND kind = 'backend' AND desired = 'running' FOR UPDATE`,
+		workspaceID, projectID, repo).Scan(&id, &commit)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+	case err != nil:
+		return "", fmt.Errorf("tasks: load shared backend: %w", err)
+	case commit == head:
+		return id, nil
+	default:
+		users, err := countUsers(ctx, tx, id)
+		if err != nil {
+			return "", err
+		}
+		if users > 0 {
+			return id, nil
+		}
+		if err := markDeleted(ctx, tx, id); err != nil {
+			return "", err
+		}
+	}
+	settings, sources, err := plan.Merge(s.opts.Instance)
+	if err != nil {
+		return "", err
+	}
+	return s.insertTask(ctx, tx, newTask{
+		workspaceID: workspaceID, projectID: projectID, slug: slug, kind: runnerapi.KindBackend, title: "Shared backend",
+		repo: repo, ref: branch, commit: head, settings: settings, sources: sources,
+	})
+}
+
+// countUsers counts the UI-only tasks using a backend. Run it after the
+// backend's row is locked, so it sees every user committed before.
+func countUsers(ctx context.Context, tx pgx.Tx, backendID string) (int, error) {
+	var n int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM tasks ut WHERE `+backendUsers("$1"), backendID).Scan(&n); err != nil {
+		return 0, fmt.Errorf("tasks: count backend users: %w", err)
+	}
+	return n, nil
+}
+
+// markDeleted sets a task desired deleted with a generation bump, closing it
+// at once when no runner claimed it. The caller holds lockGenerations.
+func markDeleted(ctx context.Context, tx pgx.Tx, id string) error {
+	if _, err := tx.Exec(ctx,
+		`UPDATE tasks SET desired = 'deleted', generation = nextval('task_generation_seq'), updated_at = now(),
+		        state = CASE WHEN runner_id IS NULL THEN 'closed' ELSE state END,
+		        closed_at = CASE WHEN runner_id IS NULL THEN now() ELSE closed_at END
+		 WHERE id = $1`, id); err != nil {
+		return fmt.Errorf("tasks: delete: %w", err)
+	}
+	return nil
+}
+
+// releaseBackend deletes a shared backend that has no users left (contracts
+// m3 §5.3). The caller holds lockGenerations, in the transaction that just
+// took a user away.
+func releaseBackend(ctx context.Context, tx pgx.Tx, backendID string) error {
+	var desired string
+	err := tx.QueryRow(ctx, `SELECT desired FROM tasks WHERE id = $1 FOR UPDATE`, backendID).Scan(&desired)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("tasks: lock backend: %w", err)
+	}
+	if desired != runnerapi.DesiredRunning {
+		return nil
+	}
+	users, err := countUsers(ctx, tx, backendID)
+	if err != nil || users > 0 {
+		return err
+	}
+	return markDeleted(ctx, tx, backendID)
 }
 
 type querier interface {
@@ -416,7 +717,8 @@ func lockGenerations(ctx context.Context, tx pgx.Tx) error {
 }
 
 // Delete asks for the task's preview to be removed. A task no runner ever
-// claimed is closed at once. Repeating it is harmless.
+// claimed is closed at once. Repeating it is harmless. A UI-only task's
+// shared backend goes with its last user; a backend with users is refused.
 func (s *Service) Delete(ctx context.Context, cur workspaces.Current, userID, id string) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -426,13 +728,13 @@ func (s *Service) Delete(ctx context.Context, cur workspaces.Current, userID, id
 	if err := lockGenerations(ctx, tx); err != nil {
 		return err
 	}
-	var createdBy *string
-	var desired, state string
+	var createdBy, backendID *string
+	var desired, state, kind string
 	err = tx.QueryRow(ctx,
-		`SELECT t.created_by::text, t.desired, t.state FROM tasks t
+		`SELECT t.created_by::text, t.desired, t.state, t.kind, t.backend_task_id::text FROM tasks t
 		 LEFT JOIN projects p ON p.id = t.project_id
 		 WHERE `+visibleTask+` AND t.id = $4 FOR UPDATE OF t`,
-		cur.ID, userID, cur.CanManage(), id).Scan(&createdBy, &desired, &state)
+		cur.ID, userID, cur.CanManage(), id).Scan(&createdBy, &desired, &state, &kind, &backendID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -445,12 +747,22 @@ func (s *Service) Delete(ctx context.Context, cur workspaces.Current, userID, id
 	if desired == runnerapi.DesiredDeleted || state == runnerapi.StateClosed {
 		return nil
 	}
-	if _, err := tx.Exec(ctx,
-		`UPDATE tasks SET desired = 'deleted', generation = nextval('task_generation_seq'), updated_at = now(),
-		        state = CASE WHEN runner_id IS NULL THEN 'closed' ELSE state END,
-		        closed_at = CASE WHEN runner_id IS NULL THEN now() ELSE closed_at END
-		 WHERE id = $1`, id); err != nil {
-		return fmt.Errorf("tasks: delete: %w", err)
+	if kind == runnerapi.KindBackend {
+		users, err := countUsers(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if users > 0 {
+			return ErrBackendInUse
+		}
+	}
+	if err := markDeleted(ctx, tx, id); err != nil {
+		return err
+	}
+	if backendID != nil {
+		if err := releaseBackend(ctx, tx, *backendID); err != nil {
+			return err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("tasks: commit delete: %w", err)

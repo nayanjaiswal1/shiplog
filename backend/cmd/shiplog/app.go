@@ -135,7 +135,8 @@ func newApp(ctx context.Context) (*app, error) {
 		cfg: cfg, pool: pool, sessions: sessions, users: us, ws: ws, syncer: syncer, queue: queue, qa: tester, mcpAuth: mcpAuth,
 		projects: &api.Handler{Projects: store, Workspaces: ws, Sync: syncer, Reports: reports, Users: us, QA: tester, Notes: notes},
 		wsAPI:    &workspaces.Handler{S: ws},
-		tasks:    tasks.New(pool, vault, ws, store, map[string]coding.Agent{claude.Name: claude.New("")}),
+		tasks: tasks.New(pool, vault, ws, store, map[string]coding.Agent{claude.Name: claude.New("")},
+			tasks.Options{Instance: cfg.TaskInstance, MaxQueued: cfg.TaskMaxQueued}),
 		mcp: &mcp.Server{
 			Name: "shiplog", Version: version, Instructions: mcptools.Instructions,
 			Tools: mcptools.Tools(store, reports, ws, notes), Prompts: mcptools.Prompts(),
