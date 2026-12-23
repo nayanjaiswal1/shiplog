@@ -1,13 +1,13 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { Rocket, Server } from "lucide-react";
-import { apiGet } from "@nayanjaiswal1/kit/api/server";
+import { apiGet, apiTry } from "@nayanjaiswal1/kit/api/server";
 import { Button } from "@nayanjaiswal1/kit/ui/button";
 import { EmptyState } from "@nayanjaiswal1/kit/ui/empty-state";
 import { PageHeader } from "@nayanjaiswal1/kit/ui/page-header";
 import { Pagination } from "@/components/pagination";
 import { RelativeTime } from "@/components/relative-time";
-import type { Page, ProjectSummary, Runner, TaskSummary } from "@/lib/types";
+import type { AgentKey, Page, ProjectSummary, Runner, TaskSummary } from "@/lib/types";
 import { activeWorkspace, canManage } from "@/lib/workspace";
 import { StartPreview } from "./start-preview";
 import { RepoRef, TaskStateChip } from "./state";
@@ -17,15 +17,17 @@ export const metadata: Metadata = { title: "Tasks" };
 export default async function TasksPage({ searchParams }: { searchParams: Promise<{ cursor?: string }> }) {
   const { cursor } = await searchParams;
   // Runners and projects: only the first page, to know whether one exists and to fill the Start preview form.
-  const [page, runners, projects, ws] = await Promise.all([
+  // Keys fill the Start preview key picker; failing to load them only hides it.
+  const [page, runners, projects, ws, keys] = await Promise.all([
     apiGet<Page<TaskSummary>>(`/api/tasks${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`),
     apiGet<Page<Runner>>("/api/runners"),
     apiGet<Page<ProjectSummary>>("/api/projects"),
     activeWorkspace(),
+    apiTry<Page<AgentKey>>("/api/agent-keys"),
   ]);
   const empty = page.items.length === 0 && !cursor;
   const noRunner = runners.items.length === 0;
-  const start = <StartPreview projects={projects.items} moreProjects={Boolean(projects.next_cursor)} />;
+  const start = <StartPreview projects={projects.items} moreProjects={Boolean(projects.next_cursor)} keys={keys.data?.items ?? []} />;
 
   return (
     <>

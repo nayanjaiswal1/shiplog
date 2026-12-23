@@ -1,16 +1,19 @@
 "use client";
 
 import { zodResolver } from "@hookform/resolvers/zod";
-import { Play, X } from "lucide-react";
+import { Play } from "lucide-react";
 import Link from "next/link";
 import { useRef, useState, useTransition } from "react";
-import { useForm } from "react-hook-form";
+import { useForm, useWatch } from "react-hook-form";
 import { z } from "zod";
 import { Button } from "@nayanjaiswal1/kit/ui/button";
 import { Field } from "@nayanjaiswal1/kit/ui/field";
 import { Input } from "@nayanjaiswal1/kit/ui/input";
-import type { ProjectSummary } from "@/lib/types";
+import { Textarea } from "@nayanjaiswal1/kit/ui/textarea";
+import { Modal } from "@/components/modal";
+import type { AgentKey, ProjectSummary } from "@/lib/types";
 import { REPO_PATTERN, SLUG_PATTERN } from "@/lib/validation";
+import { MAX_PROMPT_BYTES, promptBytes, usableKeys } from "../settings/coding-agents/rules";
 import { createTask, projectRepos } from "./actions";
 
 const schema = z.object({
@@ -24,6 +27,8 @@ const schema = z.object({
     .max(255, "Keep it under 255 characters.")
     .regex(/^[^\s~^:?*[\\]+$/, "A branch name has no spaces or ~ ^ : ? * [ \\."),
   title: z.string().trim().max(200, "Keep it under 200 characters."),
+  prompt: z.string().refine((s) => promptBytes(s) <= MAX_PROMPT_BYTES, "Keep it under 32 KB."),
+  key: z.string(),
 });
 type Values = z.infer<typeof schema>;
 type RepoOption = { full_name: string; default_branch: string };
@@ -31,10 +36,14 @@ type RepoOption = { full_name: string; default_branch: string };
 const SELECT =
   "h-11 w-full rounded-md border border-input bg-background px-3 font-mono text-sm shadow-card aria-invalid:border-destructive disabled:opacity-50 lg:h-10";
 
-type Props =
+type Props = (
   | { projects: ProjectSummary[]; moreProjects: boolean; project?: undefined }
   /** A fixed project (the project page): no project select. */
-  | { project: { slug: string; name: string }; projects?: undefined; moreProjects?: undefined };
+  | { project: { slug: string; name: string }; projects?: undefined; moreProjects?: undefined }
+) & {
+  /** The caller's visible Claude keys; a picker shows when more than one is usable in the picked project. */
+  keys?: AgentKey[];
+};
 
 /** The Start preview button and its dialog: project, then repo, then branch, then title. */
 export function StartPreview(props: Props) {
@@ -47,8 +56,10 @@ export function StartPreview(props: Props) {
   // Shown inside the dialog: a modal <dialog> sits in the top layer, above any toast.
   const [submitError, setSubmitError] = useState("");
   const [loading, startLoading] = useTransition();
-  const form = useForm<Values>({ resolver: zodResolver(schema), defaultValues: { project: "", repo: "", ref: "", title: "" } });
+  const form = useForm<Values>({ resolver: zodResolver(schema), defaultValues: { project: "", repo: "", ref: "", title: "", prompt: "", key: "" } });
   const { errors, isSubmitting } = form.formState;
+  const picked = useWatch({ control: form.control, name: "project" });
+  const usable = usableKeys(props.keys ?? [], picked || fixed?.slug);
 
   function pickRepo(repo: RepoOption | undefined) {
     form.setValue("repo", repo?.full_name ?? "");
@@ -85,12 +96,15 @@ export function StartPreview(props: Props) {
 
   async function onSubmit(values: Values) {
     setSubmitError("");
-    const res = await createTask({ ...values, title: values.title || values.ref });
+    const prompt = values.prompt.trim() ? values.prompt : "";
+    // The picker is hidden with one key or none: the API then picks (contracts §4.2 key choice).
+    const key = prompt && usable.length > 1 && usable.some((k) => k.id === values.key) ? values.key : "";
+    const res = await createTask({ ...values, title: values.title || values.ref, prompt, key });
     // On success the action redirects to the new task.
     if (res.ok) return;
     const fields = res.fieldErrors ?? {};
     let focused = false;
-    for (const name of ["project", "repo", "ref", "title"] as const) {
+    for (const name of ["project", "repo", "ref", "title", "prompt", "key"] as const) {
       if (!fields[name]) continue;
       form.setError(name, { message: fields[name] }, { shouldFocus: !focused });
       focused = true;
@@ -107,17 +121,7 @@ export function StartPreview(props: Props) {
         <Play aria-hidden />
         Start preview
       </Button>
-      <dialog
-        ref={dialog}
-        aria-labelledby="start-preview-title"
-        className="m-auto max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-lg overflow-y-auto overscroll-contain rounded-lg border border-border bg-card p-0 text-card-foreground shadow-raised backdrop:bg-foreground/40"
-      >
-        <div className="card-header">
-          <h2 id="start-preview-title">Start preview</h2>
-          <Button type="button" variant="ghost" size="icon" aria-label="Close" onClick={() => dialog.current?.close()}>
-            <X aria-hidden />
-          </Button>
-        </div>
+      <Modal dialogRef={dialog} id="start-preview" title="Start preview">
         {projects.length === 0 ? (
           <div className="flex flex-col items-start gap-3 p-4 text-sm text-muted-foreground">
             <p>A preview runs one repo of a project. This workspace has no projects you can see yet.</p>
@@ -197,6 +201,28 @@ export function StartPreview(props: Props) {
             <Field id="sp-title" label="Title" hint="Optional. Defaults to the branch." error={errors.title?.message}>
               {(a) => <Input {...a} {...form.register("title")} placeholder="Checkout redesign…" autoComplete="off" />}
             </Field>
+            <Field
+              id="sp-prompt"
+              label="What should Claude do?"
+              hint="Optional. Claude starts on it once the preview runs, and you follow along on the task page."
+              error={errors.prompt?.message}
+            >
+              {(a) => <Textarea {...a} {...form.register("prompt")} rows={3} placeholder="Make the checkout button green…" className="resize-y text-base sm:text-sm" />}
+            </Field>
+            {usable.length > 1 ? (
+              <Field id="sp-key" label="Claude API key" hint="Used for this task's messages." error={errors.key?.message}>
+                {(a) => (
+                  <select {...a} {...form.register("key")} className={SELECT}>
+                    <option value="">Choose automatically</option>
+                    {usable.map((k) => (
+                      <option key={k.id} value={k.id}>
+                        {k.name} …{k.last4} ({k.scope === "workspace" ? "workspace" : "yours"})
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </Field>
+            ) : null}
             {submitError ? (
               <p role="alert" className="alert-error break-words">
                 {submitError}
@@ -212,7 +238,7 @@ export function StartPreview(props: Props) {
             </div>
           </form>
         )}
-      </dialog>
+      </Modal>
     </>
   );
 }

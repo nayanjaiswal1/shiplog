@@ -2,18 +2,20 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { ArrowLeft, Circle, CircleX, FileCode2, History, TriangleAlert } from "lucide-react";
-import { apiGet } from "@nayanjaiswal1/kit/api/server";
+import { apiGet, apiTry } from "@nayanjaiswal1/kit/api/server";
 import { Card } from "@nayanjaiswal1/kit/ui/card";
 import { EmptyState } from "@nayanjaiswal1/kit/ui/empty-state";
 import { PageHeader } from "@nayanjaiswal1/kit/ui/page-header";
 import { RefreshPoller } from "@nayanjaiswal1/kit/ui/refresh-poller";
 import { DeleteButton } from "@/components/delete-button";
 import { RelativeTime } from "@/components/relative-time";
-import type { TaskDetail, TaskEvent } from "@/lib/types";
+import type { AgentKey, Page, TaskDetail, TaskEvent } from "@/lib/types";
 import { deleteTask } from "../actions";
 import { UUID } from "../ids";
+import { usableKeys } from "../../settings/coding-agents/rules";
 import { missingSecretNames } from "../../projects/[slug]/secrets/names";
 import { RepoRef, TaskStateChip } from "../state";
+import { ChatPanel } from "./chat-panel";
 import { ApproveButton, OpenPreviewButton } from "./task-actions";
 
 type Params = { params: Promise<{ id: string }> };
@@ -40,6 +42,10 @@ export default async function TaskPage({ params }: Params) {
   const closed = task.state === "closed";
   const missingSecrets = task.state === "failed" && task.project ? missingSecretNames(task.detail) : [];
   const approval = task.state === "needs_approval" && task.config && !task.config.approved ? task.config : null;
+  const canChat = task.can_message && !deleting && !closed;
+  // Keys for the chat's picker. A failure only hides the picker: the API still chooses a key itself.
+  const keys = canChat ? await apiTry<Page<AgentKey>>("/api/agent-keys") : null;
+  const pickable = keys?.ok && keys.data ? usableKeys(keys.data.items ?? [], task.project?.slug) : [];
 
   return (
     <>
@@ -127,7 +133,11 @@ export default async function TaskPage({ params }: Params) {
           </Card>
         ) : null}
 
-        <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_18rem]">
+        <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_22rem]">
+          {closed && !task.agent ? null : (
+            <ChatPanel key={task.id} taskId={task.id} agent={task.agent} canMessage={task.can_message} open={!deleting && !closed} keys={pickable} />
+          )}
+          <div className={closed && !task.agent ? "contents" : "flex min-w-0 flex-col gap-6"}>
           <Card as="section" aria-labelledby="events" className="h-fit">
             <div className="card-header">
               <h2 id="events">Events</h2>
@@ -180,6 +190,7 @@ export default async function TaskPage({ params }: Params) {
               )}
             </div>
           </Card>
+          </div>
         </div>
       </div>
     </>
