@@ -21,6 +21,7 @@ import (
 
 	"github.com/nayanjaiswal1/kit/pagination"
 	"github.com/nayanjaiswal1/kit/secrets"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/coding"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/github"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/projects"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/runnerapi"
@@ -61,14 +62,16 @@ type Service struct {
 	vault    *secrets.Vault
 	ws       *workspaces.Service
 	projects *projects.Store
+	agents   map[string]coding.Agent // by provider name
 
 	stopPolls chan struct{} // closed when the server shuts down
 	stopOnce  sync.Once
 }
 
-// New returns a Service. vault encrypts each task's preview key.
-func New(pool *pgxpool.Pool, vault *secrets.Vault, ws *workspaces.Service, store *projects.Store) *Service {
-	return &Service{pool: pool, vault: vault, ws: ws, projects: store, stopPolls: make(chan struct{})}
+// New returns a Service. vault encrypts each task's preview key and the
+// agent keys; agents are the coding agents by provider name.
+func New(pool *pgxpool.Pool, vault *secrets.Vault, ws *workspaces.Service, store *projects.Store, agents map[string]coding.Agent) *Service {
+	return &Service{pool: pool, vault: vault, ws: ws, projects: store, agents: agents, stopPolls: make(chan struct{})}
 }
 
 // StopPolls answers every held runner poll at once and stops new ones from
@@ -135,6 +138,8 @@ type Detail struct {
 	Events     []Event     `json:"events"`
 	CanDelete  bool        `json:"can_delete"`
 	CanApprove bool        `json:"can_approve"`
+	Agent      *TaskAgent  `json:"agent"`
+	CanMessage bool        `json:"can_message"`
 }
 
 // maxTimeline is how many events a task's detail shows.
@@ -223,6 +228,10 @@ func (s *Service) Get(ctx context.Context, cur workspaces.Current, userID, id st
 	}
 	d.CanDelete = cur.CanManage() || (createdBy != nil && *createdBy == userID)
 	d.CanApprove = cur.CanManage() && d.Config != nil && !d.Config.Approved && sum.Project != nil
+	d.CanMessage = canMessage(cur, userID, createdBy)
+	if d.Agent, err = s.taskAgent(ctx, id); err != nil {
+		return d, err
+	}
 	rows, err := s.pool.Query(ctx,
 		`SELECT id, at, level, message FROM (
 		   SELECT id, at, level, message FROM task_events WHERE task_id = $1 ORDER BY id DESC LIMIT $2
@@ -253,8 +262,9 @@ type CreateInput struct {
 	Project        string // slug
 	Repo           string // owner/name
 	Ref            string
-	Title          string // "" defaults to Ref
-	IdempotencyKey string // "" when absent
+	Title          string        // "" defaults to Ref
+	IdempotencyKey string        // "" when absent
+	Message        *MessageInput // the first message for the agent; nil = none
 }
 
 // Create starts a preview of in.Repo at in.Ref and returns the task's id.
@@ -342,6 +352,11 @@ func (s *Service) Create(ctx context.Context, cur workspaces.Current, userID str
 	).Scan(&id)
 	if err != nil {
 		return "", fmt.Errorf("tasks: insert: %w", err)
+	}
+	if in.Message != nil {
+		if _, err := startAgent(ctx, tx, cur.ID, userID, id, &p.ID, "", "", *in.Message, false); err != nil {
+			return "", err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return "", fmt.Errorf("tasks: commit: %w", err)

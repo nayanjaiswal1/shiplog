@@ -312,6 +312,9 @@ func (s *Service) runnerTasks(ctx context.Context, runnerID string) ([]runnerapi
 		newest = max(newest, x.t.Generation)
 		out = append(out, x.t)
 	}
+	if err := s.fillAgents(ctx, runnerID, out); err != nil {
+		return nil, 0, err
+	}
 	return out, newest, nil
 }
 
