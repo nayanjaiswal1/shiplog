@@ -88,6 +88,9 @@ type Options struct {
 	// PublicURL is the dashboard's origin (SHIPLOG_PUBLIC_URL), for links in
 	// PR bodies and comments.
 	PublicURL string
+	// GitHubWebURL is the github.com origin (config.GitHubWebURL), for the
+	// "new file" link of a config draft (milestone 7).
+	GitHubWebURL string
 }
 
 // Service reads and writes tasks and runners.

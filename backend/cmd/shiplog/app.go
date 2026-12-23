@@ -133,7 +133,7 @@ func newApp(ctx context.Context) (*app, error) {
 	mcpAuth := mcpauth.New(pool, cfg.PublicURL)
 	taskService := tasks.New(pool, vault, ws, store, agents.All(),
 		tasks.Options{Instance: cfg.TaskInstance, MaxQueued: cfg.TaskMaxQueued, InstallAdmins: cfg.InstallAdmins,
-			Git: ghprovider.NewFactory(ghApp, ws.Installation, cfg.GitHubWebURL()), PublicURL: cfg.PublicURL})
+			Git: ghprovider.NewFactory(ghApp, ws.Installation, cfg.GitHubWebURL()), PublicURL: cfg.PublicURL, GitHubWebURL: cfg.GitHubWebURL()})
 	taskService.Register(queue)
 	a := &app{
 		cfg: cfg, pool: pool, sessions: sessions, users: us, ws: ws, syncer: syncer, queue: queue, qa: tester, mcpAuth: mcpAuth,

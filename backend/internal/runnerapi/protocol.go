@@ -89,6 +89,9 @@ type PollRequest struct {
 	// Milestone 6. Cache is what the runner keeps to start tasks fast;
 	// it replaces the stored one (ValidCacheReport, 400 otherwise).
 	Cache CacheReport `json:"cache"`
+	// Milestone 7. Checks is the runner's first-run checks (ValidChecks,
+	// 400 otherwise); it replaces the stored ones.
+	Checks Checks `json:"checks"`
 }
 
 // PollResponse lists every task assigned to the runner that is not closed,
