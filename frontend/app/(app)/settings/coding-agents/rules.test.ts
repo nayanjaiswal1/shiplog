@@ -33,6 +33,7 @@ describe("key rules", () => {
     expect(codex.test(`sk-proj-${"a".repeat(20)}`)).toBe(true);
     expect(codex.test("sk-short")).toBe(false);
     expect(codex.test(`pk-${"a".repeat(20)}`)).toBe(false);
+    expect(codex.test(`sk-ant-api03-${"a".repeat(20)}`)).toBe(false);
     const base = { name: "k", scope: "personal", limits: { task_tokens: 0, day_tokens: 0, requests_per_minute: 0, models: [] }, projects: null };
     expect(newKeySchema.safeParse({ ...base, provider: "codex", value: `sk-proj-${"a".repeat(20)}` }).success).toBe(true);
     const r = newKeySchema.safeParse({ ...base, provider: "claude", value: `sk-proj-${"a".repeat(20)}` });

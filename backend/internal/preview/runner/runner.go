@@ -153,15 +153,16 @@ type taskState struct {
 
 	// Milestone 6. ns, wakeReq and pooled are under Runner.mu; the rest is
 	// the worker's.
-	ns            string    // namespace of a taken waiting workspace, until the poll carries it
-	pooled        bool      // the task took a waiting workspace
-	wakeReq       bool      // a visit or the backend route asked to wake it
-	asleep        bool      // its code services are (to be) scaled to zero
-	ensuredAsleep bool      // what the last full Ensure applied
-	sleepWhy      string    // the timeline line of the sleep
-	idleFrom      time.Time // the idle clock starts here (ready, woken)
-	begunAt       time.Time // this runner started it (the ready event's time)
-	refresh       *refresh  // the project image's refresh Job, nil when none
+	ns            string     // namespace of a taken waiting workspace, until the poll carries it
+	pooled        bool       // the task took a waiting workspace
+	taking        *workspace // taken, the report of it not yet answered
+	wakeReq       bool       // a visit or the backend route asked to wake it
+	asleep        bool       // its code services are (to be) scaled to zero
+	ensuredAsleep bool       // what the last full Ensure applied
+	sleepWhy      string     // the timeline line of the sleep
+	idleFrom      time.Time  // the idle clock starts here (ready, woken)
+	begunAt       time.Time  // this runner started it (the ready event's time)
+	refresh       *refresh   // the project image's refresh Job, nil when none
 }
 
 // live reports a state whose preview runs or sleeps.
@@ -777,7 +778,11 @@ func (r *Runner) reconcile(ctx context.Context, t task, ts *taskState) {
 			ts.begunAt = time.Now()
 		}
 		// Milestone 6: a waiting workspace, then room for the task.
-		pns, took := r.take(ctx, rt, t, ts, inst)
+		pns, took, err := r.take(ctx, rt, t, ts, inst)
+		if err != nil {
+			r.after(ctx, r.retryAfter, t.ID, ts)
+			return
+		}
 		r.evictPool(ctx, rt)
 		if took {
 			ns = pns
@@ -899,10 +904,17 @@ func (r *Runner) reconcile(ctx context.Context, t task, ts *taskState) {
 		}
 		ts.ensuredGen, ts.ensuredAsleep, ts.startedAt, ts.services = t.Generation, ts.asleep, time.Now(), spec.Services
 	}
-	if t.Kind != runnerapi.KindBackend { // a shared backend has no public link
-		ts.host = t.PreviewHost
-		r.opt.Routes.Put(t.PreviewHost, proxy.Route{Address: rt.Address(ns, public.Name, public.Port), Key: t.key, Asleep: ts.asleep})
+	// A waking task (state still asleep) keeps answering the waking page
+	// until it is ready (contracts §3.4): forwarding to services that are
+	// still starting would show the proxy's error page, which does not reload.
+	route := func() {
+		if t.Kind != runnerapi.KindBackend { // a shared backend has no public link
+			ts.host = t.PreviewHost
+			r.opt.Routes.Put(t.PreviewHost, proxy.Route{Address: rt.Address(ns, public.Name, public.Port), Key: t.key,
+				Asleep: ts.asleep || ts.state == runnerapi.StateAsleep})
+		}
 	}
+	route()
 	if ts.asleep {
 		r.agentDown(t.ID)
 		if ts.state != runnerapi.StateAsleep || ts.detail != "" {
@@ -971,6 +983,7 @@ func (r *Runner) reconcile(ctx context.Context, t task, ts *taskState) {
 			return
 		}
 		ts.idleFrom = time.Now() // ready, or awake again
+		route()
 	}
 	r.checkDisk(ctx, rt, t, ts, ns)
 	r.refreshImage(ctx, rt, t, ts, st)

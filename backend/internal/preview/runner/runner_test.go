@@ -137,7 +137,15 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			f.byTask = map[string][]runnerapi.StateReport{}
 		}
 		f.byTask[r.PathValue("id")] = append(f.byTask[r.PathValue("id")], rep)
+		lost := rep.Namespace != "" && f.lostNamespace > 0
+		if lost {
+			f.lostNamespace--
+		}
 		f.mu.Unlock()
+		if lost {
+			http.Error(w, "answer lost", http.StatusInternalServerError)
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 	case strings.Replace(runnerapi.PathSecrets, "{id}", r.PathValue("id"), 1):
 		var req runnerapi.SecretsRequest

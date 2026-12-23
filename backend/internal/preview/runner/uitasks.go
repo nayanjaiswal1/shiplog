@@ -131,9 +131,19 @@ func (r *Runner) waitBackend(ctx context.Context, t task, ts *taskState) bool {
 	b, listed := r.latest[t.BackendID]
 	bs := r.states[t.BackendID]
 	ready := listed && bs != nil && bs.shown == runnerapi.StateReady
+	// Nothing else wakes an asleep backend for a UI task that has not
+	// started: its services, the only ones that would call the backend
+	// route, wait here.
+	wake := listed && bs != nil && bs.shown == runnerapi.StateAsleep
+	if wake {
+		bs.wakeReq = true
+	}
 	r.mu.Unlock()
 	if ready {
 		return true
+	}
+	if wake {
+		r.kick(ctx, t.BackendID)
 	}
 	what := "the shared backend"
 	if listed {

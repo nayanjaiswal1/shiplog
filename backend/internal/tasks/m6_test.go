@@ -38,6 +38,10 @@ func TestCodexKeys(t *testing.T) {
 	if p := keyValueProblem("claude", "sk-proj-"+strings.Repeat("x", 30)); p != "An Anthropic API key starts with sk-ant-." {
 		t.Errorf("claude prefix: %q", p)
 	}
+	// An Anthropic key pasted as OpenAI is refused before it is sent to OpenAI.
+	if p := keyValueProblem("codex", "sk-ant-api03-"+strings.Repeat("x", 30)); p != "This is an Anthropic key; choose Claude Code." {
+		t.Errorf("anthropic key as codex: %q", p)
+	}
 	e := setup(t)
 	k, err := e.s.CreateKey(e.ctx, e.owner, e.alice, KeyInput{Name: "openai", Provider: "codex", Workspace: true, Value: "sk-proj-" + strings.Repeat("y", 20)})
 	if err != nil || k.Provider != "codex" {

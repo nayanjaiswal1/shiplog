@@ -311,43 +311,43 @@ func (r *Runner) evictPool(ctx context.Context, rt runtime.Runtime) {
 // take gives a newly claimed agent task of a pool target a ready waiting
 // workspace of its project: preparing with the namespace is reported and
 // the namespace recorded before anything touches it. It returns the
-// namespace and true when taken.
-func (r *Runner) take(ctx context.Context, rt runtime.Runtime, t task, ts *taskState, inst string) (string, bool) {
-	if r.opt.PoolSize <= 0 || t.Kind != runnerapi.KindTask || t.Agent == nil || t.Fork || t.Namespace != "" ||
-		t.Ref != t.BaseBranch || ts.ensuredGen != 0 {
-		return "", false
-	}
-	if _, ok := r.ledger.get(t.ID, runnerapi.ResourceNamespace, runtime.Namespace(inst, t.ID)); ok {
-		return "", false // its own namespace may exist
-	}
-	r.mu.Lock()
-	var w *workspace
-	for _, c := range r.pool {
-		if c.ready && c.project == t.Project && c.repo == t.Repo && c.diskMiB == t.Settings.DiskMiB && (w == nil || c.made.Before(w.made)) {
-			w = c
-		}
-	}
-	if w != nil {
-		delete(r.pool, w.ns)
-		ts.ns = w.ns // held from here on: repair leaves it
-	}
-	r.mu.Unlock()
+// namespace and true when taken. An error means the report failed: the
+// API may have stored the namespace even so, so the workspace never goes
+// back to the pool; the caller retries and the same report is sent again
+// (the API accepts the same namespace again before starting).
+func (r *Runner) take(ctx context.Context, rt runtime.Runtime, t task, ts *taskState, inst string) (string, bool, error) {
+	w := ts.taking
 	if w == nil {
-		return "", false
-	}
-	giveBack := func() {
+		if r.opt.PoolSize <= 0 || t.Kind != runnerapi.KindTask || t.Agent == nil || t.Fork || t.Namespace != "" ||
+			t.Ref != t.BaseBranch || ts.ensuredGen != 0 {
+			return "", false, nil
+		}
+		if _, ok := r.ledger.get(t.ID, runnerapi.ResourceNamespace, runtime.Namespace(inst, t.ID)); ok {
+			return "", false, nil // its own namespace may exist
+		}
 		r.mu.Lock()
-		ts.ns = ""
-		r.pool[w.ns] = w
+		for _, c := range r.pool {
+			if c.ready && c.project == t.Project && c.repo == t.Repo && c.diskMiB == t.Settings.DiskMiB && (w == nil || c.made.Before(w.made)) {
+				w = c
+			}
+		}
+		if w != nil {
+			delete(r.pool, w.ns)
+			ts.ns, ts.pooled = w.ns, true // held from here on: repair leaves it
+		}
 		r.mu.Unlock()
+		if w == nil {
+			return "", false, nil
+		}
+		ts.taking = w
 	}
 	err := r.opt.API.Report(ctx, t.ID, runnerapi.StateReport{State: runnerapi.StatePreparing, Namespace: w.ns,
 		Events: []runnerapi.Event{{At: time.Now().UTC(), Level: "info", Message: "Took a waiting workspace at " + w.commit[:12]}}})
 	if err != nil {
-		giveBack()
 		r.log.Warn("pool: report the taken workspace", "task", t.ID, "error", err)
-		return "", false
+		return "", false, fmt.Errorf("report the taken workspace: %w", err)
 	}
+	ts.taking = nil
 	if err := r.record(t, runnerapi.ResourceNamespace, w.ns, false, runnerapi.ResourceCreated); err != nil {
 		// The API stored the namespace: the task keeps it either way, and
 		// the next Ensure records it again.
@@ -355,7 +355,7 @@ func (r *Runner) take(ctx context.Context, rt runtime.Runtime, t task, ts *taskS
 	}
 	ts.state, ts.detail = runnerapi.StatePreparing, ""
 	r.mu.Lock()
-	ts.shown, ts.pooled = runnerapi.StatePreparing, true
+	ts.shown = runnerapi.StatePreparing
 	delete(r.prepared, w.id)
 	r.mu.Unlock()
 	if err := r.cache.removeCode(w.id); err != nil {
@@ -363,7 +363,7 @@ func (r *Runner) take(ctx context.Context, rt runtime.Runtime, t task, ts *taskS
 	}
 	r.log.Info("pool: a task took a waiting workspace", "task", t.ID, "namespace", w.ns)
 	r.poolSoon(ctx) // its replacement
-	return w.ns, true
+	return w.ns, true, nil
 }
 
 // poolKeyOf is the route key of a waiting workspace's id. mu held.

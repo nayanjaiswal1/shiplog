@@ -141,8 +141,9 @@ func gitCalls(t *testing.T, dir string) []gitCall {
 
 // m6 is the fake API's milestone 6 part: the clone token endpoint.
 type m6 struct {
-	cloneNoApp bool
-	cloneReqs  []runnerapi.CloneTokenRequest
+	cloneNoApp    bool
+	lostNamespace int // reports with a namespace stored, then answered 500
+	cloneReqs     []runnerapi.CloneTokenRequest
 }
 
 func (f *fakeAPI) serveM6(w http.ResponseWriter, r *http.Request) {
@@ -777,5 +778,108 @@ func TestImageRefresh(t *testing.T) {
 	}
 	if m, ok := readMeta(path); !ok || time.Since(m.BuiltAt) > time.Minute {
 		t.Fatalf("meta %+v", m)
+	}
+}
+
+// A waking task keeps serving the waking page until its services are
+// ready: the route goes back to forwarding only with the ready report.
+func TestWakingRouteWaitsForReady(t *testing.T) {
+	r, api, rt, ctx := readyTask(t)
+	idleFor(t, r, ctx, time.Hour)
+	if api.last().State != runnerapi.StateAsleep {
+		t.Fatal("not asleep")
+	}
+	var n int
+	rt.mu.Lock()
+	rt.ready, n = false, rt.statuses
+	rt.mu.Unlock()
+	r.listenWake(ctx)
+	r.wakeHost(host)
+	// The pass has scaled up, put the route and read a not-ready status.
+	eventually(t, "a status read after the wake", func() bool {
+		rt.mu.Lock()
+		defer rt.mu.Unlock()
+		return rt.statuses > n && !rt.last[runtime.Namespace(inst, taskID)].Asleep
+	})
+	if rep := api.last(); rep.State != runnerapi.StateAsleep || rep.Detail != runnerapi.WakingDetail {
+		t.Fatalf("not waking: %+v", rep)
+	}
+	if route, ok := r.opt.Routes.Lookup(host); !ok || !route.Asleep {
+		t.Fatalf("a waking route forwards before ready: %+v", route)
+	}
+	rt.mu.Lock()
+	rt.ready = true
+	rt.mu.Unlock()
+	r.kick(ctx, taskID)
+	eventually(t, "awake", func() bool { return api.last().State == runnerapi.StateReady })
+	idle(t, r)
+	if route, _ := r.opt.Routes.Lookup(host); route.Asleep {
+		t.Fatal("route still asleep after ready")
+	}
+}
+
+// A UI-only task whose shared backend is asleep wakes it, rather than
+// waiting for a backend-route request its unstarted services never make.
+func TestUITaskWakesAsleepBackend(t *testing.T) {
+	r, api, rt, _, _ := dataRunner(t, uiConfig)
+	ctx := testCtx(t)
+	rt.mu.Lock()
+	rt.ready = true
+	rt.mu.Unlock()
+	b := pollTask(runnerapi.StateQueued, runnerapi.DesiredRunning, 2, hash(goodYAML))
+	b.ID, b.Kind, b.Number, b.PreviewHost = taskB, runnerapi.KindBackend, 2, "2-web-backendxx"
+	r.handle(ctx, runnerapi.PollResponse{Instance: inst, Tasks: []runnerapi.Task{b}})
+	waitState(t, api, taskB, runnerapi.StateReady)
+	idle(t, r)
+	r.mu.Lock()
+	r.states[taskB].idleFrom = time.Now().Add(-time.Hour)
+	r.mu.Unlock()
+	r.kick(ctx, taskB)
+	waitState(t, api, taskB, runnerapi.StateAsleep)
+	idle(t, r)
+
+	ui := pollTask(runnerapi.StateQueued, runnerapi.DesiredRunning, 2, hash(goodYAML))
+	ui.Settings.Type, ui.BackendID = runnerapi.TypeUI, taskB
+	b.State = runnerapi.StateAsleep
+	r.handle(ctx, runnerapi.PollResponse{Instance: inst, Tasks: []runnerapi.Task{ui, b}})
+	waitState(t, api, taskB, runnerapi.StateReady)
+	waitState(t, api, taskID, runnerapi.StateReady)
+}
+
+// A taken workspace whose report was stored but whose answer was lost is
+// never given back to the pool: the same report is retried and the task
+// goes on in that namespace, never in its own.
+func TestPoolTakeReportLost(t *testing.T) {
+	r, api, rt, ctx, tg := poolRunner(t)
+	feedPool(t, r, ctx, []runnerapi.PoolTarget{tg})
+	ws := waitPool(t, r, ctx, 1, true)[0]
+	api.mu.Lock()
+	api.lostNamespace = 1
+	api.mu.Unlock()
+	feedPool(t, r, ctx, []runnerapi.PoolTarget{tg}, agentPoolTask(taskID))
+	waitState(t, api, taskID, runnerapi.StateReady)
+	api.mu.Lock()
+	var took []string
+	for _, rep := range api.byTask[taskID] {
+		if rep.Namespace != "" {
+			took = append(took, rep.Namespace)
+		}
+	}
+	api.mu.Unlock()
+	if len(took) != 2 || took[0] != ws.ns || took[1] != ws.ns {
+		t.Fatalf("namespace reports %v, want %s twice", took, ws.ns)
+	}
+	rt.mu.Lock()
+	_, own := rt.last[runtime.Namespace(inst, taskID)]
+	spec := rt.last[ws.ns]
+	rt.mu.Unlock()
+	if own || spec.TaskID != taskID {
+		t.Fatalf("own namespace made %v; workspace spec %+v", own, spec)
+	}
+	r.mu.Lock()
+	_, back := r.pool[ws.ns]
+	r.mu.Unlock()
+	if back {
+		t.Fatal("the taken workspace went back to the pool")
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -188,7 +189,7 @@ func TestJSONUsage(t *testing.T) {
 	u := newUsageReader(false)
 	u.write([]byte(`{"id":"m","usage":{"input_tokens":4,`))
 	u.write([]byte(`"cache_read_input_tokens":6,"output_tokens":9}}`))
-	if got := u.tokens(); got != (tokens{input: 10, output: 9}) {
+	if got, _ := u.tokens(); got != (tokens{input: 10, output: 9}) {
 		t.Fatalf("%+v", got)
 	}
 	// Lines split across reads.
@@ -196,7 +197,7 @@ func TestJSONUsage(t *testing.T) {
 	for i := 0; i < len(sse); i += 7 {
 		s.write([]byte(sse[i:min(i+7, len(sse))]))
 	}
-	if got := s.tokens(); got != (tokens{input: 18, output: 20}) {
+	if got, _ := s.tokens(); got != (tokens{input: 18, output: 20}) {
 		t.Fatalf("%+v", got)
 	}
 }
@@ -424,7 +425,112 @@ func TestResponsesJSONUsage(t *testing.T) {
 	u := newUsageReader(false)
 	u.write([]byte(`{"id":"resp_1","object":"response","usage":{"input_tokens":50,"input_tokens_details":{"cached_tokens":40},`))
 	u.write([]byte(`"output_tokens":7,"total_tokens":57}}`))
-	if got := u.tokens(); got != (tokens{input: 50, output: 7}) {
+	if got, _ := u.tokens(); got != (tokens{input: 50, output: 7}) {
 		t.Fatalf("%+v", got)
+	}
+}
+
+// TestResponsesEndsAreCounted: response.incomplete and response.failed are
+// billed like response.completed, so a stream cut short by
+// max_output_tokens still closes the key's task limit.
+func TestResponsesEndsAreCounted(t *testing.T) {
+	for _, typ := range []string{"response.incomplete", "response.failed"} {
+		t.Run(typ, func(t *testing.T) {
+			us := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "event: "+typ+"\n"+
+					`data: {"type":"`+typ+`","response":{"status":"incomplete","usage":{"input_tokens":400000,"output_tokens":16}}}`+"\n\n")
+			}))
+			t.Cleanup(us.Close)
+			rep := &reports{}
+			g := New(rep.report, nil)
+			gs := httptest.NewServer(g)
+			t.Cleanup(gs.Close)
+			pass := g.Issue("task1", 3, Key{ID: "key2", Value: openAIKey, Task: "task1", Limits: runnerapi.AgentLimits{TaskTokens: 1000}}, codexUpstream(us.URL))
+			send := func() int {
+				req, _ := http.NewRequest(http.MethodPost, gs.URL+"/v1/responses", strings.NewReader(`{"model":"gpt-5-codex","stream":true}`))
+				req.Header.Set("Authorization", "Bearer "+pass)
+				res, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, _ = io.Copy(io.Discard, res.Body)
+				res.Body.Close()
+				return res.StatusCode
+			}
+			if code := send(); code != 200 {
+				t.Fatalf("first: %d", code)
+			}
+			if code := send(); code != 429 {
+				t.Fatalf("after %s: %d, want 429", typ, code)
+			}
+			g.Flush(context.Background(), "task1")
+			if items := rep.all("task1"); len(items) != 1 || items[0].InputTokens != 400000 || items[0].OutputTokens != 16 {
+				t.Fatalf("usage %+v", items)
+			}
+		})
+	}
+}
+
+// TestOversizedLineUsage: a response.completed line past maxSSELine is read
+// from its tail, in small writes as a network would deliver it.
+func TestOversizedLineUsage(t *testing.T) {
+	line := `data: {"type":"response.completed","response":{"instructions":"` + strings.Repeat(`x \"usage\":{\"input_tokens\":1} `, maxSSELine/20) +
+		`","usage":{"input_tokens":900000,"output_tokens":5},"metadata":{}}}` + "\n\n"
+	if len(line) <= maxSSELine {
+		t.Fatal("line not oversized")
+	}
+	u := newUsageReader(true)
+	for b := []byte(line); len(b) > 0; {
+		n := min(len(b), 32<<10)
+		u.write(b[:n])
+		b = b[n:]
+	}
+	if got, ok := u.tokens(); !ok || got != (tokens{input: 900000, output: 5}) {
+		t.Fatalf("%+v %v", got, ok)
+	}
+	j := newUsageReader(false)
+	j.write([]byte(`{"instructions":"` + strings.Repeat("y", maxUsageBuf) + `","usage":{"input_tokens":7,"output_tokens":2}}`))
+	if got, ok := j.tokens(); !ok || got != (tokens{input: 7, output: 2}) {
+		t.Fatalf("json %+v %v", got, ok)
+	}
+}
+
+// TestStreamWithoutUsageIsEstimated: a 2xx stream that ends without any
+// usage is estimated, not counted as nothing; a short JSON answer without
+// one (count_tokens) stays free.
+func TestStreamWithoutUsageIsEstimated(t *testing.T) {
+	var json atomic.Bool
+	us := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if json.Load() {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"input_tokens":12}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: ping\ndata: {\"type\":\"ping\"}\n\n")
+	}))
+	t.Cleanup(us.Close)
+	rep := &reports{}
+	g := New(rep.report, nil)
+	gs := httptest.NewServer(g)
+	t.Cleanup(gs.Close)
+	pass := g.Issue("task1", 7, Key{ID: "key1", Value: realKey, Task: "task1"}, upstreamOf(us.URL))
+	body := `{"model":"claude-sonnet-4-5","stream":true,"pad":"` + strings.Repeat("z", 3000) + `"}`
+	json.Store(true)
+	if code, _ := call(t, gs.URL, pass, "/v1/messages", body); code != 200 {
+		t.Fatal(code)
+	}
+	json.Store(false)
+	if code, _ := call(t, gs.URL, pass, "/v1/messages", body); code != 200 {
+		t.Fatal(code)
+	}
+	g.Flush(context.Background(), "task1")
+	var in, out int64
+	for _, it := range rep.all("task1") {
+		in, out = in+it.InputTokens, out+it.OutputTokens
+	}
+	if in < 1000 || out < 1 {
+		t.Fatalf("estimate too small: %d in, %d out", in, out)
 	}
 }

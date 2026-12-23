@@ -225,8 +225,16 @@ func keyValueProblem(provider, v string) string {
 			return "The key has characters a key cannot have."
 		}
 	}
-	if a, ok := agentInfo[provider]; ok && !strings.HasPrefix(v, a.prefix) {
+	a, ok := agentInfo[provider]
+	if ok && !strings.HasPrefix(v, a.prefix) {
 		return "An " + a.company + " API key starts with " + a.prefix + "."
+	}
+	// A longer prefix of another provider wins (sk-ant- is also sk-): the
+	// value is never sent to the wrong company to check.
+	for other, o := range agentInfo {
+		if ok && other != provider && len(o.prefix) > len(a.prefix) && strings.HasPrefix(v, o.prefix) {
+			return "This is an " + o.company + " key; choose " + o.label + "."
+		}
 	}
 	return ""
 }
@@ -305,6 +313,10 @@ func (s *Service) checkKey(ctx context.Context, provider, value string) error {
 	a, ok := s.agents[provider]
 	if !ok {
 		return fieldError("provider", "Unknown provider.")
+	}
+	// Checked here too, so no caller sends a malformed or wrong-company value.
+	if p := keyValueProblem(provider, value); p != "" {
+		return fieldError("value", p)
 	}
 	ctx, cancel := context.WithTimeout(ctx, keyCheckTimeout)
 	defer cancel()
@@ -487,9 +499,6 @@ func (s *Service) ReplaceKey(ctx context.Context, cur workspaces.Current, userID
 	k, err := s.manageKey(ctx, s.pool, cur, userID, id, false)
 	if err != nil {
 		return AgentKey{}, err
-	}
-	if p := keyValueProblem(k.provider, value); p != "" {
-		return AgentKey{}, fieldError("value", p)
 	}
 	if err := s.checkKey(ctx, k.provider, value); err != nil {
 		return AgentKey{}, err

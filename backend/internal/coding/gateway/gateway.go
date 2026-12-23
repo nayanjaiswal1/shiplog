@@ -28,11 +28,12 @@ import (
 
 // Bounds and timings.
 const (
-	MaxBody     = 32 << 20 // bytes of one request body
-	FlushEvery  = 10 * time.Second
-	passPrefix  = "slp_"
-	maxUsageBuf = 8 << 20 // bytes of a JSON answer read for its usage
-	maxSSELine  = 1 << 20 // longer server-sent lines are not parsed
+	MaxBody      = 32 << 20 // bytes of one request body
+	FlushEvery   = 10 * time.Second
+	passPrefix   = "slp_"
+	maxUsageBuf  = 8 << 20  // bytes of a JSON answer read for its usage
+	maxSSELine   = 1 << 20  // longer server-sent lines are not parsed whole
+	maxUsageTail = 64 << 10 // bytes kept from the end of a longer body or line
 )
 
 // Key is a model key with its limits, as the API answered for one task.
@@ -465,7 +466,15 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	g.count(p, k, req.Model, u.tokens())
+	t, ok := u.tokens()
+	// A 2xx stream, or a body too long to parse whole, is billed: without
+	// a usage it is estimated rather than counted as nothing. A short JSON
+	// answer without one (count_tokens) is free.
+	if !ok && res.StatusCode/100 == 2 && (u.sse || u.over) {
+		t = estimate(len(body), u.n)
+		g.log.Warn("gateway: answer without usage, estimated", "task", p.task, "input", t.input, "output", t.output)
+	}
+	g.count(p, k, req.Model, t)
 }
 
 // tokens of one answer: input includes cache reads and writes.
@@ -481,47 +490,80 @@ type apiUsage struct {
 // usageReader reads the usage from an answer as it streams past: from a
 // JSON body's "usage" (Anthropic Messages and OpenAI Responses), or from
 // the stream events message_start (message.usage) and message_delta (usage,
-// cumulative) of Anthropic, and response.completed (response.usage) of
-// OpenAI. OpenAI's input_tokens already includes its cached tokens, which
-// come in fields not read here, so they are counted once.
+// cumulative) of Anthropic, and every response.* event with response.usage
+// of OpenAI (completed, incomplete and failed are all billed). OpenAI's
+// input_tokens already includes its cached tokens, which come in fields not
+// read here, so they are counted once. A body or line past its bound is not
+// parsed whole: its last "usage" object is read from a bounded tail, since
+// both providers put the usage at the end.
 type usageReader struct {
-	sse  bool
-	buf  []byte // JSON body, or the current partial SSE line
-	over bool   // buf passed its bound
-	u    apiUsage
+	sse   bool
+	buf   []byte // JSON body, or the current SSE line, up to its bound
+	over  bool   // buf passed its bound; tail holds its end
+	tail  []byte
+	found bool  // a usage was read
+	n     int64 // bytes of the answer
+	u     apiUsage
 }
 
 func newUsageReader(sse bool) *usageReader { return &usageReader{sse: sse} }
 
 func (r *usageReader) write(b []byte) {
+	r.n += int64(len(b))
 	if !r.sse {
-		if len(r.buf)+len(b) > maxUsageBuf {
-			r.over = true
-			return
-		}
-		r.buf = append(r.buf, b...)
+		r.add(b, maxUsageBuf)
 		return
 	}
 	for len(b) > 0 {
 		i := bytes.IndexByte(b, '\n')
 		if i < 0 {
-			r.appendLine(b)
+			r.add(b, maxSSELine)
 			return
 		}
-		r.appendLine(b[:i])
-		if !r.over {
+		r.add(b[:i], maxSSELine)
+		if r.over {
+			r.lastUsage()
+		} else {
 			r.line(r.buf)
 		}
-		r.buf, r.over, b = r.buf[:0], false, b[i+1:]
+		r.buf, r.over, r.tail, b = r.buf[:0], false, r.tail[:0], b[i+1:]
 	}
 }
 
-func (r *usageReader) appendLine(b []byte) {
-	if r.over || len(r.buf)+len(b) > maxSSELine {
-		r.over = true
+// add appends b to buf while it fits in limit, and to the tail after.
+func (r *usageReader) add(b []byte, limit int) {
+	if !r.over && len(r.buf)+len(b) <= limit {
+		r.buf = append(r.buf, b...)
 		return
 	}
-	r.buf = append(r.buf, b...)
+	if !r.over {
+		r.over = true
+		r.keepTail(r.buf)
+		r.buf = r.buf[:0]
+	}
+	r.keepTail(b)
+}
+
+func (r *usageReader) keepTail(b []byte) {
+	r.tail = append(r.tail, b...)
+	if len(r.tail) > 2*maxUsageTail {
+		r.tail = append(r.tail[:0], r.tail[len(r.tail)-maxUsageTail:]...)
+	}
+}
+
+// lastUsage merges the last "usage" object found in the tail. A usage
+// written inside a string is escaped (\"usage\":), so it does not match.
+func (r *usageReader) lastUsage() {
+	b := r.tail[max(len(r.tail)-maxUsageTail, 0):]
+	key := []byte(`"usage":`)
+	for i := bytes.LastIndex(b, key); i >= 0; i = bytes.LastIndex(b, key) {
+		var u *apiUsage
+		if json.NewDecoder(bytes.NewReader(b[i+len(key):])).Decode(&u) == nil && u != nil {
+			r.merge(*u)
+			return
+		}
+		b = b[:i]
+	}
 }
 
 func (r *usageReader) line(l []byte) {
@@ -547,28 +589,44 @@ func (r *usageReader) line(l []byte) {
 		r.merge(*ev.Message.Usage)
 	case ev.Type == "message_delta" && ev.Usage != nil:
 		r.merge(*ev.Usage)
-	case ev.Type == "response.completed" && ev.Response != nil && ev.Response.Usage != nil:
+	case strings.HasPrefix(ev.Type, "response.") && ev.Response != nil && ev.Response.Usage != nil:
 		r.merge(*ev.Response.Usage)
 	}
 }
 
 // merge keeps the largest of each count: message_delta repeats or grows
-// what message_start said; response.completed comes once.
+// what message_start said; a response's usage comes once.
 func (r *usageReader) merge(u apiUsage) {
+	r.found = true
 	r.u.InputTokens = max(r.u.InputTokens, u.InputTokens)
 	r.u.OutputTokens = max(r.u.OutputTokens, u.OutputTokens)
 	r.u.CacheCreation = max(r.u.CacheCreation, u.CacheCreation)
 	r.u.CacheRead = max(r.u.CacheRead, u.CacheRead)
 }
 
-func (r *usageReader) tokens() tokens {
-	if !r.sse && !r.over {
-		var body struct {
-			Usage *apiUsage `json:"usage"`
-		}
-		if json.Unmarshal(r.buf, &body) == nil && body.Usage != nil {
-			r.u = *body.Usage
+// tokens returns the usage read; ok is false when none was found.
+func (r *usageReader) tokens() (t tokens, ok bool) {
+	if !r.sse {
+		if r.over {
+			r.lastUsage()
+		} else {
+			var body struct {
+				Usage *apiUsage `json:"usage"`
+			}
+			if json.Unmarshal(r.buf, &body) == nil && body.Usage != nil {
+				r.merge(*body.Usage)
+			}
 		}
 	}
-	return tokens{input: max(r.u.InputTokens+r.u.CacheCreation+r.u.CacheRead, 0), output: max(r.u.OutputTokens, 0)}
+	return tokens{input: max(r.u.InputTokens+r.u.CacheCreation+r.u.CacheRead, 0), output: max(r.u.OutputTokens, 0)}, r.found
+}
+
+// estimate stands in for a billed answer whose usage could not be read (a
+// stream cut before its last event, or a body whose usage was not found),
+// so the key's limits stay closed.
+// ponytail: about 3 bytes a token for the request and the answer; this
+// over-counts JSON framing and base64 images, and is used only when the
+// provider's own count is missing. Read a usage endpoint if it matters.
+func estimate(request int, answer int64) tokens {
+	return tokens{input: int64(request)/3 + 1, output: answer/3 + 1}
 }

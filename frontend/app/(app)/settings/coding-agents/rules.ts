@@ -8,10 +8,14 @@ import { SLUG_PATTERN } from "@/lib/validation";
 export const MODEL_PATTERN = /^[A-Za-z0-9._[\]-]{1,100}$/;
 /** coding.MaxPrompt: bytes of one message. */
 export const MAX_PROMPT_BYTES = 32 << 10;
-/** Printable ASCII without spaces, 20..300 bytes, starting with the provider's prefix (sk-ant- for Claude, sk- for Codex). */
+/** Printable ASCII without spaces, 20..300 bytes, starting with the provider's prefix (sk-ant- for Claude, sk- but not sk-ant- for Codex). */
 export const KEY_RULES: Record<AgentProvider, { pattern: RegExp; prefix: string; message: string }> = {
   claude: { pattern: /^sk-ant-[\x21-\x7e]{13,293}$/, prefix: "sk-ant-", message: "Paste the whole key. Anthropic keys start with sk-ant- and have no spaces." },
-  codex: { pattern: /^sk-[\x21-\x7e]{17,297}$/, prefix: "sk-", message: "Paste the whole key. An OpenAI API key starts with sk- and has no spaces." },
+  codex: {
+    pattern: /^sk-(?!ant-)[\x21-\x7e]{17,297}$/,
+    prefix: "sk-",
+    message: "Paste the whole key. An OpenAI API key starts with sk- and has no spaces. An sk-ant- key is Anthropic's: choose Claude Code.",
+  },
 };
 export const MAX_TOKENS = 1e12;
 export const MAX_RPM = 10000;
