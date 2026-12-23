@@ -113,7 +113,8 @@ type AgentKey struct {
 // AgentKeyUsage is one row of a key's usage.
 type AgentKeyUsage struct {
 	Day          string     `json:"day"`
-	Task         *UsageTask `json:"task"`
+	Kind         string     `json:"kind"` // task | draft (a config draft, milestone 7)
+	Task         *UsageTask `json:"task"` // nil for a draft or a task the caller may not see
 	User         *UserRef   `json:"user"`
 	Model        string     `json:"model"`
 	Requests     int64      `json:"requests"`
@@ -572,10 +573,10 @@ func (s *Service) KeyUsage(ctx context.Context, cur workspaces.Current, userID, 
 	p.Limit = min(p.Limit, PageSize)
 	page, err := pagination.Query(ctx, s.pool, p, pagination.Keyset[AgentKeyUsage]{
 		Select: `SELECT au.id::text, to_char(au.day, 'YYYY-MM-DD'), au.day::timestamp AT TIME ZONE 'UTC',
-		                t.id::text, t.number, t.title, (` + visibleTask + `),
+		                t.id::text, t.number, t.title, COALESCE(` + visibleTask + `, false),
 		                u.login, au.model, au.requests, au.input_tokens, au.output_tokens
 		         FROM agent_usage au
-		         JOIN tasks t ON t.id = au.task_id
+		         LEFT JOIN tasks t ON t.id = au.task_id
 		         LEFT JOIN projects p ON p.id = t.project_id
 		         LEFT JOIN users u ON u.id = au.user_id
 		         WHERE au.key_id = $4`,
@@ -583,15 +584,21 @@ func (s *Service) KeyUsage(ctx context.Context, cur workspaces.Current, userID, 
 		TimeCol: "(au.day::timestamp AT TIME ZONE 'UTC')", IDCol: "au.id", IDCast: "bigint",
 		Scan: func(r pgx.Rows) (AgentKeyUsage, error) {
 			var u AgentKeyUsage
-			var t UsageTask
+			var taskID, title *string
+			var number *int64
 			var visible bool
 			var login *string
-			if err := r.Scan(&u.id, &u.Day, &u.at, &t.ID, &t.Number, &t.Title, &visible,
+			if err := r.Scan(&u.id, &u.Day, &u.at, &taskID, &number, &title, &visible,
 				&login, &u.Model, &u.Requests, &u.InputTokens, &u.OutputTokens); err != nil {
 				return u, err
 			}
-			if visible {
-				u.Task = &t
+			// task_id NULL is a config draft (017_tasks_m7.sql).
+			u.Kind = "draft"
+			if taskID != nil {
+				u.Kind = "task"
+				if visible {
+					u.Task = &UsageTask{ID: *taskID, Number: *number, Title: *title}
+				}
 			}
 			if login != nil {
 				u.User = &UserRef{Login: *login}

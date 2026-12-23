@@ -50,6 +50,19 @@ Status: draft. This is the format milestone 1 will build. It lives in the projec
 
 `${random.*}` means a project does not need development secrets typed in by hand.
 
+## Draft it for me
+
+On the project's Preview page, **Draft it for me** writes a first `.shiplog/preview.yml` with one of your model keys (`POST /api/projects/{slug}/preview-config/draft`). Nothing from the repo runs:
+
+1. shiplog reads the repo through GitHub at the branch's head: the list of paths (the first 2000) and, at most two folders deep, these files: `README*`, `package.json`, `go.mod`, `Makefile`, `Procfile`, `Dockerfile*`, compose files, `.env.example`, `.env.sample`, `pyproject.toml`, `requirements*.txt`, `Gemfile`, `Cargo.toml`, `pom.xml`, `build.gradle*`, `.air.toml`, `vite.config.*`, `next.config.*`, `manage.py`, `prisma/schema.prisma`, and an existing `.shiplog/preview.yml`. Each at most 16 KiB, 96 KiB in all. Never `.env` or any other file.
+2. It sends them with this page's format, condensed (`backend/internal/tasks/draft_prompt.md`; change both together), to the key's model: the key's first allowed model, else `claude-opus-5-5` for a Claude key. A Codex key without a model list needs a model named.
+3. The answer is checked like a committed file. When the check fails, the model gets one more try with the errors; a second failure stores nothing.
+4. The draft is kept per project and repo (a new one replaces it). The page shows what will run, the YAML, **Copy**, and **Create the file on GitHub**. Nothing runs until the file is in the repo and an admin approves it.
+
+Each model call counts on the key's day limit and shows as "Config draft" in the key's Usage. A person can draft 10 times an hour. The draft names secrets as `${secrets.*}` and never fills in values; development secrets use `${random.*}`.
+
+The parser refuses `checks`, `services.<name>.image`, `data.postgres.settings` and `data.redis.prefix_env` for now ("not supported yet"), and `types.ui` takes folders or files, not globs; the examples below show the planned format, so drafts leave those out.
+
 ## Example: MindForge
 
 Written from the MindForge repo and its existing `dv` preview setup. **It has not been run.**

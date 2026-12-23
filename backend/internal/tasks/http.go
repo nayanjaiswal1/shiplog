@@ -20,6 +20,7 @@ import (
 
 	"github.com/nayanjaiswal1/kit/auth"
 	"github.com/nayanjaiswal1/kit/httputil"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/coding"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/github"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/gitprovider"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/manifest"
@@ -60,7 +61,7 @@ var errSpecs = map[error]httputil.ErrSpec{
 	errNotAsleep: {Status: http.StatusConflict, Code: "not_asleep", Message: "This preview is not asleep."},
 }
 
-var writeErr = httputil.DomainErrorWriter(errSpecs, "Something went wrong. Try again.", writeAPIError, writeSettingsError)
+var writeErr = httputil.DomainErrorWriter(errSpecs, "Something went wrong. Try again.", writeAPIError, writeSettingsError, writeDraftError)
 
 // writeSettingsError answers a setting plan.Merge or plan.ParseLayer
 // refused with 422 and the setting's path as the field.
@@ -136,7 +137,7 @@ func (s *Service) Routes(r chi.Router) {
 	})
 }
 
-// ProjectRoutes mounts the preview-config approval and the project secrets
+// ProjectRoutes mounts the preview-config approval and draft and the project secrets
 // inside /projects, next to the project routes, under the same middleware
 // as Routes.
 func (s *Service) ProjectRoutes(r chi.Router) {
@@ -147,6 +148,81 @@ func (s *Service) ProjectRoutes(r chi.Router) {
 	r.Get("/{slug}/pr-previews", s.handleGetPRPreviews)
 	r.Put("/{slug}/pr-previews", s.handlePutPRPreviews)
 	r.Get("/{slug}/preview-cache", s.handlePreviewCache)
+	r.Post("/{slug}/preview-config/draft", s.handleDraftConfig)
+	r.Get("/{slug}/preview-config/draft", s.handleGetDraftConfig)
+}
+
+// writeDraftError is the writeErr hook for draftError (contracts m7 §3.3):
+// {"error": sentence, "code": code}, and "detail" for draft_invalid.
+func writeDraftError(w http.ResponseWriter, err error) bool {
+	var e draftError
+	if !errors.As(err, &e) {
+		return false
+	}
+	body := map[string]any{"error": e.msg, "code": e.code}
+	if e.detail != "" {
+		body["detail"] = e.detail
+	}
+	writeBare(w, e.status, body)
+	return true
+}
+
+func (s *Service) handleDraftConfig(w http.ResponseWriter, r *http.Request) {
+	slug := chi.URLParam(r, "slug")
+	if !manifest.ValidSlug(slug) {
+		httputil.WriteError(w, http.StatusNotFound, "Not found.")
+		return
+	}
+	var req DraftRequest
+	if !httputil.DecodeJSON(w, r, &req) {
+		return
+	}
+	req.Repo, req.Ref, req.Model = strings.TrimSpace(req.Repo), strings.TrimSpace(req.Ref), strings.TrimSpace(req.Model)
+	fields := map[string]string{}
+	if !manifest.ValidRepo(req.Repo) {
+		fields["repo"] = "Choose a repo as owner/name."
+	}
+	if req.Ref != "" && !ValidRef(req.Ref) {
+		fields["ref"] = "Enter a branch or tag."
+	}
+	if !users.ValidUUID(req.KeyID) {
+		fields["key_id"] = "Choose a key."
+	}
+	if req.Model != "" && !coding.ValidModel(req.Model) {
+		fields["model"] = "Use the model's API name."
+	}
+	if len(fields) > 0 {
+		httputil.WriteFieldErrors(w, http.StatusUnprocessableEntity, fields)
+		return
+	}
+	cur := workspaces.FromContext(r.Context())
+	s.ws.RefreshAccess(r.Context(), cur.ID, uid(r))
+	d, err := s.DraftConfig(r.Context(), cur, uid(r), slug, req)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	httputil.WriteJSON(w, http.StatusOK, d)
+}
+
+func (s *Service) handleGetDraftConfig(w http.ResponseWriter, r *http.Request) {
+	slug, repo := chi.URLParam(r, "slug"), r.URL.Query().Get("repo")
+	if !manifest.ValidSlug(slug) {
+		httputil.WriteError(w, http.StatusNotFound, "Not found.")
+		return
+	}
+	if !manifest.ValidRepo(repo) {
+		httputil.WriteFieldErrors(w, http.StatusUnprocessableEntity, map[string]string{"repo": "Choose a repo as owner/name."})
+		return
+	}
+	cur := workspaces.FromContext(r.Context())
+	s.ws.RefreshAccess(r.Context(), cur.ID, uid(r))
+	d, err := s.GetDraft(r.Context(), cur, uid(r), slug, repo)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	httputil.WriteJSON(w, http.StatusOK, d)
 }
 
 func uid(r *http.Request) string { id, _ := auth.UserID(r.Context()); return id }
