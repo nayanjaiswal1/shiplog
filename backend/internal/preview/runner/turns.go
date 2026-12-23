@@ -87,14 +87,16 @@ type turn struct {
 
 // agentState is what the runner keeps about a task's agent, under mu.
 type agentState struct {
-	ready   bool   // the agent service runs and the task is starting or ready
-	note    string // the appended system prompt
-	key     *gateway.Key
-	session string         // last session this runner reported
-	ended   map[int64]bool // messages this runner finished (the poll lags)
-	retryAt time.Time      // after a passing error, no turn before this
-	run     *turn
-	pushing bool // a push commits and bundles the work: no turn starts
+	ready bool   // the agent service runs and the task is starting or ready
+	note  string // the appended system prompt
+	key   *gateway.Key
+	// session is the last session this runner reported, of provider: a
+	// switched agent starts a new one (milestone 6).
+	session, provider string
+	ended             map[int64]bool // messages this runner finished (the poll lags)
+	retryAt           time.Time      // after a passing error, no turn before this
+	run               *turn
+	pushing           bool // a push commits and bundles the work: no turn starts
 }
 
 func (r *Runner) agent(id string) *agentState {
@@ -112,10 +114,23 @@ func (r *Runner) agentService(t task) (runtime.Service, error) {
 	if ag == nil {
 		return runtime.Service{}, fmt.Errorf("this runner cannot run the coding agent %q", t.Agent.Provider)
 	}
+	return r.agentSvc(), nil
+}
+
+// agentSvc is the agent container of a task or a waiting workspace. Its
+// env holds every agent's gateway address (milestone 6), so switching
+// agent never restarts the pod; nothing else, so a waiting workspace holds
+// no secret.
+func (r *Runner) agentSvc() runtime.Service {
+	env := map[string]string{}
+	for _, ag := range r.opt.Agents {
+		up := ag.Upstream()
+		env[up.BaseURLEnv] = r.opt.GatewayBase + up.BaseURLPath
+	}
 	return runtime.Service{
 		Name: agentService, Image: r.opt.AgentImage, Run: "exec sleep infinity", Port: 0, PersistentHome: true, ReadySecs: agentReadySecs,
-		MemoryMiB: r.opt.AgentMemoryMiB, Env: map[string]string{ag.Upstream().BaseURLEnv: r.opt.GatewayBase},
-	}, nil
+		MemoryMiB: r.opt.AgentMemoryMiB, Env: env,
+	}
 }
 
 // agentNote is the system note of the task's turns.
@@ -398,10 +413,18 @@ func (r *Runner) runTurn(ctx, tctx context.Context, t task, ts *taskState, a *ag
 	r.mu.Lock()
 	tr.pass = pass
 	session, note := a.session, a.note
+	if a.provider != t.Agent.Provider {
+		session = ""
+	}
 	stopped := tr.why != stopNone
 	r.mu.Unlock()
 	if session == "" {
 		session = t.Agent.Session
+	}
+	if session == "" && m.Handover != "" {
+		// A new session after a switch: what happened so far, after the
+		// rules; a cut only loses the handover's tail.
+		note = coding.Cut(note+"\n\n"+m.Handover, coding.MaxField)
 	}
 	model := m.Model
 	if model == "" {
@@ -427,7 +450,8 @@ func (r *Runner) runTurn(ctx, tctx context.Context, t task, ts *taskState, a *ag
 	}
 	r.mu.Lock()
 	if rep.session != "" {
-		a.session = rep.session
+		a.session, a.provider = rep.session, t.Agent.Provider
+
 	}
 	r.mu.Unlock()
 	if why != stopGone {
@@ -484,7 +508,7 @@ func (r *Runner) exec(tctx context.Context, t task, rep *reporter, script, pass 
 	}
 	cmd = append(cmd, ex.Args...)
 	r.mu.Lock()
-	rt, inst := r.rt, r.instance
+	rt, ns := r.rt, r.nsOf(t)
 	r.mu.Unlock()
 	pr, pw := io.Pipe()
 	parsed := make(chan struct{})
@@ -507,7 +531,7 @@ func (r *Runner) exec(tctx context.Context, t task, rep *reporter, script, pass 
 			}
 		}
 	}()
-	rep.exit, rep.execErr = rt.Exec(tctx, runtime.Namespace(inst, t.ID), agentService, runtime.Exec{
+	rep.exit, rep.execErr = rt.Exec(tctx, ns, agentService, runtime.Exec{
 		Command: cmd, Stdin: strings.NewReader(pass + "\n" + ex.Stdin), Stdout: pw, Stderr: &rep.stderr,
 	})
 	pw.Close()
@@ -520,11 +544,11 @@ func (r *Runner) exec(tctx context.Context, t task, rep *reporter, script, pass 
 // pass fails it; kill before each turn if that shows up.
 func (r *Runner) kill(t task) {
 	r.mu.Lock()
-	rt, inst := r.rt, r.instance
+	rt, ns := r.rt, r.nsOf(t)
 	r.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), killTimeout)
 	defer cancel()
-	if _, err := rt.Exec(ctx, runtime.Namespace(inst, t.ID), agentService, runtime.Exec{
+	if _, err := rt.Exec(ctx, ns, agentService, runtime.Exec{
 		Command: []string{"sh", "-c", killScript}, Stdout: io.Discard, Stderr: io.Discard,
 	}); err != nil {
 		r.log.Warn("kill the turn's processes", "task", t.ID, "error", err)

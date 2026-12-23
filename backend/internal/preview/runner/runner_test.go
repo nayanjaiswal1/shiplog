@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -100,6 +101,7 @@ type fakeAPI struct {
 	agent                 // milestone 2 endpoints
 	m3                    // milestone 3 endpoints
 	m5                    // milestone 5 endpoints
+	m6                    // milestone 6 endpoints
 
 	secretCalls, codeGets int
 }
@@ -185,6 +187,8 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		pushPath(runnerapi.PathPush, r.PathValue("id"), pushIDOf(r)),
 		pushPath(runnerapi.PathPushToken, r.PathValue("id"), pushIDOf(r)):
 		f.serveM5(w, r)
+	case runnerapi.PathCloneToken:
+		f.serveM6(w, r)
 	default:
 		http.NotFound(w, r)
 	}
@@ -236,6 +240,7 @@ type fakeRuntime struct {
 	ensureErr error             // Ensure fails with it while set
 	addrs     map[string]string // Address of these services, by name (real listeners)
 	exec      func(ctx context.Context, ns, svc string, e runtime.Exec) (int, error)
+	onEnsure  func(runtime.Spec) // called in Ensure, before it applies
 }
 
 func (f *fakeRuntime) Ensure(_ context.Context, s runtime.Spec) error {
@@ -244,12 +249,28 @@ func (f *fakeRuntime) Ensure(_ context.Context, s runtime.Spec) error {
 	if f.ensureErr != nil {
 		return f.ensureErr
 	}
+	if (s.TaskID == "") == (s.Pool == "") {
+		return errors.New("fake runtime: exactly one of TaskID and Pool")
+	}
+	if f.onEnsure != nil {
+		f.onEnsure(s)
+	}
 	f.ensured = append(f.ensured, s)
 	f.exists[s.Namespace] = true
 	if f.last == nil {
 		f.last = map[string]runtime.Spec{}
 	}
 	f.last[s.Namespace] = s
+	// Like the real runtime: a pool namespace carries its project until a
+	// task takes it, then the task's label.
+	for i, x := range f.found {
+		if x.Namespace == s.Namespace && x.Pool != "" && s.TaskID != "" {
+			f.found[i] = runtime.Found{Namespace: s.Namespace, TaskID: s.TaskID}
+		}
+	}
+	if s.Pool != "" && !slices.ContainsFunc(f.found, func(x runtime.Found) bool { return x.Namespace == s.Namespace }) {
+		f.found = append(f.found, runtime.Found{Namespace: s.Namespace, Pool: s.Pool})
+	}
 	return nil
 }
 
@@ -259,8 +280,10 @@ func (f *fakeRuntime) Status(_ context.Context, ns string) (runtime.Status, erro
 	f.statuses++
 	st := runtime.Status{Exists: f.exists[ns], Ready: map[string]bool{"web": f.ready}, Problems: f.problems, Jobs: map[string]runtime.JobStatus{}}
 	for _, s := range f.last[ns].Services {
-		st.Ready[s.Name] = f.ready && !f.notReady[s.Name]
+		// Asleep scales every service but NoCode ones to zero.
+		st.Ready[s.Name] = f.ready && !f.notReady[s.Name] && (!f.last[ns].Asleep || s.NoCode)
 	}
+
 	for _, j := range f.last[ns].Jobs {
 		st.Jobs[j.Name] = f.jobs[j.Name]
 	}
@@ -271,7 +294,13 @@ func (f *fakeRuntime) Delete(_ context.Context, ns string) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.deletes = append(f.deletes, ns)
+	for i, x := range f.found {
+		if x.Namespace == ns {
+			f.found[i].Deleting = true
+		}
+	}
 	return len(f.deletes) >= f.goneAt, nil
+
 }
 
 func (f *fakeRuntime) List(context.Context, string) ([]runtime.Found, error) {
@@ -320,6 +349,7 @@ func setup(t *testing.T, code []byte) (*Runner, *fakeAPI, *fakeRuntime) {
 	mux.Handle("/api/runner/tasks/{id}/messages/{message}", api)
 	mux.Handle("/api/runner/tasks/{id}/pushes/{push}", api)
 	mux.Handle("/api/runner/tasks/{id}/pushes/{push}/token", api)
+	mux.Handle(runnerapi.PathCloneToken, api)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	rt := &fakeRuntime{exists: map[string]bool{}, goneAt: 1, jobs: map[string]runtime.JobStatus{}}

@@ -53,9 +53,11 @@ the default shiplog is told about). After a change, run
 (`https://{host}.preview.example.com`): the runner's proxy finds a preview by that label.
 
 Each open preview keeps its code archive (up to 500 MiB) in the runner's data volume, an
-`emptyDir` of 8 GiB in `runner.yaml`, and so does each prepared archive (the result of a
+`emptyDir` in `runner.yaml`, and so does each prepared archive (the result of a
+
 config's `prepare`, up to 2 GiB; one per project and base-branch state, shared by its
-previews, or one per preview on any other branch). The runner starts a download only while one
+previews, or one per preview on any other branch), and the bare repo cache (below) uses
+`SHIPLOG_REPO_CACHE_MIB` of it, so `runner.yaml` gives it 12 GiB. The runner starts a download only while one
 more archive fits in `SHIPLOG_CODE_CACHE_MIB`; a preview waits in "preparing" otherwise. For
 many previews of large repos, raise `SHIPLOG_CODE_CACHE_MIB` and the volume's `sizeLimit` above
 it together, or the kubelet evicts the runner when the volume fills. Shared prepared archives
@@ -161,6 +163,35 @@ The project's GitHub App needs **Contents: write** and **Pull requests: write** 
 `.github/workflows/` from an App without **Workflows: write**; such a push fails with the file
 names. A fork PR's preview never gets project secrets.
 
+### Fast start and sleep
+
+A preview with no page load for its idle time (the task's `idle_minutes` setting, default 30)
+goes to sleep: its code services are scaled to zero, while its data containers, code volume and
+agent work stay. It never sleeps while a message, a push or a Job runs. Opening the link shows
+a "Waking up" page that reloads by itself; a queued message, a push or a request through a UI
+task's backend route wakes it too. Live-reload connections (WebSockets, event streams, Vite's
+ping) neither count as a visit nor wake it, so a forgotten tab does not keep it up.
+
+The runner keeps a bare clone of each repo it serves under `<SHIPLOG_DATA_DIR>/repos` and
+fetches only new objects for each preview, with a read-only token shiplog hands out for one
+fetch (it reaches `git` only through the environment). Fork PRs never use it; without the
+GitHub App, or when a fetch fails, the code comes from GitHub's archive as before and the
+preview's timeline says why.
+
+For projects with agent tasks in the last day the runner keeps waiting workspaces: a namespace
+with the base branch's code (and its project image) unpacked and the agent container started,
+holding no secret, key or data. A new agent task on the base branch takes one and starts in
+seconds. They are the first thing deleted when memory is short, and one the runner does not
+hold (after a restart) is deleted at once. Project images older than `SHIPLOG_IMAGE_MAX_AGE`
+are rebuilt in the background; the old one stays in use until the new one passes its checks.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `SHIPLOG_REPO_CACHE_MIB` | 4096 | the bare repo cache's size, at least 256; least recently used repos go first. It shares the data volume with `SHIPLOG_CODE_CACHE_MIB`: keep the two below its `sizeLimit` |
+| `SHIPLOG_POOL_SIZE` | 1 | waiting workspaces per project, 0 (off) to 3 |
+| `SHIPLOG_POOL_MAX` | 4 | waiting workspaces in all, 0 to 20; each counts `SHIPLOG_AGENT_MEMORY_MIB` against `SHIPLOG_MAX_MEMORY_MIB` |
+| `SHIPLOG_IMAGE_MAX_AGE` | `168h` | a project image older than this is rebuilt, at least `1h` |
+
 ## 3. Install
 
 ```sh
@@ -259,5 +290,6 @@ kubectl delete -k deploy/runner
 kubectl delete -f deploy/runner/ingress.example.yaml
 ```
 
-The runner never deletes a namespace it does not know about. Leftovers, if any, are listed by
+The runner never deletes a namespace it does not know about, except a waiting workspace (which
+holds no data). Leftovers, if any, are listed by
 `kubectl get ns -l app.kubernetes.io/managed-by=shiplog-runner`.

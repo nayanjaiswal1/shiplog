@@ -6,6 +6,7 @@ package runner
 import (
 	"cmp"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -94,7 +95,19 @@ type Options struct {
 	AgentImage     string
 	AgentMemoryMiB int
 	TurnTimeout    time.Duration // 0 = DefaultTurnTimeout
+	// Milestone 6. RepoCacheMiB bounds the bare repo cache under
+	// DataDir/repos; 0 turns it off (code comes from PathCode only).
+	RepoCacheMiB int
+	// ImageMaxAge: a shared project image older than this is rebuilt in
+	// the background; 0 = DefaultImageMaxAge.
+	ImageMaxAge time.Duration
+	// PoolSize waiting workspaces per pool target (0 turns the pool off),
+	// at most PoolMax in all.
+	PoolSize, PoolMax int
 }
+
+// DefaultImageMaxAge is SHIPLOG_IMAGE_MAX_AGE's default.
+const DefaultImageMaxAge = 168 * time.Hour
 
 // task is a validated poll entry.
 type task struct {
@@ -137,7 +150,22 @@ type taskState struct {
 	ports  map[string]int // a shared backend's services it serves, by name
 	paused bool           // growing: the backend route answers 503
 	grew   bool           // PathGrow was sent
+
+	// Milestone 6. ns, wakeReq and pooled are under Runner.mu; the rest is
+	// the worker's.
+	ns            string    // namespace of a taken waiting workspace, until the poll carries it
+	pooled        bool      // the task took a waiting workspace
+	wakeReq       bool      // a visit or the backend route asked to wake it
+	asleep        bool      // its code services are (to be) scaled to zero
+	ensuredAsleep bool      // what the last full Ensure applied
+	sleepWhy      string    // the timeline line of the sleep
+	idleFrom      time.Time // the idle clock starts here (ready, woken)
+	begunAt       time.Time // this runner started it (the ready event's time)
+	refresh       *refresh  // the project image's refresh Job, nil when none
 }
+
+// live reports a state whose preview runs or sleeps.
+func live(state string) bool { return state == runnerapi.StateReady || state == runnerapi.StateAsleep }
 
 // hide makes reports show value as "[secret name]", also where it appears
 // JSON-escaped (a tool's raw input, a re-encoded block), with and without
@@ -236,6 +264,17 @@ type Runner struct {
 	agents    map[string]*agentState
 	gwKeys    map[string]bool       // key ids given to the gateway
 	bundles   map[string]*bundleRef // task id → its push's bundle
+
+	// Milestone 6, under mu.
+	repos      *repoCache            // nil when off
+	refreshing map[string]string     // prepare key → the task whose Job rebuilds its image
+	refreshBad map[string]time.Time  // prepare key → last failed refresh
+	pool       map[string]*workspace // waiting workspaces by namespace
+	targets    []runnerapi.PoolTarget
+	heads      map[string]head // base branch heads by target
+	poolKey    []byte          // derives the pool code routes' secrets
+	poolBusy   bool            // a pool pass runs
+	runCtx     context.Context // what wakes kick tasks with; set by listenWake
 }
 
 // New prepares a runner; Run starts it.
@@ -260,7 +299,20 @@ func New(opt Options) (*Runner, error) {
 	if err != nil {
 		return nil, err
 	}
+	if opt.ImageMaxAge == 0 {
+		opt.ImageMaxAge = DefaultImageMaxAge
+	}
+	var repos *repoCache
+	if opt.RepoCacheMiB > 0 {
+		if repos, err = newRepoCache(opt.DataDir, int64(opt.RepoCacheMiB)<<20); err != nil {
+			return nil, err
+		}
+	}
+	poolKey := make([]byte, 32)
+	_, _ = rand.Read(poolKey) // never fails since Go 1.24
 	return &Runner{
+		repos: repos, refreshing: map[string]string{}, refreshBad: map[string]time.Time{},
+		pool: map[string]*workspace{}, heads: map[string]head{}, poolKey: poolKey,
 		opt: opt, log: opt.Log, cache: c, sem: make(chan struct{}, concurrency),
 		startRecheck: startRecheck, deleteRecheck: deleteRecheck, retryAfter: retryAfter, isolationRetry: isolationRetry,
 		turnTimeout: opt.TurnTimeout, reportEvery: reportEvery,
@@ -298,6 +350,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	r.mu.Lock()
 	r.rt, r.instance, r.isolation, r.dataErr, r.checked = rt, first.Instance, iso, dataErr, true
 	r.mu.Unlock()
+	r.listenWake(ctx)
 	r.handle(ctx, first)
 
 	r.wg.Add(3)
@@ -330,6 +383,7 @@ func (r *Runner) pollRequest(maxTasks int, since int64) runnerapi.PollRequest {
 	}
 	r.mu.Lock()
 	req.Leftovers = slices.Clone(r.leftovers)
+	req.Cache = r.cacheReport()
 	r.mu.Unlock()
 	if req.Leftovers == nil {
 		req.Leftovers = []runnerapi.Leftover{}
@@ -520,6 +574,8 @@ func check(t runnerapi.Task) (task, error) {
 		return task{}, fmt.Errorf("bad type %q", t.Settings.Type)
 	case t.Settings.MemoryMiB < plan.MinMemoryMiB || t.Settings.DiskMiB < plan.MinDiskMiB:
 		return task{}, fmt.Errorf("bad memory %d or disk %d", t.Settings.MemoryMiB, t.Settings.DiskMiB)
+	case t.Namespace != "" && !runnerapi.ValidNamespace(t.Namespace):
+		return task{}, fmt.Errorf("bad namespace %q", t.Namespace)
 	case (t.Settings.Type == runnerapi.TypeUI) != (t.BackendID != "") || (t.BackendID != "" && !validID(t.BackendID)):
 		return task{}, fmt.Errorf("bad backend id %q", t.BackendID)
 	}
@@ -557,9 +613,8 @@ func (r *Runner) handle(ctx context.Context, resp runnerapi.PollResponse) {
 			ts.stopFetch() // no use finishing a download nobody wants
 		}
 		if !ok {
-			if ts.host != "" {
-				r.opt.Routes.Remove(ts.host)
-			}
+			// Its route and last visit (a shared backend has no route).
+			r.opt.Routes.Remove(r.latest[id].PreviewHost)
 			delete(r.states, id)
 			r.forget(id)
 		}
@@ -569,13 +624,21 @@ func (r *Runner) handle(ctx context.Context, resp runnerapi.PollResponse) {
 	}
 	for id, t := range next {
 		if _, ok := r.states[id]; !ok {
-			r.states[id] = &taskState{state: t.State, shown: t.State, jobGen: map[string]int64{}}
+			ts := &taskState{state: t.State, shown: t.State, jobGen: map[string]int64{}}
+			if t.State == runnerapi.StateAsleep {
+				// A restart keeps it asleep until a wake; the API may still
+				// show a wake this runner did not finish.
+				ts.asleep, ts.ensuredAsleep, ts.detail, ts.sleepWhy = true, true, runnerapi.WakingDetail, "Asleep; the runner restarted"
+			}
+			r.states[id] = ts
 		}
 	}
 	r.latest = next
+	r.targets = resp.Pool
 	r.mu.Unlock()
 	r.syncTurns(ctx)
 	r.kickAll(ctx)
+	r.poolSoon(ctx)
 }
 
 func (r *Runner) kickAll(ctx context.Context) {
@@ -676,7 +739,9 @@ func (r *Runner) reconcile(ctx context.Context, t task, ts *taskState) {
 	if !checked {
 		return
 	}
-	ns := runtime.Namespace(inst, t.ID)
+	r.mu.Lock()
+	ns := r.nsOf(t)
+	r.mu.Unlock()
 	if t.Desired == runnerapi.DesiredDeleted {
 		r.reconcileDelete(ctx, rt, t, ts, inst, ns)
 		return
@@ -708,9 +773,19 @@ func (r *Runner) reconcile(ctx context.Context, t task, ts *taskState) {
 		ts.body, ts.commit = nil, t.Commit
 	}
 	if ts.state == runnerapi.StateQueued {
-		if !r.setState(ctx, t, ts, runnerapi.StatePreparing, "", "Fetching the code at "+t.Commit[:12], nil) {
-			r.after(ctx, r.retryAfter, t.ID, ts)
-			return
+		if ts.begunAt.IsZero() {
+			ts.begunAt = time.Now()
+		}
+		// Milestone 6: a waiting workspace, then room for the task.
+		pns, took := r.take(ctx, rt, t, ts, inst)
+		r.evictPool(ctx, rt)
+		if took {
+			ns = pns
+		} else {
+			if !r.setState(ctx, t, ts, runnerapi.StatePreparing, "", "Fetching the code at "+t.Commit[:12], nil) {
+				r.after(ctx, r.retryAfter, t.ID, ts)
+				return
+			}
 		}
 	}
 	if ts.body == nil {
@@ -718,7 +793,7 @@ func (r *Runner) reconcile(ctx context.Context, t task, ts *taskState) {
 		r.mu.Lock()
 		ts.stopFetch = stop
 		r.mu.Unlock()
-		path, err := r.cache.fetch(fctx, t.ID, r.opt.API.Code)
+		path, err := r.cache.fetch(fctx, t.ID, r.openCode(t, ts))
 		r.mu.Lock()
 		ts.stopFetch = nil
 		r.mu.Unlock()
@@ -727,7 +802,7 @@ func (r *Runner) reconcile(ctx context.Context, t task, ts *taskState) {
 		case err == nil:
 		case r.stale(t):
 			return
-		case ts.state == runnerapi.StateStarting || ts.state == runnerapi.StateReady:
+		case ts.state == runnerapi.StateStarting || live(ts.state):
 			// Running before this runner (re)started lost its cache: the
 			// pods still serve, so keep retrying instead of failing it.
 			r.refetch(ctx, t, ts, err)
@@ -798,9 +873,23 @@ func (r *Runner) reconcile(ctx context.Context, t task, ts *taskState) {
 		r.fail(ctx, t, ts, err.Error())
 		return
 	}
-	// A push Job outlives generations: it runs beside the services.
-	spec.Jobs = slices.DeleteFunc(slices.Clone(ts.jobs), func(j runtime.Job) bool { return ts.push == nil || j.Name != pushJobName(ts.push.id) })
-	if ts.ensuredGen != t.Generation {
+	// A push Job and a project image's refresh outlive generations: they
+	// run beside the services.
+	spec.Jobs = slices.DeleteFunc(slices.Clone(ts.jobs), func(j runtime.Job) bool {
+		return (ts.push == nil || j.Name != pushJobName(ts.push.id)) && (ts.refresh == nil || j.Name != ts.refresh.name)
+	})
+	// Wake (milestone 6): a visit, a queued message or a push.
+	if ts.asleep && r.wakeWanted(t, ts) {
+		if !r.setState(ctx, t, ts, runnerapi.StateAsleep, runnerapi.WakingDetail, "Waking up", nil) {
+			r.after(ctx, r.retryAfter, t.ID, ts)
+			return
+		}
+		ts.asleep = false
+	}
+	r.mu.Lock()
+	ts.wakeReq = false
+	r.mu.Unlock()
+	if ts.ensuredGen != t.Generation || ts.ensuredAsleep != ts.asleep {
 		if r.stale(t) {
 			return // deleted or changed meanwhile: create nothing for it
 		}
@@ -808,13 +897,22 @@ func (r *Runner) reconcile(ctx context.Context, t task, ts *taskState) {
 			r.passing(ctx, t, ts, fmt.Errorf("create the preview: %w", err))
 			return
 		}
-		ts.ensuredGen, ts.startedAt, ts.services = t.Generation, time.Now(), spec.Services
+		ts.ensuredGen, ts.ensuredAsleep, ts.startedAt, ts.services = t.Generation, ts.asleep, time.Now(), spec.Services
 	}
 	if t.Kind != runnerapi.KindBackend { // a shared backend has no public link
 		ts.host = t.PreviewHost
-		r.opt.Routes.Put(t.PreviewHost, proxy.Route{Address: rt.Address(ns, public.Name, public.Port), Key: t.key})
+		r.opt.Routes.Put(t.PreviewHost, proxy.Route{Address: rt.Address(ns, public.Name, public.Port), Key: t.key, Asleep: ts.asleep})
 	}
-	if ts.state != runnerapi.StateReady && (ts.state != runnerapi.StateStarting || ts.detail != "") {
+	if ts.asleep {
+		r.agentDown(t.ID)
+		if ts.state != runnerapi.StateAsleep || ts.detail != "" {
+			if !r.setState(ctx, t, ts, runnerapi.StateAsleep, "", ts.sleepWhy, nil) {
+				r.after(ctx, r.retryAfter, t.ID, ts)
+			}
+		}
+		return
+	}
+	if !live(ts.state) && (ts.state != runnerapi.StateStarting || ts.detail != "") {
 		if !r.setState(ctx, t, ts, runnerapi.StateStarting, "", "Starting "+serviceNames(spec), nil) {
 			r.after(ctx, r.retryAfter, t.ID, ts)
 			return
@@ -862,13 +960,21 @@ func (r *Runner) reconcile(ctx context.Context, t task, ts *taskState) {
 	switch {
 	case len(late) > 0:
 		r.fail(ctx, t, ts, strings.Join(append(late, st.Waiting...), "; "))
+		return
 	case waiting:
 		r.after(ctx, r.startRecheck, t.ID, ts)
-	case !r.setState(ctx, t, ts, runnerapi.StateReady, "", "Preview is ready", nil):
-		r.after(ctx, r.retryAfter, t.ID, ts)
-	default:
-		r.checkDisk(ctx, rt, t, ts, ns)
+		return
 	}
+	if ts.state != runnerapi.StateReady || ts.detail != "" {
+		if !r.setState(ctx, t, ts, runnerapi.StateReady, "", r.readyEvent(ts), nil) {
+			r.after(ctx, r.retryAfter, t.ID, ts)
+			return
+		}
+		ts.idleFrom = time.Now() // ready, or awake again
+	}
+	r.checkDisk(ctx, rt, t, ts, ns)
+	r.refreshImage(ctx, rt, t, ts, st)
+	r.maybeSleep(ctx, t, ts)
 }
 
 func (r *Runner) reconcileDelete(ctx context.Context, rt runtime.Runtime, t task, ts *taskState, inst, ns string) {
@@ -1070,9 +1176,13 @@ func (r *Runner) baseSpec(t task, cfg *config.Config, inst, ns string) runtime.S
 		CodeURL:   r.opt.CodeBase + "/code/" + t.ID + "/" + runnerapi.Derive(t.key, "code"),
 		Limits:    runtime.Limits{MemoryMiB: t.Settings.MemoryMiB, CPUMilli: r.opt.TaskCPUMilli, Pods: taskPods, DiskMiB: t.Settings.DiskMiB},
 	}
-	if t.Kind == runnerapi.KindPR {
-		s.CodeVersion = t.Commit // a new head refills /code in place
+	// A new head refills a PR preview's /code in place; a taken waiting
+	// workspace (milestone 6) refills once, from the base head to the
+	// task's commit.
+	if t.Kind == runnerapi.KindPR || ns != runtime.Namespace(inst, t.ID) {
+		s.CodeVersion = t.Commit
 	}
+
 	if cfg.Prepare != nil {
 		// Fixed per task, so pods do not change when the archive is
 		// (re)built; it serves whichever archive is assigned to the task.
@@ -1176,12 +1286,23 @@ func (r *Runner) repair(ctx context.Context) {
 		found[runnerapi.ResourceNamespace] = nil
 	}
 	r.mu.Lock()
+	var strays []string
 	for _, f := range nss {
 		// Namespaces being deleted (closed tasks, the isolation probe) are
 		// on their way out, not leaks.
 		if f.Deleting || f.TaskID == runtime.ProbeTask {
 			continue
 		}
+		// A waiting workspace the runner does not hold (a restart) holds
+		// no data, secret or work: deleted at once (milestone 6, the one
+		// exception to "only a record allows deleting").
+		if f.Pool != "" {
+			if !r.poolHeld(f.Namespace) {
+				strays = append(strays, f.Namespace)
+			}
+			continue
+		}
+
 		if _, ok := r.latest[f.TaskID]; !ok {
 			found[runnerapi.ResourceNamespace] = append(found[runnerapi.ResourceNamespace], runnerapi.Leftover{
 				Kind: runnerapi.ResourceNamespace, Name: f.Namespace, TaskID: f.TaskID})
@@ -1197,9 +1318,16 @@ func (r *Runner) repair(ctx context.Context) {
 		ids = append(ids, id)
 	}
 	r.mu.Unlock()
+	for _, ns := range strays {
+		r.log.Info("repair: deleting a waiting workspace this runner does not hold", "namespace", ns)
+		if _, err := rt.Delete(ctx, ns); err != nil && ctx.Err() == nil {
+			r.log.Warn("repair: delete a waiting workspace", "namespace", ns, "error", err)
+		}
+	}
 	for _, id := range ids {
 		r.kick(ctx, id)
 	}
+	r.poolSoon(ctx)
 }
 
 // mergeLeftovers is the new leftovers list: each kind listed now (a
@@ -1304,8 +1432,10 @@ func (r *Runner) CodeHandler() http.Handler {
 		key: func(id string) ([]byte, bool) {
 			r.mu.Lock()
 			defer r.mu.Unlock()
-			t, ok := r.latest[id]
-			return t.key, ok
+			if t, ok := r.latest[id]; ok {
+				return t.key, true
+			}
+			return r.poolKeyOf(id) // a waiting workspace (milestone 6)
 		},
 		prepared: func(id string) string {
 			r.mu.Lock()

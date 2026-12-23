@@ -59,7 +59,11 @@ type gen struct {
 	dataUp                bool      // ...and found ready
 	sharedPG, sharedMinIO bool      // on the shared servers: in the cleanup ledger
 	done                  bool      // every step passed; values is final
-	values                config.Values
+	// image is how the project image was had (milestone 6, the ready
+	// event): "reused", "built", or "" without prepare.
+	image string
+
+	values config.Values
 }
 
 // steps runs the 1b steps of the task's generation and returns the values
@@ -399,7 +403,7 @@ func (r *Runner) minio(ctx context.Context, t task, ts *taskState, mns data.MinI
 	}
 	secret := data.TaskSecretKey(runnerapi.Derive(t.key, "minio"))
 	ts.hide("minio.secret_key", secret)
-	if ts.state != runnerapi.StateReady && r.reportStep(ctx, t, ts, "Creating data", "") {
+	if !live(ts.state) && r.reportStep(ctx, t, ts, "Creating data", "") {
 		return false // a running preview (runner restart) stays ready meanwhile
 	}
 	bucket, login := data.TaskBucket(inst, t.ID), data.TaskAccessKey(inst, t.ID)
@@ -447,7 +451,7 @@ func (r *Runner) minio(ctx context.Context, t task, ts *taskState, mns data.MinI
 
 func (r *Runner) ensureDatabase(ctx context.Context, t task, ts *taskState, pgs data.Postgres, inst, tpl, pw string) bool {
 	ts.hide("postgres.password", pw)
-	if ts.state != runnerapi.StateReady && r.reportStep(ctx, t, ts, "Creating data", "") {
+	if !live(ts.state) && r.reportStep(ctx, t, ts, "Creating data", "") {
 		return false // a running preview (runner restart) stays ready meanwhile
 	}
 	db := data.TaskDatabase(inst, t.ID)
@@ -476,6 +480,21 @@ func (r *Runner) prepare(ctx context.Context, rt runtime.Runtime, t task, ts *ta
 	k := ts.gen.keys
 	path := r.cache.preparedPath(t.ID, k.prepare, k.shared)
 	lock, name := "p:"+k.prepare, "prepare-"+k.prepare[:12]
+	given := map[string]string{}
+	if k.shared {
+		for _, n := range cfg.Prepare.Secrets {
+			given[n] = ts.gen.secrets[n]
+		}
+	}
+	job := func(mem int) runtime.Job {
+		return runtime.Job{
+			Name: name, Image: image,
+			Run:       "set -e\n" + strings.Join(cfg.Prepare.Run, "\n"),
+			SecretEnv: given,
+			UploadURL: r.opt.CodeBase + "/prepared/" + t.ID + "/" + runnerapi.Derive(t.key, "prepare-upload"),
+			MemoryMiB: mem, TimeoutSecs: prepareTimeout,
+		}
+	}
 	if r.assign(t.ID, path) {
 		// Built, maybe by this task's Job, which has then sent it and is
 		// ending: drop it.
@@ -483,6 +502,12 @@ func (r *Runner) prepare(ctx context.Context, rt runtime.Runtime, t task, ts *ta
 			if err := r.dropJob(ctx, rt, t, ts, base, name); err != nil {
 				r.passing(ctx, t, ts, fmt.Errorf("remove the finished prepare: %w", err))
 				return false
+			}
+			r.built(t, ts, path, k.shared)
+		} else if ts.gen.image == "" {
+			ts.gen.image = "reused"
+			if k.shared {
+				r.planRefresh(t, ts, k.prepare, path, job(0), given)
 			}
 		}
 		r.unlock(lock, t.ID)
@@ -494,23 +519,11 @@ func (r *Runner) prepare(ctx context.Context, rt runtime.Runtime, t task, ts *ta
 		r.after(ctx, r.startRecheck, t.ID, ts)
 		return false
 	}
-	given := map[string]string{}
-	if k.shared {
-		for _, n := range cfg.Prepare.Secrets {
-			given[n] = ts.gen.secrets[n]
-		}
-	}
 	res, msg, err := r.runJob(ctx, rt, t, ts, base, st, name, func() runtime.Job {
 		r.mu.Lock()
 		r.uploads[t.ID] = &upload{path: path, secrets: given}
 		r.mu.Unlock()
-		return runtime.Job{
-			Name: name, Image: image,
-			Run:       "set -e\n" + strings.Join(cfg.Prepare.Run, "\n"),
-			SecretEnv: given,
-			UploadURL: r.opt.CodeBase + "/prepared/" + t.ID + "/" + runnerapi.Derive(t.key, "prepare-upload"),
-			MemoryMiB: r.jobMemory(ts), TimeoutSecs: prepareTimeout,
-		}
+		return job(r.jobMemory(ts))
 	})
 	if err != nil {
 		r.passing(ctx, t, ts, fmt.Errorf("run prepare: %w", err))
@@ -553,6 +566,8 @@ func (r *Runner) prepare(ctx context.Context, rt runtime.Runtime, t task, ts *ta
 	}
 	r.unlock(lock, t.ID)
 	ts.gen.prepared = true
+	r.built(t, ts, path, k.shared)
+
 	return true
 }
 
@@ -790,6 +805,11 @@ func (r *Runner) forget(id string) {
 	delete(r.uploads, id)
 	delete(r.prepared, id)
 	delete(r.bundles, id)
+	for k, o := range r.refreshing {
+		if o == id {
+			delete(r.refreshing, k)
+		}
+	}
 }
 
 // assign gives the task the prepared archive at path and marks it used

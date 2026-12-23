@@ -264,8 +264,10 @@ func (c *cache) dropUnused(before time.Time, inUse map[string]bool) []string {
 			continue
 		}
 		if fi, err := os.Stat(f); err == nil && fi.ModTime().Before(before) && os.Remove(f) == nil {
+			_ = removeFile(metaPath(f)) // its project image record (milestone 6)
 			dropped = append(dropped, filepath.Base(f))
 		}
+
 	}
 	return dropped
 }

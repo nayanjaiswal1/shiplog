@@ -54,6 +54,10 @@ type settings struct {
 	storageClass                    string
 	maxMemoryMiB                    int
 	postgresImage, minioImage       string
+	// Milestone 6.
+	repoCacheMiB      int
+	imageMaxAge       time.Duration
+	poolSize, poolMax int
 }
 
 // defaultImage is the toolchain image for configs without an image.
@@ -92,6 +96,24 @@ func load() (settings, error) {
 		maxMemoryMiB:   e.Int("SHIPLOG_MAX_MEMORY_MIB", 0),
 		postgresImage:  e.String("SHIPLOG_POSTGRES_IMAGE", runner.DefaultPostgresImage),
 		minioImage:     e.String("SHIPLOG_MINIO_IMAGE", runner.DefaultMinIOImage),
+		repoCacheMiB:   e.Int("SHIPLOG_REPO_CACHE_MIB", 4096),
+		poolSize:       e.Int("SHIPLOG_POOL_SIZE", 1),
+		poolMax:        e.Int("SHIPLOG_POOL_MAX", 4),
+	}
+	if s.repoCacheMiB < 256 {
+		e.Fail("SHIPLOG_REPO_CACHE_MIB: want at least 256, got %d", s.repoCacheMiB)
+	}
+	if s.poolSize < 0 || s.poolSize > 3 {
+		e.Fail("SHIPLOG_POOL_SIZE: want 0 (off) to 3, got %d", s.poolSize)
+	}
+	if s.poolMax < 0 || s.poolMax > 20 {
+		e.Fail("SHIPLOG_POOL_MAX: want 0 to 20, got %d", s.poolMax)
+	}
+	age := e.String("SHIPLOG_IMAGE_MAX_AGE", runner.DefaultImageMaxAge.String())
+	if d, err := time.ParseDuration(age); err != nil || d < time.Hour {
+		e.Fail("SHIPLOG_IMAGE_MAX_AGE: want a duration of at least 1h, such as 168h, got %q", age)
+	} else {
+		s.imageMaxAge = d
 	}
 	if s.maxMemoryMiB < 0 {
 		e.Fail("SHIPLOG_MAX_MEMORY_MIB: want 0 (no limit) or more, got %d", s.maxMemoryMiB)
@@ -264,7 +286,12 @@ func run() error {
 		AgentImage:     s.agentImage,
 		AgentMemoryMiB: s.agentMemoryMiB,
 		TurnTimeout:    s.turnTimeout,
+		RepoCacheMiB:   s.repoCacheMiB,
+		ImageMaxAge:    s.imageMaxAge,
+		PoolSize:       s.poolSize,
+		PoolMax:        s.poolMax,
 	})
+
 	if err != nil {
 		return err
 	}
