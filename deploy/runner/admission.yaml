@@ -13,7 +13,10 @@
 # The rule holds for every kind the runner writes, Jobs, Secrets and PersistentVolumeClaims
 # (rbac.yaml) included, so those exist only in its own namespaces too; it holds for exec as
 # well (a CONNECT on pods/exec). A PVC's storageClassName is not checked: the quota bounds its
-# size and the class is the operator's SHIPLOG_STORAGE_CLASS.
+# size and the class is the operator's SHIPLOG_STORAGE_CLASS. An update of a PVC may change its
+# metadata only (a waiting workspace's labels swapped for the task's, milestone 6), never its spec.
+# Swapping a namespace's labels is an update of the Namespace like any other: allowed inside the
+# prefix, with Pod Security kept.
 # Needs Kubernetes 1.30 or later (admissionregistration.k8s.io/v1).
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -67,6 +70,10 @@ spec:
         object.subjects[0].name == 'shiplog-runner' && has(object.subjects[0].__namespace__) &&
         object.subjects[0].__namespace__ == 'shiplog-runner')
       message: shiplog-runner RoleBindings may only bind ClusterRole shiplog-runner-task to the runner's ServiceAccount
+    - expression: >-
+        request.resource.group != '' || request.resource.resource != 'persistentvolumeclaims' ||
+        request.operation != 'UPDATE' || request.subResource != '' || object.spec == oldObject.spec
+      message: shiplog-runner may change only the labels of a PersistentVolumeClaim, not its spec
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

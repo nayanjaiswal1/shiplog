@@ -438,9 +438,15 @@ func (p podParts) mainResources() *corev1ac.ResourceRequirementsApplyConfigurati
 	return resources(p.memMiB, p.sh.CPUMilli, min(100, p.sh.CPUMilli), p.sh.DiskMiB, min(64, p.sh.DiskMiB))
 }
 
-// deploymentAC is a service's Deployment. A Port 0 service (the agent) has
-// no port and no probes: it is ready once its container runs.
-func deploymentAC(ns string, labels map[string]string, svc runtime.Service, parts podParts) *appsv1ac.DeploymentApplyConfiguration {
+// deploymentAC is a service's Deployment; selector is a subset of labels
+// (selectorLabels). A Port 0 service (the agent) has no port and no
+// probes: it is ready once its container runs. Spec.Asleep scales a
+// service with code to zero; a NoCode one (data in its pod) keeps running.
+func deploymentAC(ns string, labels, selector map[string]string, svc runtime.Service, parts podParts) *appsv1ac.DeploymentApplyConfiguration {
+	replicas := int32(1)
+	if parts.spec.Asleep && !svc.NoCode {
+		replicas = 0
+	}
 	port := int32(svc.Port)
 
 	var handler func(*corev1ac.ProbeApplyConfiguration) *corev1ac.ProbeApplyConfiguration
@@ -476,9 +482,9 @@ func deploymentAC(ns string, labels map[string]string, svc runtime.Service, part
 
 	return appsv1ac.Deployment(svc.Name, ns).WithLabels(labels).
 		WithSpec(appsv1ac.DeploymentSpec().
-			WithReplicas(1).
+			WithReplicas(replicas).
 			WithStrategy(appsv1ac.DeploymentStrategy().WithType(appsv1.RecreateDeploymentStrategyType)).
-			WithSelector(metav1ac.LabelSelector().WithMatchLabels(labels)).
+			WithSelector(metav1ac.LabelSelector().WithMatchLabels(selector)).
 			WithTemplate(corev1ac.PodTemplateSpec().WithLabels(labels).WithSpec(parts.podSpec().WithContainers(main))))
 }
 
