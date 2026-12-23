@@ -66,7 +66,7 @@ export default async function ProjectPage({ params }: Params) {
         <Button variant="outline" asChild>
           <Link href={`/projects/${project.slug}/secrets`} className="hover:no-underline">
             <KeyRound aria-hidden />
-            Secrets
+            Preview settings
           </Link>
         </Button>
         {latest && previous ? (

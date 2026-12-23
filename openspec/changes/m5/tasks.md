@@ -30,11 +30,11 @@ Built against [contracts.md](contracts.md). A box is ticked only after its check
 - [ ] 3.5 Cluster tests compile (`go vet -tags=cluster ./...`)
 
 ## 4. Dashboard (`frontend`)
-- [ ] 4.1 Types and API calls; Create PR dialog; push status line; PR chip; Push changes
-- [ ] 4.2 Changes tab; delete with unpushed work
-- [ ] 4.3 Tasks list PR column; PR preview task page with fork approval
-- [ ] 4.4 Project PR previews switch
-- [ ] 4.5 Typecheck, lint, tests; 375 px and both themes (browser check open until someone runs it)
+- [x] 4.1 Types and API calls; Create PR dialog; push status line; PR chip; Push changes
+- [x] 4.2 Changes tab; delete with unpushed work
+- [x] 4.3 Tasks list PR column; PR preview task page with fork approval
+- [x] 4.4 Project PR previews switch
+- [ ] 4.5 Typecheck, lint, tests (pass: tsc, vp lint, vitest 8 files / 87 tests); 375 px and both themes (browser check open until someone runs it against an API with the m5 routes)
 
 ## 5. Deploy and docs (`deploy/data`, `.github`, `docs`, `LICENSE`)
 - [ ] 5.1 MinIO pin with its `ponytail:` upgrade note; NetworkPolicy keeps it cluster-internal

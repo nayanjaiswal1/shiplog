@@ -234,6 +234,7 @@ export default async function TasksPage({ searchParams }: { searchParams: Promis
                 <th scope="col">State</th>
                 <th scope="col">Repo</th>
                 <th scope="col">Type</th>
+                <th scope="col">PR</th>
                 <th scope="col" className="w-36">
                   Created
                 </th>
@@ -259,12 +260,29 @@ export default async function TasksPage({ searchParams }: { searchParams: Promis
                   </td>
                   <td data-label="Type">
                     <span className="flex flex-col items-end sm:items-start">
-                      <span className={t.kind === "task" && t.type === "full" ? "" : "font-medium"}>{taskTypeLabel(t)}</span>
+                      <span className={t.kind === "task" && t.type === "full" ? "" : "font-medium"}>
+                        {/* A PR preview has no agent: its PR names it (contract m5 §8). */}
+                        {t.kind === "pr" && t.pr_number !== null ? `PR #${t.pr_number}` : taskTypeLabel(t)}
+                      </span>
                       <span className="text-xs text-muted-foreground tabular-nums">
                         {formatMiB(t.memory_mib)}
                         {t.agent ? " with Claude" : null}
                       </span>
                     </span>
+                  </td>
+                  <td data-label="PR">
+                    {t.pr_number !== null && t.pr_url ? (
+                      // Above the row's stretched link, so it opens the PR, not the task.
+                      <a href={t.pr_url} target="_blank" rel="noreferrer" className="touch-target relative z-raised font-mono tabular-nums lg:min-h-0">
+                        #{t.pr_number}
+                        {t.pr_state && t.pr_state !== "open" ? <span className="ml-1 font-sans text-xs text-muted-foreground">{t.pr_state}</span> : null}
+                      </a>
+                    ) : (
+                      <span className="text-muted-foreground">
+                        <span aria-hidden>–</span>
+                        <span className="sr-only">None</span>
+                      </span>
+                    )}
                   </td>
                   <td data-label="Created" className="text-muted-foreground">
                     <RelativeTime iso={t.created_at} />

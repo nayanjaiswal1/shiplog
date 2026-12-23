@@ -3,12 +3,13 @@
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { apiAction, type ActionResult } from "@nayanjaiswal1/kit/api/server";
-import type { Page, ProjectDetail, ResolveResult, Runner, TaskDetail, TaskMessage, TaskTemplatePage } from "@/lib/types";
+import type { Page, ProjectDetail, PullRequestDraft, Push, ResolveResult, Runner, TaskDetail, TaskMessage, TaskTemplatePage } from "@/lib/types";
 import { REPO_PATTERN, SLUG_PATTERN } from "@/lib/validation";
 import { MODEL_PATTERN, promptError } from "../settings/coding-agents/rules";
 import { SHA256, TEMPLATE_ID, UUID } from "./ids";
 import { LABEL, MAX_LABELS, settingsInputSchema, type SettingsInput } from "./settings-form";
-import { apiWrite } from "../settings/coding-agents/request";
+import { apiWrite, type CodedResult } from "../settings/coding-agents/request";
+import { BODY_ERROR, BRANCH_ERROR, MAX_PR_BODY_BYTES, MAX_PR_TITLE, TITLE_ERROR, validBranch } from "./pull-request";
 
 function taskPath(id: string): string {
   if (!UUID.test(id)) throw new Error("invalid task id");
@@ -150,8 +151,50 @@ export async function taskMessages(id: string, cursor: string): Promise<ActionRe
   return res;
 }
 
-export async function deleteTask(id: string): Promise<ActionResult> {
-  const res = await apiAction("DELETE", taskPath(id));
+/** discard: delete even with work never pushed; without it such a task answers 409 code "unpushed" (contract m5 §6). */
+export async function deleteTask(id: string, discard: boolean): Promise<CodedResult> {
+  if (!UUID.test(id)) return TASK_NOT_FOUND;
+  const res = await apiWrite<undefined>("DELETE", `${taskPath(id)}${discard ? "?discard=true" : ""}`);
+  if (res.ok) refreshTask(id);
+  return res;
+}
+
+/** The Create PR dialog's defaults: branch, base, title and the agent's last reply as the body. */
+export async function pullRequestDraft(id: string): Promise<ActionResult<PullRequestDraft>> {
+  if (!UUID.test(id)) return TASK_NOT_FOUND;
+  return apiAction<PullRequestDraft>("GET", `${taskPath(id)}/pull-request/draft`);
+}
+
+/** Pushes the agent's work to branch, then opens a PR (202: the push is queued). */
+export async function createPullRequest(id: string, input: { branch: string; title: string; body: string; draft: boolean }): Promise<ActionResult<Push>> {
+  if (!UUID.test(id)) return TASK_NOT_FOUND;
+  const fieldErrors: Record<string, string> = {};
+  const branch = input.branch.trim();
+  const title = input.title.trim();
+  if (!validBranch(branch)) fieldErrors.branch = BRANCH_ERROR;
+  if (!title || title.length > MAX_PR_TITLE) fieldErrors.title = TITLE_ERROR;
+  if (new TextEncoder().encode(input.body).length > MAX_PR_BODY_BYTES) fieldErrors.body = BODY_ERROR;
+  const first = Object.values(fieldErrors)[0];
+  if (first) return { error: first, fieldErrors, status: 422 };
+  const res = await apiAction<Push>("POST", `${taskPath(id)}/pull-request`, { branch, title, body: input.body, draft: input.draft === true });
+  if (res.ok) refreshTask(id);
+  return res;
+}
+
+/** Pushes new work to the task's branch (its PR updates by itself). */
+export async function pushTask(id: string): Promise<ActionResult<Push>> {
+  if (!UUID.test(id)) return TASK_NOT_FOUND;
+  const res = await apiAction<Push>("POST", `${taskPath(id)}/push`, {});
+  if (res.ok) refreshTask(id);
+  return res;
+}
+
+const COMMIT = /^[0-9a-f]{40}$/;
+
+/** Lets a fork PR preview run its current head (owners and admins). */
+export async function approveCommit(id: string, sha: string): Promise<ActionResult> {
+  if (!UUID.test(id) || !COMMIT.test(sha)) return { error: "This commit cannot be approved." };
+  const res = await apiAction("POST", `${taskPath(id)}/approve-commit`, { sha });
   if (res.ok) refreshTask(id);
   return res;
 }
