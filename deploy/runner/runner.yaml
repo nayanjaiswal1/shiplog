@@ -1,7 +1,8 @@
 # The runner: polls the shiplog API, runs previews in "sl-<instance>-" namespaces and serves
 # preview traffic (:8080, through the wildcard Ingress) and code downloads to task pods (:8081).
 # Settings: the shiplog-runner ConfigMap (SHIPLOG_URL, SHIPLOG_PREVIEW_URL, optional limits)
-# and the shiplog-runner Secret (SHIPLOG_RUNNER_TOKEN); see README.md.
+# and the shiplog-runner Secret (SHIPLOG_RUNNER_TOKEN); optionally the shiplog-runner-data
+# Secret (shared Postgres and MinIO logins); see README.md.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -34,6 +35,10 @@ spec:
           imagePullPolicy: Always
           envFrom:
             - configMapRef: { name: shiplog-runner }
+            # SHIPLOG_POSTGRES_ADMIN_URL, SHIPLOG_MINIO_URL, SHIPLOG_MINIO_ACCESS_KEY and
+            # SHIPLOG_MINIO_SECRET_KEY; without it, configs asking for data.postgres or
+            # data.minio fail with a message naming the setting.
+            - secretRef: { name: shiplog-runner-data, optional: true }
           env:
             - name: SHIPLOG_RUNNER_TOKEN
               valueFrom: { secretKeyRef: { name: shiplog-runner, key: SHIPLOG_RUNNER_TOKEN } }
@@ -67,12 +72,13 @@ spec:
             - { name: data, mountPath: /var/lib/shiplog-runner }
             - { name: tmp, mountPath: /tmp }
       volumes:
-        # ponytail: emptyDir code cache; a restart re-downloads code from the API (running
-        # previews keep serving meanwhile). Use a PVC if restarts become frequent. The runner
-        # keeps the cache within SHIPLOG_CODE_CACHE_MIB (default 3072, 6 archives at the API's
-        # 500 MiB cap), below this limit: going over it would evict the pod. Raise both together.
+        # ponytail: emptyDir code cache; a restart re-downloads code from the API and rebuilds
+        # prepared archives (running previews keep serving meanwhile). Use a PVC if restarts
+        # become frequent. The runner keeps code and prepared archives within
+        # SHIPLOG_CODE_CACHE_MIB (default 6144), below this limit: going over it would evict
+        # the pod. Raise both together.
         - name: data
-          emptyDir: { sizeLimit: 4Gi }
+          emptyDir: { sizeLimit: 8Gi }
         - name: tmp
           emptyDir: { sizeLimit: 256Mi }
 ---

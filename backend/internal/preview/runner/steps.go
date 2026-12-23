@@ -1,0 +1,737 @@
+package runner
+
+import (
+	"archive/tar"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"slices"
+	"strings"
+
+	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/config"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/data"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/runtime"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/runnerapi"
+)
+
+// Milestone 1b steps: project secrets, prepare, and the task's data.
+const (
+	prepareTimeout  = 30 * 60 // seconds
+	templateTimeout = 20 * 60
+	jobReserveMiB   = 256 // kept out of a Job's memory
+	// minJobMiB is the least memory a Job runs with beside the services the
+	// task already runs; with less left, those services stop while it runs.
+	minJobMiB      = 512
+	maxSeedFiles   = 1000
+	maxSeedBytes   = 200 << 20
+	redisMemoryMiB = 128
+	redisPort      = 6379
+	redisReadySecs = 60
+)
+
+// keys of one generation of a task, computed once from its code archive.
+type keys struct {
+	shared   bool
+	prepare  string // "" without prepare
+	template string // TemplateName, "" without data.postgres
+}
+
+// gen is what the steps of one generation found so far. It is dropped
+// when the generation changes, so a new generation starts over.
+type gen struct {
+	n        int64
+	secrets  map[string]string // nil until fetched
+	keys     *keys
+	minio    *config.MinIOValues
+	postgres *config.PostgresValues
+	prepared bool
+	done     bool // every step passed; values is final
+	values   config.Values
+}
+
+// steps runs the 1b steps of the task's generation and returns the values
+// for its services. ok is false when this pass ends here: a Job or another
+// preview is awaited (a recheck is set) or the task failed.
+func (r *Runner) steps(ctx context.Context, rt runtime.Runtime, t task, ts *taskState, cfg *config.Config, hash, inst, ns string) (config.Values, bool) {
+	if ts.gen == nil || ts.gen.n != t.Generation {
+		ts.gen = &gen{n: t.Generation}
+	}
+	g := ts.gen
+	if g.done {
+		return g.values, true
+	}
+
+	// 1. Project secrets.
+	if names := cfg.SecretNames(); len(names) > 0 && g.secrets == nil {
+		res, err := r.opt.API.Secrets(ctx, t.ID, runnerapi.SecretsRequest{ConfigSHA256: hash, Names: names})
+		if err != nil {
+			r.passing(ctx, t, ts, err)
+			return config.Values{}, false
+		}
+		for n, v := range res.Values {
+			ts.hide(n, v)
+		}
+		if len(res.Missing) > 0 {
+			r.fail(ctx, t, ts, "missing project secrets: "+strings.Join(res.Missing, ", ")+". Add them on the project's Secrets page.")
+			return config.Values{}, false
+		}
+		if res.Values == nil {
+			res.Values = map[string]string{}
+		}
+		g.secrets = res.Values
+	}
+
+	// 2. Servers, image and keys.
+	pg, mn := cfg.Data.Postgres, cfg.Data.MinIO
+	r.mu.Lock()
+	major := r.pgMajor
+	r.mu.Unlock()
+	switch {
+	case pg != nil && r.opt.Postgres == nil:
+		r.fail(ctx, t, ts, "this runner has no shared Postgres; set SHIPLOG_POSTGRES_ADMIN_URL")
+		return config.Values{}, false
+	case pg != nil && pg.Version != major:
+		r.fail(ctx, t, ts, fmt.Sprintf("data.postgres.version is %d, but the runner's shared Postgres runs %d", pg.Version, major))
+		return config.Values{}, false
+	case mn != nil && r.opt.MinIO == nil:
+		r.fail(ctx, t, ts, "this runner has no shared MinIO; set SHIPLOG_MINIO_URL")
+		return config.Values{}, false
+	}
+	image := r.image(cfg)
+	if g.keys == nil {
+		k, err := r.keys(t, cfg, image)
+		if err != nil {
+			r.fail(ctx, t, ts, err.Error())
+			return config.Values{}, false
+		}
+		g.keys = k
+	}
+	k := g.keys
+	vals := config.Values{
+		PreviewURL:  strings.ReplaceAll(r.opt.PreviewURL, "{host}", t.PreviewHost),
+		PreviewHost: t.PreviewHost,
+		Key:         t.key,
+		Secrets:     g.secrets,
+	}
+	if cfg.Data.Redis != nil {
+		vals.Redis = &config.RedisValues{Host: "redis", Port: redisPort}
+	}
+
+	// 3. MinIO: the bucket and its seed.
+	if mn != nil && g.minio == nil {
+		if !r.minio(ctx, t, ts, mn, inst) {
+			return config.Values{}, false
+		}
+	}
+	vals.MinIO = g.minio
+
+	// 4. A database that exists already needs no template.
+	pw := runnerapi.Derive(t.key, "postgres")
+	if pg != nil && g.postgres == nil {
+		has, err := r.opt.Postgres.HasTask(ctx, inst, t.ID)
+		if err != nil {
+			r.passing(ctx, t, ts, fmt.Errorf("look for the task's database: %w", err))
+			return config.Values{}, false
+		}
+		if has && !r.ensureDatabase(ctx, t, ts, inst, k.template, pw) {
+			return config.Values{}, false
+		}
+	}
+	vals.Postgres = g.postgres
+	if pg == nil || g.postgres != nil {
+		// Every value is known: the services a Job runs beside are final.
+		svcs, _, err := r.services(cfg, image, vals)
+		if err != nil {
+			r.fail(ctx, t, ts, err.Error())
+			return config.Values{}, false
+		}
+		ts.services = svcs
+	}
+
+	base := r.baseSpec(t, cfg, inst, ns)
+	var st runtime.Status
+	if (cfg.Prepare != nil && !g.prepared) || (pg != nil && g.postgres == nil) {
+		var err error
+		if st, err = rt.Status(ctx, ns); err != nil {
+			r.passing(ctx, t, ts, fmt.Errorf("read the preview status: %w", err))
+			return config.Values{}, false
+		}
+	}
+
+	// 5. Prepare.
+	if cfg.Prepare != nil && !g.prepared {
+		if !r.prepare(ctx, rt, t, ts, cfg, image, base, st) {
+			return config.Values{}, false
+		}
+	}
+
+	// 6. Postgres from a template.
+	if pg != nil && g.postgres == nil {
+		ready, err := r.opt.Postgres.TemplateReady(ctx, k.template)
+		if err != nil {
+			r.passing(ctx, t, ts, fmt.Errorf("look for the database template: %w", err))
+			return config.Values{}, false
+		}
+		if !ready && !r.template(ctx, rt, t, ts, pg, image, base, st) {
+			return config.Values{}, false
+		}
+		if !r.ensureDatabase(ctx, t, ts, inst, k.template, pw) {
+			return config.Values{}, false
+		}
+		if !k.shared {
+			// It holds only this task's copy.
+			if err := r.opt.Postgres.DropTemplate(ctx, k.template); err != nil {
+				r.log.Warn("drop the task's own template; repair drops it once stale", "task", t.ID, "template", k.template, "error", err)
+			}
+		}
+		vals.Postgres = g.postgres
+	}
+
+	g.values, g.done = vals, true
+	return vals, true
+}
+
+// image is the config's image or the runner's default.
+func (r *Runner) image(cfg *config.Config) string {
+	if cfg.Image != "" {
+		return cfg.Image
+	}
+	return r.opt.DefaultImage
+}
+
+// keys computes the prepare and template keys. Only a task on its base
+// branch shares them (security.md, "Poisoned cache"); any other is keyed by
+// its own id, so what its code writes reaches no other task.
+func (r *Runner) keys(t task, cfg *config.Config, image string) (*keys, error) {
+	shared := data.Shared(t.Ref, t.BaseBranch)
+	own := ""
+	if !shared {
+		own = t.ID
+	}
+	var prepW, pgW []string
+	if cfg.Prepare != nil {
+		prepW = cfg.Prepare.Watch
+	}
+	if cfg.Data.Postgres != nil {
+		pgW = cfg.Data.Postgres.Watch
+	}
+	prepSums, pgSums, err := r.watched(t.ID, prepW, pgW)
+	if err != nil {
+		return nil, err
+	}
+	k := &keys{shared: shared}
+	if p := cfg.Prepare; p != nil {
+		in := data.PrepareInput{ProjectID: t.Project, Repo: t.Repo, Ref: t.Ref, TaskID: own, Image: image, Run: p.Run, Watched: prepSums}
+		if shared {
+			in.Secrets = p.Secrets
+		}
+		if len(p.Watch) == 0 {
+			in.Commit = t.Commit
+		}
+		k.prepare = data.PrepareKey(in)
+	}
+	if pg := cfg.Data.Postgres; pg != nil {
+		in := data.TemplateInput{ProjectID: t.Project, Repo: t.Repo, Ref: t.Ref, TaskID: own, PrepareKey: k.prepare, Postgres: *pg, Watched: pgSums}
+		if len(pg.Watch) == 0 {
+			in.Commit = t.Commit
+		}
+		k.template = data.TemplateName(r.instanceName(), data.TemplateKey(in))
+	}
+	return k, nil
+}
+
+func (r *Runner) instanceName() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.instance
+}
+
+// watched hashes each file of the code archive under the given repo paths
+// (a path covers itself and everything under it). Nil without paths.
+func (r *Runner) watched(taskID string, a, b []string) (map[string]string, map[string]string, error) {
+	if len(a) == 0 && len(b) == 0 {
+		return nil, nil, nil
+	}
+	sa, sb := map[string]string{}, map[string]string{}
+	err := walkCode(r.cache.path(taskID), func(name string, _ *tar.Header, body io.Reader) error {
+		inA, inB := under(name, a), under(name, b)
+		if !inA && !inB {
+			return nil
+		}
+		h := sha256.New()
+		if _, err := io.Copy(h, body); err != nil {
+			return fmt.Errorf("read %s: %w", name, err)
+		}
+		sum := hex.EncodeToString(h.Sum(nil))
+		if inA {
+			sa[name] = sum
+		}
+		if inB {
+			sb[name] = sum
+		}
+		return nil
+	})
+	if len(a) == 0 {
+		sa = nil
+	}
+	if len(b) == 0 {
+		sb = nil
+	}
+	return sa, sb, err
+}
+
+func under(name string, paths []string) bool {
+	for _, p := range paths {
+		if name == p || strings.HasPrefix(name, p+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// walkCode calls fn for each regular file of a cached code archive, named
+// without the archive's top-level folder.
+func walkCode(path string, fn func(name string, h *tar.Header, body io.Reader) error) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("open code: %w", err)
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		return fmt.Errorf("read code archive: %w", err)
+	}
+	tr := tar.NewReader(gz)
+	for {
+		h, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("read code archive: %w", err)
+		}
+		if h.Typeflag != tar.TypeReg {
+			continue
+		}
+		_, rest, ok := strings.Cut(strings.TrimPrefix(h.Name, "./"), "/")
+		if !ok || rest == "" {
+			continue
+		}
+		if err := fn(rest, h, tr); err != nil {
+			return err
+		}
+	}
+}
+
+// minio makes the task's bucket and copies the seed into a new one.
+func (r *Runner) minio(ctx context.Context, t task, ts *taskState, mn *config.MinIO, inst string) bool {
+	if mn.Seed != "" {
+		// Checked before the bucket exists: a bucket made without its seed
+		// would not be seeded by a later pass.
+		files, size := 0, int64(0)
+		err := walkCode(r.cache.path(t.ID), func(name string, h *tar.Header, _ io.Reader) error {
+			if under(name, []string{mn.Seed}) {
+				files++
+				size += h.Size
+			}
+			return nil
+		})
+		if err != nil {
+			r.fail(ctx, t, ts, err.Error())
+			return false
+		}
+		if files > maxSeedFiles || size > maxSeedBytes {
+			r.fail(ctx, t, ts, fmt.Sprintf("data.minio.seed %s has %d files and %d MiB; the most is %d files and %d MiB",
+				mn.Seed, files, size>>20, maxSeedFiles, maxSeedBytes>>20))
+			return false
+		}
+	}
+	secret := data.TaskSecretKey(runnerapi.Derive(t.key, "minio"))
+	ts.hide("minio.secret_key", secret)
+	if ts.state != runnerapi.StateReady && r.reportStep(ctx, t, ts, "Creating data", "") {
+		return false // a running preview (runner restart) stays ready meanwhile
+	}
+	v, created, err := r.opt.MinIO.EnsureTask(ctx, inst, t.ID, secret)
+	if err != nil {
+		r.passing(ctx, t, ts, fmt.Errorf("create the task's bucket: %w", err))
+		return false
+	}
+	if created && mn.Seed != "" {
+		err := walkCode(r.cache.path(t.ID), func(name string, h *tar.Header, body io.Reader) error {
+			if !under(name, []string{mn.Seed}) {
+				return nil
+			}
+			obj := strings.TrimPrefix(name, mn.Seed+"/")
+			if err := r.opt.MinIO.Put(ctx, v.Bucket, obj, body, h.Size); err != nil {
+				return fmt.Errorf("copy %s into the bucket: %w", name, err)
+			}
+			return nil
+		})
+		if err != nil {
+			// Remove the half-seeded bucket so the next pass makes and seeds it again.
+			if derr := r.opt.MinIO.DeleteTask(ctx, inst, t.ID); derr != nil {
+				err = errors.Join(err, fmt.Errorf("remove the half-seeded bucket: %w", derr))
+			}
+			r.passing(ctx, t, ts, err)
+			return false
+		}
+	}
+	ts.gen.minio = &v
+	return true
+}
+
+func (r *Runner) ensureDatabase(ctx context.Context, t task, ts *taskState, inst, tpl, pw string) bool {
+	ts.hide("postgres.password", pw)
+	if ts.state != runnerapi.StateReady && r.reportStep(ctx, t, ts, "Creating data", "") {
+		return false // a running preview (runner restart) stays ready meanwhile
+	}
+	v, err := r.opt.Postgres.EnsureTask(ctx, inst, t.ID, tpl, pw)
+	if err != nil {
+		r.passing(ctx, t, ts, fmt.Errorf("create the task's database: %w", err))
+		return false
+	}
+	ts.gen.postgres = &v
+	return true
+}
+
+// prepare makes sure the task has its prepared archive: an existing one,
+// or one its own prepare Job builds while it holds the key's lock.
+func (r *Runner) prepare(ctx context.Context, rt runtime.Runtime, t task, ts *taskState, cfg *config.Config, image string, base runtime.Spec, st runtime.Status) bool {
+	k := ts.gen.keys
+	path := r.cache.preparedPath(t.ID, k.prepare, k.shared)
+	lock, name := "p:"+k.prepare, "prepare-"+k.prepare[:12]
+	if _, err := os.Stat(path); err == nil {
+		// Built, maybe by this task's Job, which has then sent it and is
+		// ending: drop it.
+		if slices.ContainsFunc(ts.jobs, func(j runtime.Job) bool { return j.Name == name }) {
+			if err := r.dropJob(ctx, rt, t, ts, base, name); err != nil {
+				r.passing(ctx, t, ts, fmt.Errorf("remove the finished prepare: %w", err))
+				return false
+			}
+		}
+		r.unlock(lock, t.ID)
+		r.assign(t.ID, path)
+		ts.gen.prepared = true
+		return true
+	}
+	if !r.lock(lock, t.ID) {
+		r.reportStep(ctx, t, ts, "Waiting for another preview to install packages", "")
+		r.after(ctx, r.startRecheck, t.ID, ts)
+		return false
+	}
+	given := map[string]string{}
+	if k.shared {
+		for _, n := range cfg.Prepare.Secrets {
+			given[n] = ts.gen.secrets[n]
+		}
+	}
+	res, msg, err := r.runJob(ctx, rt, t, ts, base, st, name, func() runtime.Job {
+		r.mu.Lock()
+		r.uploads[t.ID] = &upload{path: path, secrets: given}
+		r.mu.Unlock()
+		return runtime.Job{
+			Name: name, Image: image,
+			Run:       "set -e\n" + strings.Join(cfg.Prepare.Run, "\n"),
+			SecretEnv: given,
+			UploadURL: r.opt.CodeBase + "/prepared/" + t.ID + "/" + runnerapi.Derive(t.key, "prepare-upload"),
+			MemoryMiB: r.jobMemory(ts), TimeoutSecs: prepareTimeout,
+		}
+	})
+	if err != nil {
+		r.passing(ctx, t, ts, fmt.Errorf("run prepare: %w", err))
+		return false
+	}
+	switch res {
+	case jobWaiting:
+		event := ""
+		if !k.shared && cfg.Prepare != nil && len(cfg.Prepare.Secrets) > 0 {
+			base := t.BaseBranch
+			if base == "" {
+				base = "the base branch"
+			}
+			event = "Installing packages; prepare.secrets are given only to previews of " + base
+		}
+		r.reportStep(ctx, t, ts, "Installing packages", event)
+		r.after(ctx, r.startRecheck, t.ID, ts)
+		return false
+	case jobFailed:
+		if p := r.uploadProblem(t.ID); p != "" {
+			msg = p
+		}
+		if err := r.dropJob(ctx, rt, t, ts, base, name); err != nil {
+			r.passing(ctx, t, ts, fmt.Errorf("remove the failed prepare: %w", err))
+			return false
+		}
+		r.unlock(lock, t.ID)
+		r.fail(ctx, t, ts, "prepare failed: "+msg)
+		return false
+	}
+	// Done: the Job's last step posted the archive. A runner restart in
+	// between loses it; the Job is then dropped and runs again.
+	if err := r.dropJob(ctx, rt, t, ts, base, name); err != nil {
+		r.passing(ctx, t, ts, fmt.Errorf("remove the finished prepare: %w", err))
+		return false
+	}
+	if _, err := os.Stat(path); err != nil {
+		r.after(ctx, r.startRecheck, t.ID, ts)
+		return false
+	}
+	r.unlock(lock, t.ID)
+	r.assign(t.ID, path)
+	ts.gen.prepared = true
+	return true
+}
+
+// template builds the database template with its Job while this task holds
+// the template's lock: BeginTemplate, migrate and seed, FinishTemplate.
+func (r *Runner) template(ctx context.Context, rt runtime.Runtime, t task, ts *taskState, pg *config.Postgres, image string, base runtime.Spec, st runtime.Status) bool {
+	tpl := ts.gen.keys.template
+	lock := "t:" + tpl
+	if !r.lock(lock, t.ID) {
+		r.reportStep(ctx, t, ts, "Waiting for another preview to make the database template", "")
+		r.after(ctx, r.startRecheck, t.ID, ts)
+		return false
+	}
+	name := "pgtpl-" + strings.TrimPrefix(tpl, "sl_"+r.instanceName()+"_t_")[:12]
+	var beginErr error
+	res, msg, err := r.runJob(ctx, rt, t, ts, base, st, name, func() runtime.Job {
+		v, err := r.opt.Postgres.BeginTemplate(ctx, tpl, pg.Extensions)
+		if err != nil {
+			beginErr = err
+			return runtime.Job{}
+		}
+		ts.hide("postgres.password", v.Password)
+		return runtime.Job{
+			Name: name, Image: image, Run: templateScript(pg),
+			Env: map[string]string{
+				"PGHOST": v.Host, "PGPORT": fmt.Sprint(v.Port), "PGUSER": v.User, "PGDATABASE": v.Database,
+			},
+			SecretEnv: map[string]string{"PGPASSWORD": v.Password, "DATABASE_URL": v.URL()},
+			MemoryMiB: r.jobMemory(ts), TimeoutSecs: templateTimeout,
+		}
+	})
+	if beginErr != nil {
+		r.unlock(lock, t.ID)
+		r.passing(ctx, t, ts, fmt.Errorf("start the database template: %w", beginErr))
+		return false
+	}
+	if err != nil {
+		r.passing(ctx, t, ts, fmt.Errorf("make the database template: %w", err))
+		return false
+	}
+	switch res {
+	case jobWaiting:
+		r.reportStep(ctx, t, ts, "Making the database template", "")
+		r.after(ctx, r.startRecheck, t.ID, ts)
+		return false
+	case jobFailed:
+		if err := r.dropJob(ctx, rt, t, ts, base, name); err != nil {
+			r.passing(ctx, t, ts, fmt.Errorf("remove the failed template Job: %w", err))
+			return false
+		}
+		if err := r.opt.Postgres.DropTemplate(ctx, tpl); err != nil {
+			r.log.Warn("drop a failed template; repair drops it once stale", "task", t.ID, "template", tpl, "error", err)
+		}
+		r.unlock(lock, t.ID)
+		r.fail(ctx, t, ts, "making the database template failed: "+msg)
+		return false
+	}
+	if err := r.opt.Postgres.FinishTemplate(ctx, tpl); err != nil {
+		r.passing(ctx, t, ts, fmt.Errorf("finish the database template: %w", err))
+		return false
+	}
+	if err := r.dropJob(ctx, rt, t, ts, base, name); err != nil {
+		r.passing(ctx, t, ts, fmt.Errorf("remove the finished template Job: %w", err))
+		return false
+	}
+	r.unlock(lock, t.ID)
+	return true
+}
+
+// templateScript runs migrate, then the seed command or each seed file.
+func templateScript(pg *config.Postgres) string {
+	lines := []string{}
+	if pg.Migrate != "" {
+		lines = append(lines, pg.Migrate)
+	}
+	if pg.SeedRun != "" {
+		lines = append(lines, pg.SeedRun)
+	}
+	for _, f := range pg.SeedFiles {
+		lines = append(lines, "psql -v ON_ERROR_STOP=1 -1 -f "+shellQuote(f))
+	}
+	if len(lines) == 0 {
+		lines = append(lines, "true")
+	}
+	return strings.Join(lines, "\n")
+}
+
+func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+
+type jobResult int
+
+const (
+	jobWaiting jobResult = iota
+	jobDone
+	jobFailed
+)
+
+// runJob makes sure the Job runs for this generation and reports how it
+// ended. A Job of that name that this generation did not add (an earlier
+// generation's, or one left from before a runner restart) is dropped first
+// and awaited until gone, so a failed Job is never found again. start
+// builds the Job just before it is added.
+func (r *Runner) runJob(ctx context.Context, rt runtime.Runtime, t task, ts *taskState, base runtime.Spec, st runtime.Status, name string, start func() runtime.Job) (jobResult, string, error) {
+	if ts.jobGen[name] == t.Generation {
+		s, ok := st.Jobs[name]
+		switch {
+		case !ok:
+			// Not seen yet, or removed behind our back: apply again.
+			return jobWaiting, "", r.ensureJobs(ctx, rt, t, ts, base)
+		case s.Failed:
+			return jobFailed, s.Message, nil
+		case s.Done:
+			return jobDone, "", nil
+		}
+		return jobWaiting, "", nil
+	}
+	if slices.ContainsFunc(ts.jobs, func(j runtime.Job) bool { return j.Name == name }) {
+		return jobWaiting, "", r.dropJob(ctx, rt, t, ts, base, name)
+	}
+	if _, ok := st.Jobs[name]; ok {
+		// Not in the Spec, still in the cluster: make sure it goes.
+		return jobWaiting, "", r.ensureJobs(ctx, rt, t, ts, base)
+	}
+	j := start()
+	if j.Name == "" {
+		return jobWaiting, "", nil // start failed; the caller reports it
+	}
+	ts.jobs = append(ts.jobs, j)
+	ts.jobGen[name] = t.Generation
+	return jobWaiting, "", r.ensureJobs(ctx, rt, t, ts, base)
+}
+
+// dropJob takes the Job (and its Secret) out of the task's Spec.
+func (r *Runner) dropJob(ctx context.Context, rt runtime.Runtime, t task, ts *taskState, base runtime.Spec, name string) error {
+	ts.jobs = slices.DeleteFunc(ts.jobs, func(j runtime.Job) bool { return j.Name == name })
+	delete(ts.jobGen, name)
+	if strings.HasPrefix(name, "prepare-") {
+		r.mu.Lock()
+		delete(r.uploads, t.ID)
+		r.mu.Unlock()
+	}
+	return r.ensureJobs(ctx, rt, t, ts, base)
+}
+
+// ensureJobs applies the task's Jobs beside the services it already runs.
+func (r *Runner) ensureJobs(ctx context.Context, rt runtime.Runtime, t task, ts *taskState, base runtime.Spec) error {
+	if r.stale(t) {
+		return errors.New("the task changed meanwhile")
+	}
+	s := base
+	s.Services, s.Jobs = ts.services, slices.Clone(ts.jobs)
+	if err := rt.Ensure(ctx, s); err != nil {
+		return fmt.Errorf("apply the task's jobs: %w", err)
+	}
+	return nil
+}
+
+// jobMemory is what a Job gets: the task's limit less a reserve and the
+// services that keep running beside it.
+// ponytail: with less than minJobMiB left, those services stop while the
+// Job runs (they come back with the final Ensure); give Jobs their own
+// quota if long-running previews must stay up through a rebuild.
+func (r *Runner) jobMemory(ts *taskState) int {
+	used := 0
+	for _, s := range ts.services {
+		used += s.MemoryMiB
+	}
+	if m := r.opt.TaskMemoryMiB - jobReserveMiB - used; m >= minJobMiB {
+		return m
+	}
+	ts.services = nil
+	return max(r.opt.TaskMemoryMiB-jobReserveMiB, minJobMiB)
+}
+
+// reportStep shows which step a starting task is in; event, when set, is
+// the timeline line instead of the step. It reports true when the pass
+// must stop because the report failed (a recheck is then set).
+func (r *Runner) reportStep(ctx context.Context, t task, ts *taskState, step, event string) bool {
+	if ts.state == runnerapi.StateStarting && ts.detail == step {
+		return false
+	}
+	if r.setState(ctx, t, ts, runnerapi.StateStarting, step, event, nil) {
+		return false
+	}
+	r.after(ctx, r.retryAfter, t.ID, ts)
+	return true
+}
+
+// lock takes an in-memory build lock for owner; false when another task
+// holds it. One task per key builds; the others wait and reuse.
+func (r *Runner) lock(key, owner string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if o, ok := r.locks[key]; ok && o != owner {
+		return false
+	}
+	r.locks[key] = owner
+	return true
+}
+
+func (r *Runner) unlock(key, owner string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.locks[key] == owner {
+		delete(r.locks, key)
+	}
+}
+
+// forget drops what the runner holds in memory for a task: its build
+// locks, its upload and its prepared archive. Call with mu held.
+func (r *Runner) forget(id string) {
+	for k, o := range r.locks {
+		if o == id {
+			delete(r.locks, k)
+		}
+	}
+	delete(r.uploads, id)
+	delete(r.prepared, id)
+}
+
+func (r *Runner) assign(id, path string) {
+	r.mu.Lock()
+	r.prepared[id] = path
+	r.mu.Unlock()
+}
+
+func (r *Runner) uploadProblem(id string) string {
+	r.mu.Lock()
+	u := r.uploads[id]
+	r.mu.Unlock()
+	if u == nil {
+		return ""
+	}
+	return u.problemText()
+}
+
+// deleteData removes the task's database and bucket on the shared servers.
+func (r *Runner) deleteData(ctx context.Context, inst, id string) error {
+	var errs []error
+	if r.opt.Postgres != nil {
+		if err := r.opt.Postgres.DeleteTask(ctx, inst, id); err != nil {
+			errs = append(errs, fmt.Errorf("database %s: %w", data.TaskDatabase(inst, id), err))
+		}
+	}
+	if r.opt.MinIO != nil {
+		if err := r.opt.MinIO.DeleteTask(ctx, inst, id); err != nil {
+			errs = append(errs, fmt.Errorf("bucket %s: %w", data.TaskBucket(inst, id), err))
+		}
+	}
+	return errors.Join(errs...)
+}

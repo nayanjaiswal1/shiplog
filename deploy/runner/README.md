@@ -41,17 +41,62 @@ kubectl -n shiplog-runner create configmap shiplog-runner-instance \
 
 Optional settings go into the `shiplog-runner` ConfigMap too: `SHIPLOG_MAX_TASKS` (default 5),
 `SHIPLOG_TASK_MEMORY_MIB` (default 4096), `SHIPLOG_TASK_CPU_MILLI` (default 4000),
-`SHIPLOG_CODE_CACHE_MIB` (default 3072). After a change, run
+`SHIPLOG_CODE_CACHE_MIB` (default 6144, at least 3048), `SHIPLOG_DEFAULT_IMAGE` and
+`SHIPLOG_DATA_NAMESPACE` (both below). After a change, run
 `kubectl -n shiplog-runner rollout restart deploy/shiplog-runner`.
 
 `SHIPLOG_PREVIEW_URL` must put `{host}` as the first label of the host name and nowhere else
 (`https://{host}.preview.example.com`): the runner's proxy finds a preview by that label.
 
 Each open preview keeps its code archive (up to 500 MiB) in the runner's data volume, an
-`emptyDir` of 4 GiB in `runner.yaml`. The runner starts a download only while one more archive
-fits in `SHIPLOG_CODE_CACHE_MIB`; a preview waits in "preparing" otherwise. For many previews
-of large repos, raise `SHIPLOG_CODE_CACHE_MIB` to about (`SHIPLOG_MAX_TASKS` + 1) x 500 and the
-volume's `sizeLimit` above it, or the kubelet evicts the runner when the volume fills.
+`emptyDir` of 8 GiB in `runner.yaml`, and so does each prepared archive (the result of a
+config's `prepare`, up to 2 GiB; one per project and base-branch state, shared by its
+previews, or one per preview on any other branch). The runner starts a download only while one
+more archive fits in `SHIPLOG_CODE_CACHE_MIB`; a preview waits in "preparing" otherwise. For
+many previews of large repos, raise `SHIPLOG_CODE_CACHE_MIB` and the volume's `sizeLimit` above
+it together, or the kubelet evicts the runner when the volume fills. Shared prepared archives
+unused for 7 days are deleted; a runner restart empties the volume and they are built again.
+
+### Default image
+
+A `preview.yml` without `image` runs its services, `prepare` and database template in
+`SHIPLOG_DEFAULT_IMAGE`, by default `ghcr.io/nayanjaiswal1/shiplog-toolchain:main`
+(`deploy/toolchain/Dockerfile`: Go, Node 22, Bun, Python 3, git, `psql`, curl). The runner also
+uses it for the step that sends a `prepare` result back, so it must have `sh`, `tar`, `gzip`
+and `curl`. Pin a `sha-<commit>` tag for repeatable previews.
+
+### Data servers (optional)
+
+`data.postgres` and `data.minio` in a `preview.yml` use one shared Postgres and one shared
+MinIO, installed with `deploy/data` (see its README). Each preview gets its own database and
+login, copied from a template the runner builds once per project, and its own bucket and
+login; the runner deletes them with the preview. `data.redis` needs no server: it runs inside
+the preview.
+
+Give the runner the administrator logins in the `shiplog-runner-data` Secret (never commit it):
+
+```sh
+kubectl -n shiplog-runner create secret generic shiplog-runner-data \
+  --from-literal=SHIPLOG_POSTGRES_ADMIN_URL='postgres://postgres:<password>@postgres.shiplog-data.svc:5432/postgres?sslmode=disable' \
+  --from-literal=SHIPLOG_MINIO_URL='http://minio.shiplog-data.svc:9000' \
+  --from-literal=SHIPLOG_MINIO_ACCESS_KEY='<MINIO_ROOT_USER>' \
+  --from-literal=SHIPLOG_MINIO_SECRET_KEY='<MINIO_ROOT_PASSWORD>'
+kubectl -n shiplog-runner rollout restart deploy/shiplog-runner
+```
+
+Either server may be left out. At start the runner checks each one it has (a superuser login
+for Postgres, a working admin login for MinIO) and, like the isolation check, takes no tasks
+until the checks pass; `/readyz` shows why under `data_servers`. A config asking for a server
+the runner does not have fails with a message naming the setting, and `data.postgres.version`
+must match the server's major version.
+
+Task pods reach the data servers through an egress rule to pods labelled
+`app.kubernetes.io/part-of=shiplog-data` in the namespace `SHIPLOG_DATA_NAMESPACE` (default
+`shiplog-data`), on ports 5432 and 9000 only. Set `SHIPLOG_DATA_NAMESPACE` to an empty value
+to drop that rule when you run no data servers.
+
+The runner never deletes databases, buckets or logins of previews shiplog does not list; it
+shows them under `unknown_data` on `/readyz`.
 
 ## 3. Install
 
