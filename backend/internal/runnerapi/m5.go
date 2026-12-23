@@ -53,6 +53,10 @@ type PushRequest struct {
 	Branch string `json:"branch"`
 	// BaseCommit is the task's Commit: the pushed history starts there.
 	BaseCommit string `json:"base_commit"`
+	// NewBranch: nothing of the task was pushed yet, so Branch must not
+	// exist on the remote (security §4): the push Job never moves a branch
+	// shiplog did not make.
+	NewBranch bool `json:"new_branch"`
 }
 
 // PushToken is a short-lived token that can write only the task's repo.

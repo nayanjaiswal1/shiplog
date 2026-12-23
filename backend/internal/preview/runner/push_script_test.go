@@ -130,8 +130,9 @@ func (g *gitEnv) save(pushID string) string {
 	return rep.Head
 }
 
-// push runs the push script with the token only in its environment.
-func (g *gitEnv) push(branch string) (int, string, string) {
+// push runs the push script with the token only in its environment;
+// extra adds variables such as NEW_BRANCH=1.
+func (g *gitEnv) push(branch string, extra ...string) (int, string, string) {
 	g.t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		g.mu.Lock()
@@ -151,6 +152,7 @@ func (g *gitEnv) push(branch string) (int, string, string) {
 	cmd.Env = append(slicesClone(g.env), "BUNDLE_URL="+srv.URL+"/bundle", "REMOTE="+g.origin, "BRANCH="+branch,
 		"BASE_COMMIT="+g.base, "PUSH_USER=x-access-token", "REVOKE_URL="+srv.URL+"/revoke", "PUSH_TOKEN="+pushToken,
 		"TMPDIR="+filepath.ToSlash(g.dir))
+	cmd.Env = append(cmd.Env, extra...)
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	err := cmd.Run()
@@ -205,7 +207,7 @@ func TestPushScript(t *testing.T) {
 	}
 
 	// First push: replayed onto main, secret.txt kept, the token revoked.
-	code, out, errs := g.push(branch)
+	code, out, errs := g.push(branch, "NEW_BRANCH=1")
 	if code != 0 {
 		t.Fatalf("push: %d\n%s\n%s", code, out, errs)
 	}
@@ -227,8 +229,9 @@ func TestPushScript(t *testing.T) {
 		t.Fatalf("revoke calls %q", revoked)
 	}
 
-	// The same work again: the same commits, nothing to force.
-	if code, out, errs := g.push(branch); code != 0 || lastLine(out) != "shiplog-pushed "+head+" "+work {
+	// The same work again, even as a first push whose report was lost: the
+	// same commits, nothing to force.
+	if code, out, errs := g.push(branch, "NEW_BRANCH=1"); code != 0 || lastLine(out) != "shiplog-pushed "+head+" "+work {
 		t.Fatalf("re-push: %d %q %s", code, out, errs)
 	}
 
@@ -297,5 +300,32 @@ func TestGitScriptForeignRepo(t *testing.T) {
 	g.git(g.ws, "-c", "user.name=agent", "-c", "user.email=agent@example.com", "commit", "-q", "-m", "own")
 	if code, _, errs := g.ws_("commit", g.base, "m"); code != 1 || !strings.Contains(errs, "no shiplog-base tag") {
 		t.Fatalf("foreign repo: %d %s", code, errs)
+	}
+}
+
+// A first push never moves a branch that exists: not the base branch whose
+// tip is the base commit (a plain fast-forward otherwise), nor another.
+func TestPushScriptNewBranchExists(t *testing.T) {
+	g := newGitEnv(t)
+	if code, _, errs := g.ws_("init", g.base); code != 0 {
+		t.Fatalf("init: %d %s", code, errs)
+	}
+	g.write(g.ws, "app.txt", "one\ntwo\n")
+	g.save("1")
+	for _, branch := range []string{"main", "other"} {
+		if branch == "other" {
+			g.git("", "--git-dir="+g.origin, "branch", "other", g.base)
+		}
+		code, _, errs := g.push(branch, "NEW_BRANCH=1")
+		if code != pushExitRejected || !strings.Contains(lastLine(errs), "already exists") {
+			t.Fatalf("%s: %d %s", branch, code, errs)
+		}
+		if g.remoteHead(branch) != g.base {
+			t.Fatalf("%s was moved", branch)
+		}
+	}
+	// A new branch is made.
+	if code, _, errs := g.push("shiplog/1-new", "NEW_BRANCH=1"); code != 0 {
+		t.Fatalf("new branch: %d %s", code, errs)
 	}
 }

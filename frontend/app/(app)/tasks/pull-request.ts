@@ -29,6 +29,14 @@ export function validBranch(b: string): boolean {
   return b.split("/").every((part) => !part.startsWith(".") && !part.endsWith(".lock"));
 }
 
+/** The API refuses the PR's base as the push target (security §4): the work goes to a branch of its own. */
+export function isBaseBranch(branch: string, base: string): boolean {
+  const name = (b: string) => b.trim().replace(/^refs\/heads\//, "");
+  return base !== "" && name(branch) === name(base);
+}
+
+export const baseBranchError = (base: string): string => `Push to a new branch, not the base branch ${base}.`;
+
 export const pushActive = (p: Push | null): boolean => p?.status === "queued" || p?.status === "running";
 
 /** The push status line (contract m5 §8); null when there is nothing to say. */

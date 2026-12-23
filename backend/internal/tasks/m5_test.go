@@ -177,6 +177,15 @@ func TestPushAndPullRequest(t *testing.T) {
 	if _, err := e.s.Changes(e.ctx, e.otherOwner(), e.carol, id); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("other workspace's changes: %v", err)
 	}
+	// Never the PR's base branch, also not spelled as a ref (422).
+	for _, base := range []string{"main", "refs/heads/main"} {
+		onBase := pr
+		onBase.Branch = base
+		_, err := e.s.RequestPush(e.ctx, e.owner, e.alice, id, onBase)
+		if code, _ := httpCode(err); code != http.StatusUnprocessableEntity || fieldOf(err) != "branch" {
+			t.Fatalf("push to base %q: %d %v", base, code, err)
+		}
+	}
 	p, err := e.s.RequestPush(e.ctx, e.owner, e.alice, id, pr)
 	if err != nil || p.Status != "queued" || p.Branch != "task/1-main" || !p.OpenPR {
 		t.Fatalf("push %+v %v", p, err)
@@ -185,7 +194,7 @@ func TestPushAndPullRequest(t *testing.T) {
 		t.Fatalf("second push: %d %s", code, c)
 	}
 	task := e.poll(t, a, 1).Tasks[0]
-	if task.Push == nil || task.Push.ID != p.ID || task.Push.Branch != p.Branch || task.Push.Status != "queued" || task.Fork {
+	if task.Push == nil || task.Push.ID != p.ID || task.Push.Branch != p.Branch || task.Push.Status != "queued" || !task.Push.NewBranch || task.Fork {
 		t.Fatalf("poll push %+v", task.Push)
 	}
 
@@ -255,6 +264,9 @@ func TestPushAndPullRequest(t *testing.T) {
 	p2, err := e.s.RequestPush(e.ctx, e.owner, e.alice, id, PushInput{})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if task := e.poll(t, a, 1).Tasks[0]; task.Push == nil || task.Push.ID != p2.ID || task.Push.NewBranch {
+		t.Fatalf("a later push makes no new branch: %+v", task.Push)
 	}
 	if err := e.s.ReportPush(e.ctx, a, id, p2.ID, runnerapi.PushReport{Status: "failed", Reason: "workflow", Detail: "needs workflows"}); err != nil {
 		t.Fatal(err)
@@ -541,6 +553,43 @@ func TestPRCheck(t *testing.T) {
 	var desired string
 	if err := e.pool.QueryRow(e.ctx, `SELECT desired FROM tasks WHERE pr_number = 1`).Scan(&desired); err != nil || desired != "deleted" {
 		t.Fatalf("closed preview %s %v", desired, err)
+	}
+}
+
+// Turning previews on reaches PRs that are already open: the repo was in the
+// check for a task's PR, so its list is unchanged (ETag) and no webhook comes.
+func TestPRPreviewsOnOpenPRs(t *testing.T) {
+	e := setup(t)
+	fake := e.withGit(t)
+	e.runner(t, e.owner, "a")
+	e.key(t, e.owner, e.alice, "team2", true, nil)
+	owned := e.createWithPrompt(t, e.owner, e.alice, "x", "")
+	dbtest.Exec(t, e.pool, `UPDATE tasks SET branch = 'feature/x', pr_number = 7, pr_state = 'open', pr_head_sha = $2 WHERE id = $1`, owned, headA)
+	fake.AddPR(gitprovider.PR{Repo: "acme/app", Number: 7, Title: "X", State: "open", HeadRef: "feature/x", HeadSHA: headA, BaseRef: "main"})
+	fake.AddPR(gitprovider.PR{Repo: "acme/app", Number: 9, Title: "Y", State: "open", HeadRef: "y", HeadSHA: headB, BaseRef: "main"})
+
+	etags, err := e.s.checkPRs(e.ctx, map[string]string{})
+	if err != nil || len(e.queuedJobs(t, ghsync.KindPRPreview)) != 0 {
+		t.Fatalf("check with previews off queued: %v %v", e.queuedJobs(t, ghsync.KindPRPreview), err)
+	}
+
+	// The check: the flag changed, so the unchanged list is read in full.
+	dbtest.Exec(t, e.pool, `UPDATE projects SET pr_previews = true`)
+	if _, err := e.s.checkPRs(e.ctx, etags); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.queuedJobs(t, ghsync.KindPRPreview); strings.Join(got, ",") != "acme/app#9" {
+		t.Fatalf("check after on queued %v", got)
+	}
+	dbtest.Exec(t, e.pool, `DELETE FROM jobs WHERE kind = $1`, ghsync.KindPRPreview)
+
+	// The switch itself queues them, with no check running.
+	dbtest.Exec(t, e.pool, `UPDATE projects SET pr_previews = false`)
+	if err := e.s.SetPRPreviews(e.ctx, e.owner, e.alice, "app", true); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.queuedJobs(t, ghsync.KindPRPreview); strings.Join(got, ",") != "acme/app#9" {
+		t.Fatalf("switch on queued %v", got)
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"slices"
@@ -359,8 +360,9 @@ func (s *Service) GetPRPreviews(ctx context.Context, cur workspaces.Current, use
 }
 
 // SetPRPreviews turns the project's PR previews on or off (owners and
-// admins); off deletes its PR preview tasks. Open PRs get previews from
-// the next check or webhook.
+// admins); off deletes its PR preview tasks. On lists the project's repos'
+// open PRs right away and queues their previews, since turning it on sends
+// no webhook and the one-minute check may be off.
 func (s *Service) SetPRPreviews(ctx context.Context, cur workspaces.Current, userID, slug string, on bool) error {
 	projectID, err := s.previewProject(ctx, cur, userID, slug)
 	if err != nil {
@@ -388,7 +390,41 @@ func (s *Service) SetPRPreviews(ctx context.Context, cur workspaces.Current, use
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("tasks: commit pr previews: %w", err)
 	}
+	if on {
+		s.checkProjectPRs(ctx, cur.ID, projectID)
+	}
 	return nil
+}
+
+// checkProjectPRs queues a preview sync of each open PR of the project's
+// repos. The switch is already saved, so a GitHub error is only logged:
+// the one-minute check (keyed on the previews flag) catches up.
+func (s *Service) checkProjectPRs(ctx context.Context, workspaceID, projectID string) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT w.github_installation_id, lower(r.full_name) FROM repos r JOIN workspaces w ON w.id = $2
+		 WHERE r.project_id = $1 AND w.github_installation_id IS NOT NULL AND w.github_suspended_at IS NULL
+		 ORDER BY 2 LIMIT $3`, projectID, workspaceID, maxCheckRepos)
+	if err != nil {
+		slog.Warn("tasks: repos of pr previews", "error", err)
+		return
+	}
+	type repo struct {
+		inst int64
+		name string
+	}
+	repos, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (repo, error) {
+		var x repo
+		return x, r.Scan(&x.inst, &x.name)
+	})
+	if err != nil {
+		slog.Warn("tasks: repos of pr previews", "error", err)
+		return
+	}
+	for _, r := range repos {
+		if _, err := s.checkRepo(ctx, r.inst, r.name, workspaceID, true, ""); err != nil {
+			slog.Warn("tasks: open prs of a repo", "repo", r.name, "error", err)
+		}
+	}
 }
 
 // HTTP handlers.

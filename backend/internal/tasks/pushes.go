@@ -252,6 +252,12 @@ func (s *Service) RequestPush(ctx context.Context, cur workspaces.Current, userI
 	if branch == "" {
 		branch = defaultBranch(t.number, t.title)
 	}
+	// The work goes to a branch of its own, never straight onto the PR's base
+	// (security §4); the push Job also refuses a first push to any branch
+	// that already exists (PushRequest.NewBranch).
+	if strings.TrimPrefix(branch, "refs/heads/") == strings.TrimPrefix(t.ref, "refs/heads/") {
+		return Push{}, fieldError("branch", "Push to a new branch, not the base branch "+t.ref+".")
+	}
 	if t.pushedSHA != "" && t.branch != "" && branch != t.branch {
 		return Push{}, fieldError("branch", "The branch is fixed after the first push: "+t.branch+".")
 	}

@@ -73,7 +73,9 @@ func (s *Service) checkPRs(ctx context.Context, etags map[string]string) (map[st
 	}
 	next := make(map[string]string, len(repos))
 	for _, r := range repos {
-		key := strconv.FormatInt(r.inst, 10) + "/" + r.name
+		// The flag is in the key: a 304 says only that the PRs did not
+		// change, so turning previews on must list them in full again.
+		key := strconv.FormatInt(r.inst, 10) + "/" + r.name + "/" + strconv.FormatBool(r.previews)
 		next[key] = etags[key]
 		etag, err := s.checkRepo(ctx, r.inst, r.name, r.ws, r.previews, etags[key])
 		if err != nil {

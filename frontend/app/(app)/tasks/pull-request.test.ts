@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import type { PullRequest, Push } from "@/lib/types";
-import { defaultBranch, forkWaiting, prChipLabel, prHeaderTitle, pushActive, pushStatusText, validBranch } from "./pull-request";
+import { defaultBranch, forkWaiting, isBaseBranch, prChipLabel, prHeaderTitle, pushActive, pushStatusText, validBranch } from "./pull-request";
 
 const push = (p: Partial<Push>): Push => ({
   id: 1,
@@ -106,5 +106,18 @@ describe("forkWaiting", () => {
     expect(forkWaiting(pr({ approved_sha: "b".repeat(40) }))).toBe(false);
     expect(forkWaiting(pr({ fork: false }))).toBe(false);
     expect(forkWaiting(null)).toBe(false);
+  });
+});
+
+describe("isBaseBranch", () => {
+  it("flags the PR's base, also spelled as a ref", () => {
+    expect(isBaseBranch("main", "main")).toBe(true);
+    expect(isBaseBranch(" refs/heads/main ", "main")).toBe(true);
+    expect(isBaseBranch("task/1-x", "main")).toBe(false);
+    expect(isBaseBranch("Main", "main")).toBe(false);
+  });
+
+  it("checks nothing before the draft gives the base", () => {
+    expect(isBaseBranch("main", "")).toBe(false);
   });
 });

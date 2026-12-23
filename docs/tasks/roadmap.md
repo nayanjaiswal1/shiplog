@@ -104,26 +104,28 @@ No dates: milestone 1 is there to find out how hard the rest is.
 - A UI-only task with labels waits if its shared backend is already on a runner without those labels. Confirm this edge case is acceptable.
 - Still open from earlier milestones: kit visibility and licence, the shiplog licence, registries for the toolchain and agent images, installing `deploy/data`, and all real-cluster checks (m4 tasks.md §5) that need the owner or CI.
 
-### Status of milestone 5, GitHub PRs with preview links (in progress, 2026-12-24)
+### Status of milestone 5, GitHub PRs with preview links (2026-12-24)
 
-**In progress** (branch `feat/tasks-m5`, [task list](../../openspec/changes/m5/tasks.md), [contract](../../openspec/changes/m5/contracts.md)): the contract, the migration, the runner protocol and the `gitprovider` types are committed. The pieces being built: the GitHub provider, the API (push, PR, changes, webhooks, one-minute check, fork approval), the runner (workspace git, bundle, push Job), the dashboard, and the deploy and docs changes.
+**Built** (branch `feat/tasks-m5`, [task list](../../openspec/changes/m5/tasks.md), [contract](../../openspec/changes/m5/contracts.md)): the GitHub provider (scoped push token, idempotent PR open, open-PR list with ETag, one upserted comment); the API (Create PR and Push changes, the drafted PR, the changes list, the delete guard for unpushed work, runner push token and push report that opens the PR, work reports, webhook and one-minute check queuing PR preview syncs, fork approval, the project PR previews switch); the runner (workspace git with hooks off, bundle, a clean push Job that holds the token, replays the work onto the real base and never forces); the dashboard (Create PR dialog, push status line, PR chip, Changes tab, PR column, PR preview page with fork approval, PR previews switch); Postgres 17 and the MinIO pin in `deploy/data`. Review fixes of 2026-12-24: the PR's base branch is refused as the push target (API 422 and the dialog), and a task's first push only creates a branch, so shiplog never fast-forwards `main` or someone else's branch; turning PR previews on queues previews of PRs already open (at once, and the one-minute check's ETag now depends on the previews flag).
 
-**Owner decisions of 2026-12-23, applied:** Postgres 17 (`postgres:17.7-bookworm`) for `deploy/data`; MinIO kept on its last community image, cluster-internal, with a `ponytail:` note naming the upgrade path; the toolchain image `ghcr.io/nayanjaiswal1/shiplog-toolchain` with tags `:main` and `:sha-<short>` built by CI on main (all CI images now use the 7-character short commit); kit stays private and MindForge reads it with `KIT_READ_TOKEN`; Apache-2.0 in `LICENSE`, with no header in each file.
+**Checked here:** `gofmt`, `go vet` (also `-tags=cluster`), `go build`, all Go tests including the Postgres DB tests and the push script against local repos, `go mod tidy`, and the frontend typecheck, lint and tests.
 
-**Unverified:** nothing has run on a cluster or against GitHub. CI has not run the new image tags. The real checks (tasks.md §6: open, push, close and fork on a test repo; a hostile git hook cannot get the token; nothing is force-pushed; a PR made elsewhere gets a preview) need the owner or CI.
+**Unverified:** nothing has run on a cluster or against GitHub, and CI has not run the new image tags. The dashboard at 375 px and in both themes (tasks.md 4.5) needs a browser; the real checks (tasks.md §6: open, push, close and fork on a test repo; a hostile git hook cannot get the token; nothing is force-pushed; a PR made elsewhere gets a preview) need the owner or CI.
 
 **Open decisions (owner):**
 
-- Change the GitHub App's permissions to Contents: write and Pull requests: write, and accept them on each installation ([hosting.md](../hosting.md#write-access-for-tasks-milestone-5)). Nothing in this milestone changes GitHub settings.
-- No Workflows permission: a push that changes `.github/workflows` fails and names the files. Confirm, or grant it knowing an agent could then change CI.
-- No GitHub deployment status yet; the PR comment carries the link (ponytail). Add it with the Deployments permission when the PR page should show an environment.
-- The PR body is prefilled from the agent's last reply (ponytail). Confirm, or ask the agent for a description in its own turn.
-- A PR that changes `.shiplog/` keeps today's approval of each config hash, not "the base branch's version until approved".
-- While kit is private, a MindForge PR preview gets no `prepare.secrets` and fails at `prepare`. Decide whether PR previews of MindForge are wanted before kit is public.
-- MinIO gets no security fixes on its pinned image. Before going public, pick an image built from source or another S3 server with the MinIO admin API; also whether the AGPL is acceptable.
-- Visibility of the GHCR packages (backend, frontend, runner, toolchain, agent): private today; the cluster needs a pull secret.
-- Not in milestone 5 ([contract §10](../../openspec/changes/m5/contracts.md#10-not-in-milestone-5)): "Open as task" on a PR made elsewhere, automatic draft PRs, the patch download on delete, "N commits behind" and Update, GitLab.
-- Still open from earlier milestones: a fresh public history or the existing one, installing `deploy/data`, and all real-cluster checks.
+- GitHub App permissions: the App must be changed to Contents: write and Pull requests: write (and subscribed to `pull_request` events), and each installation must approve ([hosting.md](../hosting.md#write-access-for-tasks-milestone-5)); owner action on GitHub, not done here.
+- No GitHub deployment status in M5 (design §12 names one); the PR comment carries the link. Confirm, or schedule it with the Deployments permission.
+- The PR body is drafted from the agent's last reply rather than a dedicated drafting turn (ponytail). Confirm.
+- Changed files are stored on the task as numstat metadata (paths and line counts, never content), deviating from design §15 "asked from the runner and not stored". Confirm.
+- The workspace's base commit is synthetic (code arrives as a GitHub tar archive) and the push Job replays the agent's commits onto the real base; files with `export-subst` that the agent edits may fail to apply. Confirm, or move to a real clone through a clone Job with a clone token.
+- Pushes and PRs require the GitHub App installation; workspaces in user-token mode cannot push (a user's token is never handed out). Confirm.
+- Pushes are explicit (Create PR / Push changes); a task with an open PR does not auto-push after each turn. Confirm or ask for auto-push.
+- Not in M5: "Open as task" on PRs made elsewhere, automatic draft PRs ("When finished"), patch download on delete, "N commits behind" / Update, base-branch config for PRs changing `.shiplog/` (per-hash approval still applies).
+- Postgres pin `postgres:17.7-bookworm` chosen from known releases without network access; bump to the newest 17.x patch before installing. A `deploy/data` volume made by 16 needs a fresh PVC or `pg_upgrade`.
+- MinIO: confirm the exact last community release tag to pin (current pin `RELEASE.2025-04-22T22-12-26Z`) and that its AGPL licence is acceptable.
+- The one-minute check keeps ETags in memory (one full fetch per repo after an API restart) and lists at most 300 open PRs per repo (ponytail).
+- Still open from earlier milestones: installing `deploy/data` on the real cluster, registries and publishing for the toolchain and agent images, and all real-cluster checks (m5 tasks.md §6: open/push/close/fork on a test repo, a hostile git hook cannot get the token) need the owner or CI.
 
 ## Order
 

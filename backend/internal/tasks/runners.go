@@ -647,7 +647,7 @@ func (s *Service) runnerTasks(ctx context.Context, runnerID string) ([]runnerapi
 		        t.preview_host, t.preview_key_enc,
 		        COALESCE((SELECT array_agg(c.sha256 ORDER BY c.sha256) FROM preview_configs c
 		                  WHERE c.project_id = t.project_id AND c.approved_at IS NOT NULL), '{}'),
-		        t.kind, t.settings, COALESCE(t.backend_task_id::text, ''), t.pr_fork, tp.id, tp.status, tp.branch
+		        t.kind, t.settings, COALESCE(t.backend_task_id::text, ''), t.pr_fork, tp.id, tp.status, tp.branch, t.pushed_sha = ''
 		 FROM tasks t
 		 LEFT JOIN task_pushes tp ON tp.task_id = t.id AND tp.status IN ('queued', 'running') AND t.desired = 'running'
 		 WHERE t.runner_id = $1 AND t.state <> 'closed' ORDER BY t.created_at, t.id`, runnerID)
@@ -661,16 +661,17 @@ func (s *Service) runnerTasks(ctx context.Context, runnerID string) ([]runnerapi
 		enc                    string
 		pushID                 *int64
 		pushStatus, pushBranch *string
+		newBranch              bool
 	}
 	list, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (row, error) {
 		var x row
 		if err := r.Scan(&x.t.ID, &x.t.Number, &x.t.Generation, &x.t.Desired, &x.t.State, &x.t.Repo, &x.t.Ref, &x.t.Commit,
 			&x.t.Project, &x.t.BaseBranch, &x.t.PreviewHost, &x.enc, &x.t.ApprovedConfigs,
-			&x.t.Kind, &x.t.Settings, &x.t.BackendID, &x.t.Fork, &x.pushID, &x.pushStatus, &x.pushBranch); err != nil {
+			&x.t.Kind, &x.t.Settings, &x.t.BackendID, &x.t.Fork, &x.pushID, &x.pushStatus, &x.pushBranch, &x.newBranch); err != nil {
 			return x, err
 		}
 		if x.pushID != nil {
-			x.t.Push = &runnerapi.PushRequest{ID: *x.pushID, Status: *x.pushStatus, Branch: *x.pushBranch, BaseCommit: x.t.Commit}
+			x.t.Push = &runnerapi.PushRequest{ID: *x.pushID, Status: *x.pushStatus, Branch: *x.pushBranch, BaseCommit: x.t.Commit, NewBranch: x.newBranch}
 		}
 		return x, nil
 	})

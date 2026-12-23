@@ -296,12 +296,20 @@ func (r *Runner) pushJob(t task, p runnerapi.PushRequest, tok runnerapi.PushToke
 			"REMOTE":      tok.Remote,
 			"BRANCH":      p.Branch,
 			"BASE_COMMIT": p.BaseCommit,
+			"NEW_BRANCH":  newBranchEnv(p.NewBranch),
 			"PUSH_USER":   user,
 			"REVOKE_URL":  tok.RevokeURL,
 		},
 		SecretEnv: map[string]string{"PUSH_TOKEN": tok.Token},
 		MemoryMiB: runtime.NoCodeMemoryMiB, TimeoutSecs: pushTimeout,
 	}
+}
+
+func newBranchEnv(b bool) string {
+	if b {
+		return "1"
+	}
+	return ""
 }
 
 // checkToken checks the API's push token before it goes anywhere.

@@ -27,6 +27,8 @@ import {
   pushStatusText,
   TITLE_ERROR,
   validBranch,
+  isBaseBranch,
+  baseBranchError,
 } from "../pull-request";
 
 /** ?pr=new opens the Create PR dialog: the push status line's Try again links there. */
@@ -91,6 +93,10 @@ export function CreatePullRequest({ task, showButton, branchLocked }: { task: Ta
 
   async function onSubmit(values: Values) {
     setSubmitError("");
+    if (isBaseBranch(values.branch, draft.base)) {
+      form.setError("branch", { message: baseBranchError(draft.base) }, { shouldFocus: true });
+      return;
+    }
     const res = await createPullRequest(task.id, values);
     if (res.ok) {
       dialog.current?.close();

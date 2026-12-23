@@ -67,8 +67,8 @@ const pushedPrefix = "shiplog-pushed"
 // from PUSH_TOKEN (the Job's Secret) through a credential helper that
 // reads it from the environment, so it is in no argument, file or output.
 //
-// Inputs: BUNDLE_URL, REMOTE, BRANCH, BASE_COMMIT, PUSH_USER, REVOKE_URL
-// ("" = none), PUSH_TOKEN.
+// Inputs: BUNDLE_URL, REMOTE, BRANCH, BASE_COMMIT, NEW_BRANCH ("1" on the
+// task's first push), PUSH_USER, REVOKE_URL ("" = none), PUSH_TOKEN.
 //
 // It fetches the bundle and BASE_COMMIT (depth 1), checks that
 // shiplog-base is the only root of the work, and replays the first-parent
@@ -76,7 +76,9 @@ const pushedPrefix = "shiplog-pushed"
 // with its original author, committer, dates and message: the same work
 // always gives the same commits, so pushing again is a fast-forward. A
 // branch that exists and is not an ancestor of the new head is never
-// forced (exit 10); no change gives exit 11; GitHub's refusal of workflow
+// forced (exit 10); on a first push (NEW_BRANCH=1) a branch that exists
+// is refused too (exit 10) unless it already holds part of this work, so
+// shiplog only ever moves a branch it made; no change gives exit 11; GitHub's refusal of workflow
 // files exit 12 with the file names as the last line. The token is revoked
 // whatever happens. The last line on success is
 // "shiplog-pushed <head> <work head>", also in /dev/termination-log.
@@ -144,6 +146,12 @@ fi
 listed=$(g ls-remote "$REMOTE" "refs/heads/$BRANCH") || fail 1 "could not read the branch $BRANCH"
 old=$(printf '%s\n' "$listed" | awk -v b="refs/heads/$BRANCH" '$2 == b { print $1 }')
 if [ "$old" = "$new" ]; then pushed "$new" "$work"; fi
+# A first push makes the branch. An existing one is moved only when its tip
+# is one of the replayed commits (an earlier push of this work whose report
+# was lost), never when it is the base commit or anything else.
+if [ "${NEW_BRANCH:-}" = 1 ] && [ -n "$old" ] && { [ "$old" = "$(g rev-parse "$BASE_COMMIT^{commit}")" ] || ! g merge-base --is-ancestor "$old" "$new" 2>/dev/null; }; then
+  fail 10 "The branch $BRANCH already exists; shiplog pushes a task's work to a new branch."
+fi
 if [ -n "$old" ] && ! g merge-base --is-ancestor "$old" "$new" 2>/dev/null; then
   fail 10 "The branch $BRANCH has commits the work does not have; shiplog never force-pushes."
 fi

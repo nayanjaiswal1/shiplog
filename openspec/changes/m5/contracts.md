@@ -56,6 +56,7 @@ The workspace's root commit is synthetic (the code arrives as GitHub's tar archi
    - replay the first-parent chain `shiplog-base..HEAD` onto `BaseCommit`: for each commit, apply its diff to the previous replayed tree (`git apply --cached --binary`), `git commit-tree` with the original author, committer, dates and message. The replay is deterministic, so a second push re-creates the same commits and is a fast-forward;
    - no change at all → exit as `empty`;
    - if `refs/heads/<Branch>` exists on the remote and is not an ancestor of the new head → `rejected` (never forced);
+   - on the task's first push (`NewBranch`, no `pushed_sha` yet) an existing `refs/heads/<Branch>` → `rejected`, unless its tip is one of the replayed commits (an earlier push of this work whose report was lost); the API also refuses `Branch` = the task's `ref` (422), so the work never lands on the PR's base or on a branch shiplog did not make;
    - `git push <Remote> <new>:refs/heads/<Branch>` (no `+`, no `--force`); GitHub's "refusing to allow … workflow" → `workflow` with the file names;
    - always `DELETE RevokeURL` with the token when it ends.
 6. The runner reports `done` with `Head` (remote) and `WorkHead` (local), or `failed` with a reason, deletes the Job, its Secret and the bundle.
@@ -108,7 +109,7 @@ Only additions; an older runner ignores them.
 
 ### 5.1 Poll
 
-- `Task.Push *PushRequest` — the task's queued or running push (`ID`, `Status`, `Branch`, `BaseCommit` = `Task.Commit`). A running push in the answer after a runner restart is run again from step 3.2.2.
+- `Task.Push *PushRequest` — the task's queued or running push (`ID`, `Status`, `Branch`, `BaseCommit` = `Task.Commit`, `NewBranch` = the task has no `pushed_sha` yet). A running push in the answer after a runner restart is run again from step 3.2.2.
 - `Task.Fork bool` — fork PR preview: no `PathSecrets` call; every `${secrets.*}` and `prepare.secrets` value is empty; one info event "Fork PR: project secrets are not given to it."
 - `Task.Kind` may be `KindPR`; `Task.Ref` is `pull/<n>`; when `Task.Commit` changes (generation bumps) the runner fetches the new archive and replaces `/code` in place, keeping the namespace, link and data, re-checks the config hash (new hash → `needs_approval` as today), re-runs `prepare` when the config has one, and restarts the services.
 
