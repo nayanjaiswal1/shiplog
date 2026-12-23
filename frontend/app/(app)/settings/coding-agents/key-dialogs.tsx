@@ -14,11 +14,14 @@ import { Segmented } from "@nayanjaiswal1/kit/ui/segmented";
 import { TagInput } from "@nayanjaiswal1/kit/ui/tag-input";
 import type { ActionResult } from "@nayanjaiswal1/kit/api/server";
 import { Modal } from "@/components/modal";
-import type { AgentKey } from "@/lib/types";
+import type { AgentKey, AgentProvider } from "@/lib/types";
+import { AGENT_LABEL, PROVIDER_LABEL } from "../../tasks/labels";
 import { addKey, editKey, replaceKeyValue } from "./actions";
-import { keyNameSchema, keyValueSchema, limitsSchema, MAX_KEY_PROJECTS, MAX_RPM, MAX_TOKENS, type KeySettings } from "./rules";
+import { KEY_RULES, keyNameSchema, keyValueSchema, limitsSchema, MAX_KEY_PROJECTS, MAX_RPM, MAX_TOKENS, type KeySettings } from "./rules";
 
-const UNREACHABLE = "Could not reach Anthropic to check the key.";
+const unreachable = (p: AgentProvider) => `Could not reach ${PROVIDER_LABEL[p]} to check the key. Try again.`;
+
+const PROVIDERS = (["claude", "codex"] as const).map((p) => ({ value: p, label: `${PROVIDER_LABEL[p]} for ${AGENT_LABEL[p]}` }));
 
 const whole = (max: number) =>
   z
@@ -31,6 +34,7 @@ const formSchema = z
   .object({
     name: keyNameSchema,
     scope: z.enum(["workspace", "personal"]),
+    provider: z.enum(["claude", "codex"]),
     value: z.string(),
     task_tokens: whole(MAX_TOKENS),
     day_tokens: whole(MAX_TOKENS),
@@ -47,7 +51,7 @@ type Values = z.infer<typeof formSchema>;
 
 // Adding also checks the value; editing never sends one.
 const addSchema = formSchema.superRefine((v, ctx) => {
-  const r = keyValueSchema.safeParse(v.value);
+  const r = keyValueSchema(v.provider).safeParse(v.value);
   if (!r.success) ctx.addIssue({ code: "custom", path: ["value"], message: r.error.issues[0]?.message ?? "Paste the whole key." });
 });
 
@@ -71,6 +75,7 @@ function defaults(key: AgentKey | undefined, canWorkspace: boolean): Values {
   return {
     name: key?.name ?? "",
     scope: key?.scope ?? (canWorkspace ? "workspace" : "personal"),
+    provider: key?.provider ?? "claude",
     value: "",
     task_tokens: num(key?.limits.task_tokens),
     day_tokens: num(key?.limits.day_tokens),
@@ -85,6 +90,7 @@ function defaults(key: AgentKey | undefined, canWorkspace: boolean): Values {
 const FIELD: Record<string, FieldPath<Values>> = {
   name: "name",
   scope: "scope",
+  provider: "provider",
   value: "value",
   limits: "task_tokens",
   "limits.task_tokens": "task_tokens",
@@ -125,6 +131,7 @@ export function KeyDialog({
   const { errors, isSubmitting } = form.formState;
   const allProjects = useWatch({ control: form.control, name: "all_projects" });
   const scopeValue = useWatch({ control: form.control, name: "scope" });
+  const provider = useWatch({ control: form.control, name: "provider" });
   // Projects the key already has, even when they are past the first page of the picker.
   const options = [...projects, ...(agentKey?.projects ?? []).filter((p) => !projects.some((o) => o.slug === p.slug))];
 
@@ -136,14 +143,14 @@ export function KeyDialog({
 
   async function onSubmit(v: Values) {
     setSubmitError(null);
-    const res: ActionResult<AgentKey> = adding ? await addKey({ ...settingsOf(v), scope: v.scope, value: v.value.trim() }) : await editKey(agentKey.id, settingsOf(v));
+    const res: ActionResult<AgentKey> = adding ? await addKey({ ...settingsOf(v), scope: v.scope, provider: v.provider, value: v.value.trim() }) : await editKey(agentKey.id, settingsOf(v));
     if (res.ok) {
       dialog.current?.close();
       toast.success(adding ? `Added ${v.name.trim()}` : `Saved ${v.name.trim()}`);
       return;
     }
     if (res.status === 502) {
-      setSubmitError({ text: `${UNREACHABLE} Try again.`, retry: true });
+      setSubmitError({ text: unreachable(v.provider), retry: true });
       return;
     }
     let focused = false;
@@ -157,7 +164,7 @@ export function KeyDialog({
   }
 
   const submit = () => form.handleSubmit(onSubmit)();
-  const title = adding ? "Add Claude API key" : `Edit ${agentKey.name}`;
+  const title = adding ? "Add API key" : `Edit ${agentKey.name}`;
 
   return (
     <>
@@ -211,8 +218,51 @@ export function KeyDialog({
           ) : null}
 
           {adding ? (
-            <Field id={`${fid}-value`} label="API key" hint="Stored encrypted. Only the last 4 characters are shown again." error={errors.value?.message}>
-              {(a) => <PasswordInput {...a} {...form.register("value")} placeholder="sk-ant-…" autoComplete="off" spellCheck={false} autoCapitalize="none" className="font-mono" />}
+            <fieldset className="flex flex-col gap-2">
+              <legend className="mb-2 text-sm font-medium">Provider</legend>
+              <Controller
+                control={form.control}
+                name="provider"
+                render={({ field }) => (
+                  <Segmented
+                    ariaLabel="Provider"
+                    showLabels
+                    itemWidth="11rem"
+                    value={field.value}
+                    onChange={(p) => {
+                      field.onChange(p);
+                      if (form.formState.errors.value) void form.trigger("value");
+                    }}
+                    options={PROVIDERS}
+                  />
+                )}
+              />
+              {errors.provider?.message ? (
+                <p role="alert" className="text-sm text-destructive">
+                  {errors.provider.message}
+                </p>
+              ) : null}
+            </fieldset>
+          ) : null}
+
+          {adding ? (
+            <Field
+              id={`${fid}-value`}
+              label={`${PROVIDER_LABEL[provider]} API key`}
+              hint={`${AGENT_LABEL[provider]} uses it. It starts with ${KEY_RULES[provider].prefix}. Stored encrypted; only the last 4 characters are shown again.`}
+              error={errors.value?.message}
+            >
+              {(a) => (
+                <PasswordInput
+                  {...a}
+                  {...form.register("value")}
+                  placeholder={`${KEY_RULES[provider].prefix}…`}
+                  autoComplete="off"
+                  spellCheck={false}
+                  autoCapitalize="none"
+                  className="font-mono"
+                />
+              )}
             </Field>
           ) : null}
 
@@ -313,24 +363,23 @@ function SubmitError({ error, pending, retry }: { error: SubmitErr; pending: boo
   );
 }
 
-const replaceSchema = z.object({ value: keyValueSchema });
-
 /** Replace: a new value for the same key; limits, projects and tasks stay. */
 export function ReplaceDialog({ agentKey }: { agentKey: AgentKey }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [submitError, setSubmitError] = useState<SubmitErr>(null);
-  const form = useForm<{ value: string }>({ resolver: zodResolver(replaceSchema), defaultValues: { value: "" } });
+  const rule = KEY_RULES[agentKey.provider];
+  const form = useForm<{ value: string }>({ resolver: zodResolver(z.object({ value: keyValueSchema(agentKey.provider) })), defaultValues: { value: "" } });
   const { errors, isSubmitting } = form.formState;
 
   async function onSubmit({ value }: { value: string }) {
     setSubmitError(null);
-    const res = await replaceKeyValue(agentKey.id, value.trim());
+    const res = await replaceKeyValue(agentKey.id, agentKey.provider, value.trim());
     if (res.ok) {
       dialog.current?.close();
       toast.success(`Replaced the value of ${agentKey.name}`);
       return;
     }
-    if (res.status === 502) setSubmitError({ text: `${UNREACHABLE} Try again.`, retry: true });
+    if (res.status === 502) setSubmitError({ text: unreachable(agentKey.provider), retry: true });
     else if (res.fieldErrors?.value) form.setError("value", { message: res.fieldErrors.value }, { shouldFocus: true });
     else setSubmitError({ text: res.error ?? "Could not replace the key.", retry: false });
   }
@@ -360,8 +409,13 @@ export function ReplaceDialog({ agentKey }: { agentKey: AgentKey }) {
           <p className="text-sm text-muted-foreground">
             The current value ends in <span className="font-mono">…{agentKey.last4}</span>. Tasks using this key switch to the new value with their next request.
           </p>
-          <Field id={`replace-${agentKey.id}-value`} label="New API key" hint="Stored encrypted. Only the last 4 characters are shown again." error={errors.value?.message}>
-            {(a) => <PasswordInput {...a} {...form.register("value")} placeholder="sk-ant-…" autoComplete="off" spellCheck={false} autoCapitalize="none" className="font-mono" />}
+          <Field
+            id={`replace-${agentKey.id}-value`}
+            label={`New ${PROVIDER_LABEL[agentKey.provider]} API key`}
+            hint={`It starts with ${rule.prefix}. Stored encrypted; only the last 4 characters are shown again.`}
+            error={errors.value?.message}
+          >
+            {(a) => <PasswordInput {...a} {...form.register("value")} placeholder={`${rule.prefix}…`} autoComplete="off" spellCheck={false} autoCapitalize="none" className="font-mono" />}
           </Field>
           <SubmitError error={submitError} pending={isSubmitting} retry={() => void submit()} />
           <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">

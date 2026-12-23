@@ -16,6 +16,7 @@ import type { AgentKey, ProjectSummary, ResolveResult, RunnerPage, TaskTemplate 
 import { REPO_PATTERN, SLUG_PATTERN } from "@/lib/validation";
 import { MAX_PROMPT_BYTES, promptBytes, usableKeys } from "../settings/coding-agents/rules";
 import { createTask, projectRepos, projectTemplates, resolveTask } from "./actions";
+import { AGENT_NAME, PROVIDER_LABEL } from "./labels";
 import {
   EMPTY_SETTINGS,
   inheritedSettings,
@@ -72,7 +73,10 @@ type Props = (
   /** A fixed project (the project page): no project select. */
   | { project: { slug: string; name: string }; projects?: undefined; moreProjects?: undefined }
 ) & {
-  /** The caller's visible Claude keys; a picker shows when more than one is usable in the picked project. */
+  /**
+   * The caller's visible agent keys; a picker shows when more than one of the chosen agent's is usable in the
+   * picked project. undefined when they could not be loaded: Start then never blocks on a missing key.
+   */
   keys?: AgentKey[];
   /** Defaults and ceilings of memory and disk (GET /api/task-limits); without them the inputs only say "default". */
   instance?: Instance;
@@ -105,8 +109,12 @@ export function StartPreview(props: Props) {
     defaultValues: { project: "", repo: "", ref: "", template: "", title: "", prompt: "", key: "", settings: EMPTY_SETTINGS },
   });
   const { errors, isSubmitting } = form.formState;
-  const [picked, repo, ref, template, settings] = useWatch({ control: form.control, name: ["project", "repo", "ref", "template", "settings"] });
-  const usable = usableKeys(props.keys ?? [], picked || fixed?.slug);
+  const [picked, repo, ref, template, settings, promptText] = useWatch({ control: form.control, name: ["project", "repo", "ref", "template", "settings", "prompt"] });
+  // The Start dialog's settings always name an agent (the built-in default at least).
+  const agent = settings.agent || "claude";
+  const usable = usableKeys(props.keys ?? [], picked || fixed?.slug, agent);
+  // With a prompt the agent starts at once, so it needs a key of its provider (contracts m6 §9).
+  const noKey = props.keys !== undefined && promptText.trim() !== "" && usable.length === 0 ? `No ${AGENT_NAME[agent]} key. Add one in Settings → Coding agents.` : "";
 
   // What the project's default template and the chosen template bring: the base the settings start from.
   const allTemplates = useMemo(() => (templates.status === "ok" ? [...templates.project, ...templates.workspace, ...templates.builtin] : []), [templates]);
@@ -395,18 +403,18 @@ export function StartPreview(props: Props) {
             </Field>
             <Field
               id="sp-prompt"
-              label="What should Claude do?"
+              label={`What should ${AGENT_NAME[agent]} do?`}
               hint={
                 settings.prompt_before || settings.prompt_after
                   ? "Optional. The text before and after the prompt from Settings is added around it."
-                  : "Optional. Claude starts on it once the preview runs, and you follow along on the task page."
+                  : `Optional. ${AGENT_NAME[agent]} starts on it once the preview runs, and you follow along on the task page. Settings choose the agent.`
               }
               error={errors.prompt?.message}
             >
               {(a) => <Textarea {...a} {...form.register("prompt")} rows={3} placeholder="Make the checkout button green…" className="resize-y text-base sm:text-sm" />}
             </Field>
             {usable.length > 1 ? (
-              <Field id="sp-key" label="Claude API key" hint="Used for this task's messages." error={errors.key?.message}>
+              <Field id="sp-key" label={`${PROVIDER_LABEL[agent]} API key`} hint="Used for this task's messages." error={errors.key?.message}>
                 {(a) => (
                   <select {...a} {...form.register("key")} className={`${SELECT} font-mono`}>
                     <option value="">Choose automatically</option>
@@ -434,11 +442,23 @@ export function StartPreview(props: Props) {
                 {submitError}
               </p>
             ) : null}
+            {noKey ? (
+              <p id="sp-no-key" className="alert-warning break-words">
+                <span>
+                  No {AGENT_NAME[agent]} key. Add one in <Link href="/settings/coding-agents">Settings → Coding agents</Link>.
+                </span>
+              </p>
+            ) : null}
             <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
               <Button type="button" variant="outline" onClick={() => dialog.current?.close()}>
                 Cancel
               </Button>
-              <Button type="submit" disabled={isSubmitting || loading || !repos?.length}>
+              <Button
+                type="submit"
+                disabled={isSubmitting || loading || !repos?.length || Boolean(noKey)}
+                title={noKey || undefined}
+                aria-describedby={noKey ? "sp-no-key" : undefined}
+              >
                 {isSubmitting ? "Starting preview…" : "Start preview"}
               </Button>
             </div>

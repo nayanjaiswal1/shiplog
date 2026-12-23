@@ -3,11 +3,11 @@
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { apiAction, type ActionResult } from "@nayanjaiswal1/kit/api/server";
-import type { Page, ProjectDetail, PullRequestDraft, Push, ResolveResult, Runner, TaskDetail, TaskMessage, TaskTemplatePage } from "@/lib/types";
+import type { AgentProvider, Page, ProjectDetail, PullRequestDraft, Push, ResolveResult, Runner, TaskDetail, TaskMessage, TaskTemplatePage } from "@/lib/types";
 import { REPO_PATTERN, SLUG_PATTERN } from "@/lib/validation";
 import { MODEL_PATTERN, promptError } from "../settings/coding-agents/rules";
 import { SHA256, TEMPLATE_ID, UUID } from "./ids";
-import { LABEL, MAX_LABELS, settingsInputSchema, type SettingsInput } from "./settings-form";
+import { AGENTS, LABEL, MAX_LABELS, settingsInputSchema, type SettingsInput } from "./settings-form";
 import { apiWrite, type CodedResult } from "../settings/coding-agents/request";
 import { BODY_ERROR, BRANCH_ERROR, MAX_PR_BODY_BYTES, MAX_PR_TITLE, TITLE_ERROR, validBranch } from "./pull-request";
 
@@ -105,7 +105,7 @@ export async function resolveTask(input: {
   return { ok: true, data: { ...res.data, choices: res.data.choices ?? [], problems: res.data.problems ?? [] } };
 }
 
-/** Checks a prompt, model and key at the boundary; optional allows an empty prompt (Start preview without Claude). */
+/** Checks a prompt, model and key at the boundary; optional allows an empty prompt (Start preview without an agent). */
 type Invalid = { error: string; fieldErrors: Record<string, string>; status: 422 };
 
 function agentFields(input: { body: string; model?: string; key?: string }, optional: boolean): { ok: true; body: string; model: string; key: string } | Invalid {
@@ -121,16 +121,34 @@ function agentFields(input: { body: string; model?: string; key?: string }, opti
   return { ok: true, body: input.body, model, key };
 }
 
-/** Sends Claude a message on the task; model and key are optional (the task's are kept). */
-export async function sendMessage(id: string, input: { body: string; model?: string; key?: string }): Promise<ActionResult<TaskMessage>> {
+/** The API's 409 agent_busy sentence (contracts m6 §3.3), for when its answer carries none. */
+const AGENT_BUSY = "Wait for the agent to finish, or stop it, before switching agent.";
+
+/**
+ * Sends the agent a message on the task; model and key are optional (the task's are kept). agent: another
+ * agent than the task's switches it (contracts m6 §3.3); "" or absent keeps the current one.
+ */
+export async function sendMessage(id: string, input: { body: string; model?: string; key?: string; agent?: "" | AgentProvider }): Promise<ActionResult<TaskMessage>> {
   if (!UUID.test(id)) return TASK_NOT_FOUND;
-  const agent = agentFields(input, false);
-  if (!("ok" in agent)) return agent;
+  const fields = agentFields(input, false);
+  if (!("ok" in fields)) return fields;
+  const agent = input.agent ?? "";
+  if (agent && !(AGENTS as readonly string[]).includes(agent)) return { error: "Choose claude or codex.", fieldErrors: { agent: "Choose claude or codex." }, status: 422 };
   const res = await apiAction<TaskMessage>("POST", `${taskPath(id)}/messages`, {
-    body: agent.body,
-    ...(agent.model ? { model: agent.model } : {}),
-    ...(agent.key ? { key: agent.key } : {}),
+    body: fields.body,
+    ...(fields.model ? { model: fields.model } : {}),
+    ...(fields.key ? { key: fields.key } : {}),
+    ...(agent ? { agent } : {}),
   });
+  if (res.ok) refreshTask(id);
+  else if (agent && res.status === 409 && !res.error) return { ...res, error: AGENT_BUSY };
+  return res;
+}
+
+/** Keeps an asleep task for another 14 days (contracts m6 §7); 409 not_asleep once it woke. */
+export async function keepTask(id: string): Promise<ActionResult> {
+  if (!UUID.test(id)) return TASK_NOT_FOUND;
+  const res = await apiAction("POST", `${taskPath(id)}/keep`, {});
   if (res.ok) refreshTask(id);
   return res;
 }

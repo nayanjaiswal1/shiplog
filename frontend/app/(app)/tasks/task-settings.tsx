@@ -10,8 +10,8 @@ import { Segmented } from "@nayanjaiswal1/kit/ui/segmented";
 import { Skeleton } from "@nayanjaiswal1/kit/ui/skeleton";
 import { Textarea } from "@nayanjaiswal1/kit/ui/textarea";
 import type { ResolveResult, TaskSettings, TaskSources, TemplateRef } from "@/lib/types";
-import { AGENT_LABEL, DATA_LABEL, formatMiB, modeLabel, SERVICE_LABEL, sourceLabel, TYPE_LABEL } from "./labels";
-import { AGENTS, LABEL, MAX_ENV, MAX_LABELS, MAX_RULES, type InheritedRule, type Instance, type SettingsValues } from "./settings-form";
+import { AGENT_LABEL, DATA_LABEL, formatMiB, formatMinutes, modeLabel, SERVICE_LABEL, sourceLabel, TYPE_LABEL } from "./labels";
+import { AGENTS, idleMinutes, LABEL, MAX_ENV, MAX_IDLE_MINUTES, MAX_LABELS, MAX_RULES, MIN_IDLE_MINUTES, type InheritedRule, type Instance, type SettingsValues } from "./settings-form";
 
 export const SELECT =
   "h-11 w-full rounded-md border border-input bg-background px-3 text-sm shadow-card aria-invalid:border-destructive disabled:opacity-50 lg:h-10";
@@ -69,9 +69,9 @@ export function SettingsSection<T extends WithSettings>({
   // The section only touches the settings part; narrowing the generic keeps paths checked.
   const form = anyForm as unknown as UseFormReturn<WithSettings>;
   const errors = (form.formState.errors as FieldErrors<WithSettings>).settings;
-  const [type, agent, labels, before, after, model] = useWatch({
+  const [type, agent, labels, before, after, model, idle] = useWatch({
     control: form.control,
-    name: ["settings.type", "settings.agent", "settings.labels", "settings.prompt_before", "settings.prompt_after", "settings.model"],
+    name: ["settings.type", "settings.agent", "settings.labels", "settings.prompt_before", "settings.prompt_after", "settings.model", "settings.idle_minutes"],
   });
   const env = useFieldArray({ control: form.control, name: "settings.env" });
   const rules = useFieldArray({ control: form.control, name: "settings.rules" });
@@ -178,6 +178,29 @@ export function SettingsSection<T extends WithSettings>({
                 max={instance?.max_disk_mib}
                 step={1024}
                 placeholder={instance ? String(instance.default_disk_mib) : "Default"}
+                className="font-mono tabular-nums"
+              />
+            )}
+          </Field>
+          <Field
+            id="sp-idle"
+            label="Sleep after (minutes)"
+            hint={
+              fromTemplate(idle, base?.idle_minutes) ??
+              `It sleeps after this long without a visit; opening it wakes it. ${MIN_IDLE_MINUTES} to ${MAX_IDLE_MINUTES}; empty ${layer ? "is not set" : "uses the default"}.`
+            }
+            error={errors?.idle_minutes?.message}
+          >
+            {(a) => (
+              <Input
+                {...a}
+                {...form.register("settings.idle_minutes")}
+                type="number"
+                inputMode="numeric"
+                min={MIN_IDLE_MINUTES}
+                max={MAX_IDLE_MINUTES}
+                step={5}
+                placeholder="Default"
                 className="font-mono tabular-nums"
               />
             )}
@@ -458,6 +481,7 @@ export function SettingRows({ settings, sources, names }: { settings: TaskSettin
       : []),
     ["Memory", formatMiB(settings.memory_mib), src("memory_mib")],
     ["Disk", formatMiB(settings.disk_mib), src("disk_mib")],
+    ["Sleep after", formatMinutes(idleMinutes(settings)), src("idle_minutes")],
     // Rows stored before milestone 4 are normalized by the API; the fallbacks only guard a missing field.
     ["Agent", AGENT_LABEL[settings.agent] ?? settings.agent ?? AGENT_LABEL.claude, src("agent")],
     ["Model", settings.model || "Agent's default", src("model")],

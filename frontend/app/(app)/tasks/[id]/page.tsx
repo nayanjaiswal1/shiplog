@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { ArrowLeft, Circle, CircleX, FileCode2, GitPullRequest, History, TriangleAlert } from "lucide-react";
+import { ArrowLeft, Circle, CircleX, FileCode2, GitPullRequest, History, Moon, TriangleAlert } from "lucide-react";
 import { apiGet, apiTry } from "@nayanjaiswal1/kit/api/server";
 import { Card } from "@nayanjaiswal1/kit/ui/card";
 import { EmptyState } from "@nayanjaiswal1/kit/ui/empty-state";
@@ -16,6 +16,7 @@ import { deleteTask } from "../actions";
 import { UUID } from "../ids";
 import { usableKeys } from "../../settings/coding-agents/rules";
 import { missingSecretNames } from "../../projects/[slug]/secrets/names";
+import { ASK_DELETE_TEXT, waking } from "../sleep";
 import { RepoRef, TaskStateChip } from "../state";
 import { forkWaiting, prChipLabel, prHeaderTitle } from "../pull-request";
 import { ChangesList } from "./changes";
@@ -23,7 +24,7 @@ import { ChatPanel } from "./chat-panel";
 import { TaskDetails } from "./details";
 import { MoreMenu } from "./more-menu";
 import { CreatePullRequest, PushChangesButton, PushStatus } from "./pull-request";
-import { ApproveButton, ApproveCommitButton, OpenPreviewButton } from "./task-actions";
+import { ApproveButton, ApproveCommitButton, ClockTime, KeepButton, OpenPreviewButton } from "./task-actions";
 
 type Params = { params: Promise<{ id: string }> };
 type Props = Params & { searchParams: Promise<{ tab?: string }> };
@@ -48,6 +49,8 @@ export default async function TaskPage({ params, searchParams }: Props) {
   const [task, { tab }] = await Promise.all([loadTask((await params).id), searchParams]);
   const deleting = task.desired === "deleted";
   const closed = task.state === "closed";
+  const asleep = task.state === "asleep" && !deleting;
+  const wakingUp = waking(task.state, task.detail);
   const missingSecrets = task.state === "failed" && task.project ? missingSecretNames(task.detail) : [];
   const approval = task.state === "needs_approval" && task.config && !task.config.approved ? task.config : null;
   const canChat = task.can_message && !deleting && !closed;
@@ -66,6 +69,26 @@ export default async function TaskPage({ params, searchParams }: Props) {
   // "Compare with…": the project's other tasks, newest first (first page). A failure only says so in the menu.
   const siblings = task.project && task.kind === "task" ? await apiTry<Page<TaskSummary>>(`/api/tasks?project=${task.project.slug}`) : null;
   const others = siblings?.ok && siblings.data ? (siblings.data.items ?? []).filter((t) => t.id !== task.id && t.kind === "task") : siblings ? null : [];
+
+  // Today's delete, with the unpushed guard (contract m5 §6); the header and the 14-day banner both offer it.
+  const deleteButton =
+    task.can_delete && !deleting && !closed ? (
+      <DeleteButton
+        label="Delete"
+        confirm={
+          task.kind === "backend"
+            ? `Delete shared backend #${task.number}? Its namespace and data are removed. This cannot be undone.`
+            : task.unpushed
+              ? `Delete with unpushed work? Task #${task.number} has work that was never pushed; it is lost with its namespace. This cannot be undone.`
+              : `Delete preview #${task.number}? Its namespace and everything running in it are removed. This cannot be undone.`
+        }
+        done={`Deleting preview #${task.number}`}
+        run={deleteTask.bind(null, task.id, task.unpushed)}
+        orElse={{ code: "unpushed", confirm: "Delete with unpushed work?", run: deleteTask.bind(null, task.id, true) }}
+      />
+    ) : null;
+  // An asleep preview opens through the same ticket, which wakes it (contracts m6 §3.4).
+  const openButton = deleting || task.kind === "backend" ? null : <OpenPreviewButton id={task.id} ready={task.state === "ready" || task.state === "asleep"} />;
 
   const events = (
     <Card as="section" aria-labelledby="events" className="h-fit">
@@ -119,7 +142,7 @@ export default async function TaskPage({ params, searchParams }: Props) {
             task.title
           )
         }
-        badge={<TaskStateChip state={task.state} />}
+        badge={<TaskStateChip state={task.state} detail={task.detail} />}
         icon={<span className="font-mono text-xl text-muted-foreground tabular-nums sm:text-2xl">#{task.number}</span>}
         meta={
           <p className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
@@ -157,23 +180,9 @@ export default async function TaskPage({ params, searchParams }: Props) {
           ) : null}
           {closed ? null : (
             <>
-            {task.can_delete && !deleting ? (
-              <DeleteButton
-                label="Delete"
-                confirm={
-                  task.kind === "backend"
-                    ? `Delete shared backend #${task.number}? Its namespace and data are removed. This cannot be undone.`
-                    : task.unpushed
-                      ? `Delete with unpushed work? Task #${task.number} has work that was never pushed; it is lost with its namespace. This cannot be undone.`
-                      : `Delete preview #${task.number}? Its namespace and everything running in it are removed. This cannot be undone.`
-                }
-                done={`Deleting preview #${task.number}`}
-                run={deleteTask.bind(null, task.id, task.unpushed)}
-                orElse={{ code: "unpushed", confirm: "Delete with unpushed work?", run: deleteTask.bind(null, task.id, true) }}
-              />
-            ) : null}
-            {/* A shared backend has no public link (contract §5.2). */}
-            {deleting || task.kind === "backend" ? null : <OpenPreviewButton id={task.id} ready={task.state === "ready"} />}
+              {deleteButton}
+              {/* A shared backend has no public link (contract §5.2). */}
+              {openButton}
             </>
           )}
         </div>
@@ -191,7 +200,41 @@ export default async function TaskPage({ params, searchParams }: Props) {
             {task.can_approve_commit ? <ApproveCommitButton taskId={task.id} sha={pr.head_sha} /> : null}
           </div>
         ) : null}
-        {task.detail ? (
+        {task.ask_delete && !deleting ? (
+          <div className="alert-warning flex-wrap items-center">
+            <Moon aria-hidden className="mt-0.5 size-4 shrink-0 text-warning" />
+            <span className="min-w-0 flex-1 break-words">{ASK_DELETE_TEXT}</span>
+            <span className="flex gap-2">
+              {deleteButton}
+              <KeepButton taskId={task.id} />
+            </span>
+          </div>
+        ) : null}
+        {asleep ? (
+          <Card as="section" aria-labelledby="asleep" className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex min-w-0 items-start gap-3">
+              <Moon aria-hidden className="mt-0.5 size-5 shrink-0 text-muted-foreground" />
+              <div className="flex min-w-0 flex-col gap-1">
+                <h2 id="asleep" className="text-sm font-medium">
+                  {wakingUp ? "Waking up" : "Asleep"}
+                </h2>
+                <p className="text-sm text-muted-foreground">
+                  {wakingUp ? (
+                    "Its services are starting again. The preview opens in about 30 seconds."
+                  ) : task.asleep_since ? (
+                    <>
+                      Asleep since <ClockTime iso={task.asleep_since} />. Opening the preview wakes it (about 30 seconds).
+                    </>
+                  ) : (
+                    "Opening the preview wakes it (about 30 seconds)."
+                  )}
+                </p>
+              </div>
+            </div>
+            {openButton}
+          </Card>
+        ) : null}
+        {task.detail && !asleep ? (
           <p className={task.state === "failed" ? "alert-error break-words" : "break-words text-sm text-muted-foreground"}>
             {task.detail}
             {missingSecrets.length && task.project ? (
@@ -237,7 +280,7 @@ export default async function TaskPage({ params, searchParams }: Props) {
 
         <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_22rem]">
           {isPr || (closed && !task.agent) ? null : (
-            <ChatPanel key={task.id} taskId={task.id} agent={task.agent} canMessage={task.can_message} open={!deleting && !closed} keys={pickable} />
+            <ChatPanel key={task.id} taskId={task.id} agent={task.agent} canMessage={task.can_message} open={!deleting && !closed} keys={pickable} canSwitch={task.kind === "task"} />
           )}
           <div className={isPr || (closed && !task.agent) ? "contents" : "flex min-w-0 flex-col gap-6"}>
           {hasWork ? (

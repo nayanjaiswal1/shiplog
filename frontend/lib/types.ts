@@ -386,7 +386,8 @@ export interface ReleaseNotesPage {
 
 // Tasks: live previews run by a workspace's runner (backend/internal/tasks, contracts.md "User API").
 
-export type TaskState = "queued" | "preparing" | "needs_approval" | "starting" | "ready" | "failed" | "deleting" | "closed";
+/** Milestone 6: "asleep" = services scaled to zero after the idle time; a visit wakes it (detail "Waking up" meanwhile). */
+export type TaskState = "queued" | "preparing" | "needs_approval" | "starting" | "ready" | "asleep" | "failed" | "deleting" | "closed";
 
 /** GET /api/tasks item. */
 export interface TaskSummary {
@@ -416,6 +417,8 @@ export interface TaskSummary {
   pr_number: number | null;
   pr_url: string;
   pr_state: PrState;
+  /** Milestone 6: set exactly while state is "asleep" (reset by Keep). */
+  asleep_since: string | null;
 }
 
 export interface TaskEvent {
@@ -466,6 +469,8 @@ export interface TaskDetail extends Omit<TaskSummary, "agent"> {
   can_push: boolean;
   /** May approve a fork PR's new commit: owners and admins. */
   can_approve_commit: boolean;
+  /** Milestone 6: asleep for at least 14 days and can_delete: ask whether to delete or keep it. */
+  ask_delete: boolean;
 }
 
 // Milestone 5: GitHub PRs with preview links (openspec/changes/m5/contracts.md §6).
@@ -558,6 +563,8 @@ export interface TaskSettings {
   prompt_after: string;
   /** Sorted; a runner must have all of them. */
   labels: string[];
+  /** Milestone 6: minutes without a visit before the preview sleeps, 5..1440; 0 on tasks from before (= 30). */
+  idle_minutes: number;
 }
 
 /** One settings layer (plan.Partial): only the fields it sets. Rules are appended; labels replace ([] clears). */
@@ -573,6 +580,7 @@ export interface TaskSettingsLayer {
   prompt_before?: string;
   prompt_after?: string;
   labels?: string[];
+  idle_minutes?: number;
 }
 
 /** A template's id and name; id "builtin:<slug>" for a built-in, "" for a deleted template. */
@@ -715,7 +723,8 @@ export interface ResolveResult {
 
 // Coding agents (milestone 2, openspec/changes/m2/contracts.md).
 
-export type AgentProvider = "claude";
+/** Milestone 6 adds Codex (openspec/changes/m6/contracts.md §3.1). */
+export type AgentProvider = "claude" | "codex";
 
 export interface TaskAgent {
   provider: AgentProvider;
@@ -736,6 +745,8 @@ export interface TaskMessage {
   id: number;
   body: string;
   model: string;
+  /** Milestone 6: the agent that ran or will run it; "" only on rows the API could not backfill. */
+  agent: "" | AgentProvider;
   status: TaskMessageStatus;
   /** With failed: "limit" or "key" when the user must act, "" otherwise. */
   reason: "" | "limit" | "key";
@@ -844,3 +855,15 @@ export interface RunnerPage extends Page<Runner> {
 
 /** GET /api/projects/{slug}/secrets item. Values are never sent back. */
 export type ProjectSecret = { name: string; updated_at: string; updated_by: { login: string } | null };
+
+// Milestone 6: fast start (openspec/changes/m6/contracts.md §7).
+
+type CacheRunner = { id: string; name: string };
+
+/** GET /api/projects/{slug}/preview-cache: what the workspace's runners keep to start this project's tasks fast. */
+export interface PreviewCache {
+  /** A kept result of prepare, shared by tasks of the base branch. */
+  images: { runner: CacheRunner; key: string; built_at: string; size_mib: number; rebuilding: boolean }[];
+  /** Waiting workspaces: code filled at commit, agent pod started. */
+  pool: { runner: CacheRunner; commit: string; ready: boolean }[];
+}

@@ -1,6 +1,7 @@
 // The chat's data: messages and their agent events as the SSE stream and "Show earlier" deliver them.
 // Everything here is idempotent, because a reconnect replays events and messages already shown.
-import type { TaskAgentEvent, TaskMessage } from "@/lib/types";
+import type { AgentProvider, TaskAgentEvent, TaskMessage } from "@/lib/types";
+import { AGENT_NAME } from "../labels";
 
 type ChatState = {
   /** Oldest first (ids grow with time). */
@@ -128,4 +129,24 @@ export function parseData<T extends { id: number }>(data: unknown): T | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * The divider before each message (contracts m6 §3.3): "Switched to Codex" when its agent differs from the
+ * previous message's. The first message shown, and a message or neighbour with no agent, get none. Oldest first.
+ */
+export function switchDividers(messages: TaskMessage[]): Map<number, string> {
+  const out = new Map<number, string>();
+  let prev: TaskMessage["agent"] | undefined;
+  for (const m of messages) {
+    if (prev && m.agent && prev !== m.agent) out.set(m.id, `Switched to ${AGENT_NAME[m.agent]}`);
+    prev = m.agent;
+  }
+  return out;
+}
+
+/** The composer's note when the chosen agent is not the task's current one; "" otherwise. */
+export function switchNote(current: AgentProvider | undefined, chosen: AgentProvider): string {
+  if (!current || current === chosen) return "";
+  return `${AGENT_NAME[chosen]} starts a new session. It gets a summary of what happened so far.`;
 }

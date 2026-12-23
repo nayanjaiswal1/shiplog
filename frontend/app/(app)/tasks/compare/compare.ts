@@ -1,6 +1,7 @@
 // The Compare page's sums: changed files of both sides together, and the settings that differ (contracts m4 §4, §8).
 import type { CompareSide, TaskSettings, TaskSources } from "@/lib/types";
-import { AGENT_LABEL, DATA_LABEL, formatMiB, TYPE_LABEL } from "../labels";
+import { AGENT_LABEL, DATA_LABEL, formatMiB, formatMinutes, TYPE_LABEL } from "../labels";
+import { idleMinutes } from "../settings-form";
 
 type FileRow = { path: string; a: number; b: number };
 
@@ -23,6 +24,7 @@ function fields(s: TaskSettings): Map<string, [string, string]> {
     ["data.minio", ["MinIO", DATA_LABEL[s.data.minio]]],
     ["memory_mib", ["Memory", formatMiB(s.memory_mib)]],
     ["disk_mib", ["Disk", formatMiB(s.disk_mib)]],
+    ["idle_minutes", ["Sleep after", formatMinutes(idleMinutes(s))]],
     ["agent", ["Agent", AGENT_LABEL[s.agent] ?? s.agent]],
     ["model", ["Model", s.model || "Agent's default"]],
     ["prompt_before", ["Before prompt", s.prompt_before || "None"]],

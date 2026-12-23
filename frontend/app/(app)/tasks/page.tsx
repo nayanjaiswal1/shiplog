@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { FilterX, Rocket, Server, TriangleAlert } from "lucide-react";
+import { FilterX, Moon, Rocket, Server, TriangleAlert } from "lucide-react";
 import { apiGet, apiTry } from "@nayanjaiswal1/kit/api/server";
 import { Button } from "@nayanjaiswal1/kit/ui/button";
 import { EmptyState } from "@nayanjaiswal1/kit/ui/empty-state";
@@ -12,9 +12,10 @@ import type { AgentKey, Page, ProjectSummary, RunnerPage, TaskDetail, TaskLimits
 import { SLUG_PATTERN } from "@/lib/validation";
 import { activeWorkspace, canManage } from "@/lib/workspace";
 import { UUID } from "./ids";
-import { formatMiB, taskTypeLabel } from "./labels";
+import { AGENT_NAME, formatMiB, taskTypeLabel } from "./labels";
 import { duplicatePrefill, hasUsableRunner, type DuplicatePrefill } from "./settings-form";
 import { StartPreview } from "./start-preview";
+import { ASK_DELETE_TEXT, sleptTooLong } from "./sleep";
 import { RepoRef, TaskStateChip } from "./state";
 
 export const metadata: Metadata = { title: "Tasks" };
@@ -27,6 +28,7 @@ const STATES: { value: "" | "open" | TaskState; label: string }[] = [
   { value: "needs_approval", label: "Needs approval" },
   { value: "starting", label: "Starting" },
   { value: "ready", label: "Ready" },
+  { value: "asleep", label: "Asleep" },
   { value: "failed", label: "Failed" },
   { value: "deleting", label: "Deleting" },
   { value: "closed", label: "Closed" },
@@ -39,7 +41,8 @@ const TYPES = [
 ];
 const AGENTS = [
   { value: "", label: "Any agent" },
-  { value: "claude", label: "Claude" },
+  { value: "claude", label: "Claude Code" },
+  { value: "codex", label: "Codex" },
   { value: "none", label: "None" },
 ];
 
@@ -115,13 +118,16 @@ export default async function TasksPage({ searchParams }: { searchParams: Promis
     <StartPreview
       projects={projects.items}
       moreProjects={Boolean(projects.next_cursor)}
-      keys={keys.data?.items ?? []}
+      keys={keys.ok ? (keys.data?.items ?? []) : undefined}
       instance={view?.instance}
       runners={runners}
       initial={initial}
     />
   );
   const initial = startNew ? ({ open: true, prefill } as const) : undefined;
+  // Server component: rendered once per request, so reading the clock here is stable.
+  // eslint-disable-next-line react/purity
+  const now = Date.now();
 
   return (
     <>
@@ -253,7 +259,15 @@ export default async function TasksPage({ searchParams }: { searchParams: Promis
                     </Link>
                   </td>
                   <td data-label="State">
-                    <TaskStateChip state={t.state} />
+                    <span className="flex flex-col items-end gap-1 sm:items-start">
+                      <TaskStateChip state={t.state} detail={t.detail} />
+                      {sleptTooLong(t, now) ? (
+                        <span className="chip chip-warning" title={ASK_DELETE_TEXT}>
+                          <Moon aria-hidden className="size-3" />
+                          Slept 14 days
+                        </span>
+                      ) : null}
+                    </span>
                   </td>
                   <td data-label="Repo" className="min-w-0">
                     <RepoRef repo={t.repo} gitRef={t.ref} />
@@ -266,7 +280,7 @@ export default async function TasksPage({ searchParams }: { searchParams: Promis
                       </span>
                       <span className="text-xs text-muted-foreground tabular-nums">
                         {formatMiB(t.memory_mib)}
-                        {t.agent ? " with Claude" : null}
+                        {t.agent ? ` with ${AGENT_NAME[t.agent] ?? t.agent}` : null}
                       </span>
                     </span>
                   </td>

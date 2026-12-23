@@ -1,12 +1,13 @@
 import { describe, expect, it } from "vite-plus/test";
 import type { TaskAgentEvent, TaskMessage } from "@/lib/types";
-import { addEvent, chatItems, chatReducer, EMPTY_CHAT, mergeMessages, parseData, shortInput } from "./chat-state";
+import { addEvent, chatItems, chatReducer, EMPTY_CHAT, mergeMessages, parseData, shortInput, switchDividers, switchNote } from "./chat-state";
 
 const ev = (id: number, e: Partial<TaskAgentEvent>): TaskAgentEvent => ({ id, message_id: 1, at: "2026-12-23T10:00:00Z", kind: "message", ...e });
 const msg = (id: number, status: TaskMessage["status"], updated: string): TaskMessage => ({
   id,
   body: `prompt ${id}`,
   model: "",
+  agent: "claude",
   status,
   reason: "",
   detail: "",
@@ -81,5 +82,30 @@ describe("helpers", () => {
     expect(parseData("{")).toBeNull();
     expect(parseData('{"kind":"x"}')).toBeNull();
     expect(parseData('{"id":3}')).toEqual({ id: 3 });
+  });
+});
+
+describe("agent switch", () => {
+  const as = (id: number, agent: TaskMessage["agent"]): TaskMessage => ({ ...msg(id, "done", "2026-12-23T10:00:00Z"), agent });
+
+  it("puts a divider before each message whose agent differs from the previous one", () => {
+    const d = switchDividers([as(1, "claude"), as(2, "claude"), as(3, "codex"), as(4, "codex"), as(5, "claude")]);
+    expect([...d]).toEqual([
+      [3, "Switched to Codex"],
+      [5, "Switched to Claude"],
+    ]);
+  });
+
+  it("puts none before the first message shown or next to a message without an agent", () => {
+    expect(switchDividers([as(1, "codex")]).size).toBe(0);
+    expect(switchDividers([]).size).toBe(0);
+    expect([...switchDividers([as(1, "claude"), as(2, ""), as(3, "codex")])]).toEqual([]);
+  });
+
+  it("shows the note only when the chosen agent is another one", () => {
+    expect(switchNote("claude", "codex")).toBe("Codex starts a new session. It gets a summary of what happened so far.");
+    expect(switchNote("codex", "claude")).toBe("Claude starts a new session. It gets a summary of what happened so far.");
+    expect(switchNote("claude", "claude")).toBe("");
+    expect(switchNote(undefined, "codex")).toBe("");
   });
 });

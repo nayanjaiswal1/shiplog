@@ -1,16 +1,18 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { ArrowLeft, CircleAlert, GitPullRequest, KeyRound } from "lucide-react";
+import { ArrowLeft, CircleAlert, GitPullRequest, KeyRound, Zap } from "lucide-react";
 import { apiGet, apiTry } from "@nayanjaiswal1/kit/api/server";
 import { EmptyState } from "@nayanjaiswal1/kit/ui/empty-state";
 import { PageHeader } from "@nayanjaiswal1/kit/ui/page-header";
 import { DeleteButton } from "@/components/delete-button";
 import { RelativeTime } from "@/components/relative-time";
-import type { Page, PrPreviews, ProjectDetail, ProjectSecret } from "@/lib/types";
+import type { Page, PreviewCache, PrPreviews, ProjectDetail, ProjectSecret } from "@/lib/types";
+import { formatMiB } from "../../../tasks/labels";
 import { SLUG_PATTERN } from "@/lib/validation";
 import { activeWorkspace, canManage } from "@/lib/workspace";
 import { deleteSecret } from "./actions";
+import { poolLines } from "./fast-start";
 import { PrPreviewsSwitch } from "./pr-previews-switch";
 import { SecretForm } from "./secret-form";
 
@@ -20,11 +22,12 @@ export default async function SecretsPage({ params }: { params: Promise<{ slug: 
   const { slug } = await params;
   if (!SLUG_PATTERN.test(slug)) notFound();
   // At most MaxSecrets (100) per project, so the API answers in one page.
-  const [{ project }, list, ws, previews] = await Promise.all([
+  const [{ project }, list, ws, previews, cache] = await Promise.all([
     apiGet<ProjectDetail>(`/api/projects/${slug}`),
     apiTry<Page<ProjectSecret>>(`/api/projects/${slug}/secrets`),
     activeWorkspace(),
     apiTry<PrPreviews>(`/api/projects/${slug}/pr-previews`),
+    apiTry<PreviewCache>(`/api/projects/${slug}/preview-cache`),
   ]);
   const manage = canManage(ws);
   const secrets = list.data?.items ?? [];
@@ -35,7 +38,7 @@ export default async function SecretsPage({ params }: { params: Promise<{ slug: 
         <ArrowLeft aria-hidden className="size-4" />
         {project.name}
       </Link>
-      <PageHeader title="Preview settings" description="PR previews, and the secrets that previews of this project read from their environment, such as tokens for private packages.">
+      <PageHeader title="Preview settings" description="PR previews, what makes them start fast, and the secrets that previews of this project read from their environment, such as tokens for private packages.">
         {manage && list.ok ? <SecretForm slug={project.slug} /> : null}
       </PageHeader>
 
@@ -69,6 +72,8 @@ export default async function SecretsPage({ params }: { params: Promise<{ slug: 
           ) : null}
         </div>
       </section>
+
+      <FastStart cache={cache.ok ? cache.data : undefined} error={cache.ok ? undefined : (cache.error ?? "Could not load what the runners keep.")} branches={[...new Set(project.repos.map((r) => r.default_branch))]} />
 
       {!list.ok ? (
         <p role="alert" className="alert-error">
@@ -121,5 +126,69 @@ export default async function SecretsPage({ params }: { params: Promise<{ slug: 
         </section>
       )}
     </>
+  );
+}
+
+/** What the runners keep to start this project's tasks fast: project images and waiting workspaces (contracts m6 §9). */
+function FastStart({ cache, error, branches }: { cache?: PreviewCache; error?: string; branches: string[] }) {
+  const images = cache?.images ?? [];
+  const pool = poolLines(cache?.pool ?? []);
+  const base = branches.length ? branches.join(" or ") : "the base branch";
+  return (
+    <section aria-labelledby="fast-start" className="card-base mb-6 overflow-hidden">
+      <div className="card-header">
+        <h2 id="fast-start" className="flex items-center gap-2">
+          <Zap aria-hidden className="size-4" />
+          Fast start
+        </h2>
+      </div>
+      {error ? (
+        <p role="alert" className="alert-error m-4 break-words">
+          <CircleAlert aria-hidden className="mt-0.5 size-4 shrink-0" />
+          {error}
+        </p>
+      ) : (
+        <div className="grid gap-6 p-4 text-sm md:grid-cols-2">
+          <div className="flex min-w-0 flex-col gap-2">
+            <h3 className="font-medium">Project image</h3>
+            {images.length === 0 ? (
+              <p className="text-muted-foreground">No project image yet. The first task on {base} builds it.</p>
+            ) : (
+              <ul className="flex flex-col gap-2">
+                {images.map((i) => (
+                  <li key={`${i.runner.id}/${i.key}`} className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+                    <span className="truncate font-medium">{i.runner.name}</span>
+                    <span className="text-muted-foreground tabular-nums">
+                      Built <RelativeTime iso={i.built_at} /> · {formatMiB(i.size_mib)}
+                    </span>
+                    {i.rebuilding ? (
+                      <span className="chip chip-primary">
+                        <span aria-hidden className="size-1.5 rounded-pill bg-current motion-safe:animate-pulse" />
+                        Rebuilding
+                      </span>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+          <div className="flex min-w-0 flex-col gap-2">
+            <h3 className="font-medium">Waiting workspaces</h3>
+            {pool.length === 0 ? (
+              <p className="text-muted-foreground">None yet. A runner keeps one ready for {base} after it runs a task with an agent here.</p>
+            ) : (
+              <ul className="flex flex-col gap-2">
+                {pool.map(({ runner, lines }) => (
+                  <li key={runner.id} className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1">
+                    <span className="truncate font-medium">{runner.name}</span>
+                    <span className="font-mono text-xs text-muted-foreground tabular-nums">{lines.join(", ")}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </div>
+      )}
+    </section>
   );
 }
