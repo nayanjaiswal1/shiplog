@@ -132,7 +132,7 @@ func newApp(ctx context.Context) (*app, error) {
 	notes.Register(queue)
 	mcpAuth := mcpauth.New(pool, cfg.PublicURL)
 	taskService := tasks.New(pool, vault, ws, store, map[string]coding.Agent{claude.Name: claude.New("")},
-		tasks.Options{Instance: cfg.TaskInstance, MaxQueued: cfg.TaskMaxQueued})
+		tasks.Options{Instance: cfg.TaskInstance, MaxQueued: cfg.TaskMaxQueued, InstallAdmins: cfg.InstallAdmins})
 	a := &app{
 		cfg: cfg, pool: pool, sessions: sessions, users: us, ws: ws, syncer: syncer, queue: queue, qa: tester, mcpAuth: mcpAuth,
 		projects: &api.Handler{Projects: store, Workspaces: ws, Sync: syncer, Reports: reports, Users: us, QA: tester, Notes: notes},

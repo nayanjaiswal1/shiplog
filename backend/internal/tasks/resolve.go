@@ -33,24 +33,31 @@ type ResolveResult struct {
 	Choices  []runnerapi.Choice `json:"choices"`
 	Config   ResolveConfig      `json:"config"`
 	Problems []string           `json:"problems"`
+	// Template is the chosen template and ProjectDefault the project's
+	// default (milestone 4); nil when none. Template.ID is "" for a
+	// built-in.
+	Template       *TemplateRef `json:"template"`
+	ProjectDefault *TemplateRef `json:"project_default"`
 }
 
 // Resolve merges in's settings and plans its data as a runner would
 // (contracts m3 §5.6). What would make the task fail later is a sentence in
 // Problems, not an error.
 //
-// ponytail: with several runners, resolve uses the latest-seen runner's
-// servers; the claiming runner's report is the truth.
+// ponytail: with several runners, resolve uses the servers of the
+// latest-seen usable runner with the task's labels; the claiming runner's
+// report is the truth.
 func (s *Service) Resolve(ctx context.Context, cur workspaces.Current, userID string, in CreateInput) (ResolveResult, error) {
-	settings, sources, err := plan.Merge(s.opts.Instance, plan.Layer{Source: plan.SourceTask, Partial: in.Settings})
+	p, repo, err := s.projectRepo(ctx, cur, userID, in.Project, in.Repo)
 	if err != nil {
 		return ResolveResult{}, err
 	}
-	res := ResolveResult{Settings: settings, Sources: sources, Choices: []runnerapi.Choice{}, Problems: []string{}}
-	p, repo, err := s.projectRepo(ctx, cur, userID, in.Project, in.Repo)
+	settings, sources, chosen, def, err := s.merge(ctx, cur.ID, p.ID, in)
 	if err != nil {
-		return res, err
+		return ResolveResult{}, err
 	}
+	res := ResolveResult{Settings: settings, Sources: sources, Choices: []runnerapi.Choice{}, Problems: []string{},
+		Template: chosen, ProjectDefault: def}
 	gh, err := s.ws.GitHub(ctx, cur.ID, userID)
 	if err != nil {
 		return res, fmt.Errorf("tasks: github client: %w", err)
@@ -58,6 +65,14 @@ func (s *Service) Resolve(ctx context.Context, cur workspaces.Current, userID st
 	commit, err := refCommit(ctx, gh, repo.FullName, in.Ref)
 	if err != nil {
 		return res, err
+	}
+	var hasLabels bool
+	if err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM runners r WHERE `+usableRunner+` AND r.labels @> $2::text[])`,
+		cur.ID, settings.Labels).Scan(&hasLabels); err != nil {
+		return res, fmt.Errorf("tasks: runner labels: %w", err)
+	}
+	if !hasLabels && len(settings.Labels) > 0 {
+		res.Problems = append(res.Problems, noLabelsMessage(settings.Labels))
 	}
 	if settings.Type == runnerapi.TypeUI && repo.DefaultBranch == "" {
 		res.Problems = append(res.Problems, "The repo's default branch is not known yet; sync the project first.")
@@ -87,8 +102,9 @@ func (s *Service) Resolve(ctx context.Context, cur workspaces.Current, userID st
 	}
 	var servers runnerapi.Servers
 	err = s.pool.QueryRow(ctx,
-		`SELECT servers FROM runners WHERE workspace_id = $1 AND last_seen_at IS NOT NULL ORDER BY last_seen_at DESC, id LIMIT 1`,
-		cur.ID).Scan(&servers)
+		`SELECT servers FROM runners r WHERE `+usableRunner+` AND r.last_seen_at IS NOT NULL AND r.labels @> $2::text[]
+		 ORDER BY r.last_seen_at DESC, r.id LIMIT 1`,
+		cur.ID, settings.Labels).Scan(&servers)
 	if errors.Is(err, pgx.ErrNoRows) {
 		res.Problems = append(res.Problems, "No runner of this workspace has checked in yet, so its data servers are not known.")
 		return res, nil

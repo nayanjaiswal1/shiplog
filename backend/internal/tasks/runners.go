@@ -20,6 +20,7 @@ import (
 	"github.com/nayanjaiswal1/kit/authtoken"
 	"github.com/nayanjaiswal1/kit/db"
 	"github.com/nayanjaiswal1/kit/pagination"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/plan"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/runnerapi"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/users"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/workspaces"
@@ -43,6 +44,13 @@ type Runner struct {
 	MemoryInUseMiB int                  `json:"memory_in_use_mib"`
 	Servers        runnerapi.Servers    `json:"servers"`
 	Leftovers      []runnerapi.Leftover `json:"leftovers"`
+	// Milestone 4: Shared marks an install runner (no workspace). For one
+	// seen by someone who is not an install admin, OpenTasks and
+	// MemoryInUseMiB count only the caller's workspace and Leftovers is [].
+	Shared    bool     `json:"shared"`
+	Labels    []string `json:"labels"`
+	Accepting bool     `json:"accepting"` // false: claims no new task
+	CanEdit   bool     `json:"can_edit"`
 }
 
 // normalise makes the runner's lists [] instead of null.
@@ -53,52 +61,169 @@ func (r *Runner) normalise() {
 	if r.Leftovers == nil {
 		r.Leftovers = []runnerapi.Leftover{}
 	}
+	if r.Labels == nil {
+		r.Labels = []string{}
+	}
 }
 
-// ListRunners returns one page of the workspace's runners, newest first.
-func (s *Service) ListRunners(ctx context.Context, workspaceID string, p pagination.Params) (pagination.Page[Runner], error) {
+// RunnerPage is GET /api/runners.
+type RunnerPage struct {
+	Items      []Runner `json:"items"`
+	NextCursor string   `json:"next_cursor"`
+	// InstallAdmin: the caller may add and edit install runners.
+	InstallAdmin bool `json:"install_admin"`
+	// InstallRunners: the workspace lets install runners take its tasks.
+	InstallRunners bool `json:"install_runners"`
+}
+
+// runnerSelect reads runners for member of workspace $1 ($3: whether they
+// are an install admin): the workspace's own and every install runner. An
+// install runner's counts cover only workspace $1's tasks and its leftovers
+// (which name other workspaces' tasks) are hidden, unless $3.
+const runnerSelect = `SELECT r.id::text, r.name, r.instance, COALESCE(r.last_seen_at > now() - $2::interval, false),
+	        r.version, r.last_seen_at, r.max_tasks, u.n, r.created_at,
+	        r.max_memory_mib, r.task_memory_mib, u.mem, r.servers,
+	        CASE WHEN r.workspace_id IS NULL AND NOT $3::boolean THEN '[]'::jsonb ELSE r.leftovers END,
+	        r.workspace_id IS NULL, r.labels, r.accepting
+	 FROM runners r
+	 CROSS JOIN LATERAL (SELECT count(*) AS n, COALESCE(sum(t.memory_mib), 0) AS mem
+	                     FROM tasks t WHERE t.runner_id = r.id AND t.state <> 'closed'
+	                       AND (r.workspace_id IS NOT NULL OR $3::boolean OR t.workspace_id = $1)) u
+	 WHERE (r.workspace_id = $1 OR r.workspace_id IS NULL)`
+
+func scanRunner(row pgx.Row, cur workspaces.Current, installAdmin bool) (Runner, error) {
+	var r Runner
+	err := row.Scan(&r.ID, &r.Name, &r.Instance, &r.Online, &r.Version, &r.LastSeenAt, &r.MaxTasks, &r.OpenTasks, &r.CreatedAt,
+		&r.MaxMemoryMiB, &r.TaskMemoryMiB, &r.MemoryInUseMiB, &r.Servers, &r.Leftovers, &r.Shared, &r.Labels, &r.Accepting)
+	r.normalise()
+	r.CanEdit = canEditRunner(cur, installAdmin, r.Shared)
+	return r, err
+}
+
+// canEditRunner: workspace runners by owners and admins, install runners
+// by install admins (contracts m4 §5.1).
+func canEditRunner(cur workspaces.Current, installAdmin, shared bool) bool {
+	if shared {
+		return installAdmin
+	}
+	return cur.CanManage()
+}
+
+// isInstallAdmin reports whether the user's GitHub login is in
+// SHIPLOG_INSTALL_ADMINS (case-insensitive).
+func (s *Service) isInstallAdmin(ctx context.Context, userID string) (bool, error) {
+	if len(s.opts.InstallAdmins) == 0 {
+		return false, nil
+	}
+	var login string
+	err := s.pool.QueryRow(ctx, `SELECT login FROM users WHERE id = $1`, userID).Scan(&login)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("tasks: load login: %w", err)
+	}
+	return slices.Contains(s.opts.InstallAdmins, strings.ToLower(login)), nil
+}
+
+// ListRunners returns one page of the runners the workspace sees (its own
+// and every install runner), newest first.
+func (s *Service) ListRunners(ctx context.Context, cur workspaces.Current, userID string, p pagination.Params) (RunnerPage, error) {
+	var out RunnerPage
+	admin, err := s.isInstallAdmin(ctx, userID)
+	if err != nil {
+		return out, err
+	}
+	if err := s.pool.QueryRow(ctx, `SELECT install_runners FROM workspaces WHERE id = $1`, cur.ID).Scan(&out.InstallRunners); err != nil {
+		return out, fmt.Errorf("tasks: workspace install runners: %w", err)
+	}
 	p.Limit = min(p.Limit, PageSize)
 	page, err := pagination.Query(ctx, s.pool, p, pagination.Keyset[Runner]{
-		Select: `SELECT r.id::text, r.name, r.instance, COALESCE(r.last_seen_at > now() - $2::interval, false),
-		                r.version, r.last_seen_at, r.max_tasks, u.n, r.created_at,
-		                r.max_memory_mib, r.task_memory_mib, u.mem, r.servers, r.leftovers
-		         FROM runners r
-		         CROSS JOIN LATERAL (SELECT count(*) AS n, COALESCE(sum(t.memory_mib), 0) AS mem
-		                             FROM tasks t WHERE t.runner_id = r.id AND t.state <> 'closed') u
-		         WHERE r.workspace_id = $1`,
-		Args:    []any{workspaceID, onlineWindow.String()},
+		Select:  runnerSelect,
+		Args:    []any{cur.ID, onlineWindow.String(), admin},
 		TimeCol: "r.created_at", IDCol: "r.id",
-		Scan: func(rows pgx.Rows) (Runner, error) {
-			var r Runner
-			err := rows.Scan(&r.ID, &r.Name, &r.Instance, &r.Online, &r.Version, &r.LastSeenAt, &r.MaxTasks, &r.OpenTasks, &r.CreatedAt,
-				&r.MaxMemoryMiB, &r.TaskMemoryMiB, &r.MemoryInUseMiB, &r.Servers, &r.Leftovers)
-			r.normalise()
-			return r, err
-		},
-		Key: func(r Runner) (time.Time, string) { return r.CreatedAt, r.ID },
+		Scan: func(rows pgx.Rows) (Runner, error) { return scanRunner(rows, cur, admin) },
+		Key:  func(r Runner) (time.Time, string) { return r.CreatedAt, r.ID },
 	})
 	if err != nil {
-		return page, fmt.Errorf("tasks: list runners: %w", err)
+		return out, fmt.Errorf("tasks: list runners: %w", err)
 	}
-	return page, nil
+	out.Items, out.NextCursor, out.InstallAdmin = page.Items, page.NextCursor, admin
+	if out.Items == nil {
+		out.Items = []Runner{}
+	}
+	return out, nil
+}
+
+// getRunner returns one runner the workspace sees.
+func (s *Service) getRunner(ctx context.Context, cur workspaces.Current, installAdmin bool, id string) (Runner, error) {
+	r, err := scanRunner(s.pool.QueryRow(ctx, runnerSelect+` AND r.id = $4`, cur.ID, onlineWindow.String(), installAdmin, id), cur, installAdmin)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return r, ErrNotFound
+	}
+	if err != nil {
+		return r, fmt.Errorf("tasks: get runner: %w", err)
+	}
+	return r, nil
+}
+
+// errLabels is a bad runner label list.
+var errLabels = fieldError("labels", fmt.Sprintf("Use at most %d labels of lower-case letters, digits and hyphens.", plan.MaxLabels))
+
+// normLabels sorts and deduplicates labels, checking each (contracts m4 §2).
+func normLabels(labels []string) ([]string, error) {
+	out := slices.Clone(labels)
+	if out == nil {
+		out = []string{}
+	}
+	slices.Sort(out)
+	out = slices.Compact(out)
+	if len(out) > plan.MaxLabels {
+		return nil, errLabels
+	}
+	for _, l := range out {
+		if !plan.LabelRE.MatchString(l) {
+			return nil, errLabels
+		}
+	}
+	return out, nil
+}
+
+// RunnerInput is a POST /api/runners body.
+type RunnerInput struct {
+	Name   string
+	Shared bool     // an install runner; install admins only
+	Labels []string // checked by CreateRunner
 }
 
 // CreateRunner registers a runner and returns it with its token, which is
 // stored only as a hash and cannot be shown again.
-func (s *Service) CreateRunner(ctx context.Context, cur workspaces.Current, userID, name string) (Runner, string, error) {
-	if !cur.CanManage() {
+func (s *Service) CreateRunner(ctx context.Context, cur workspaces.Current, userID string, in RunnerInput) (Runner, string, error) {
+	admin, err := s.isInstallAdmin(ctx, userID)
+	if err != nil {
+		return Runner{}, "", err
+	}
+	if !canEditRunner(cur, admin, in.Shared) {
 		return Runner{}, "", ErrForbidden
+	}
+	labels, err := normLabels(in.Labels)
+	if err != nil {
+		return Runner{}, "", err
+	}
+	var workspaceID *string
+	if !in.Shared {
+		workspaceID = &cur.ID
 	}
 	token := runnerapi.TokenPrefix + authtoken.RandomHex(32)
 	// The instance prefixes namespaces in a shared cluster; on the rare
 	// collision of 40 random bits, draw again.
 	for attempt := 0; ; attempt++ {
-		r := Runner{Name: name, Instance: strings.ToLower(rand.Text()[:8])}
+		r := Runner{Name: in.Name, Instance: strings.ToLower(rand.Text()[:8]), Shared: in.Shared, Labels: labels, Accepting: true, CanEdit: true}
 		r.normalise()
 		err := s.pool.QueryRow(ctx,
-			`INSERT INTO runners (workspace_id, name, instance, token_hash, created_by)
-			 VALUES ($1, $2, $3, $4, $5) RETURNING id::text, created_at`,
-			cur.ID, name, r.Instance, authtoken.Hash(token), userID).Scan(&r.ID, &r.CreatedAt)
+			`INSERT INTO runners (workspace_id, name, instance, token_hash, created_by, labels)
+			 VALUES ($1, $2, $3, $4, $5, $6) RETURNING id::text, created_at`,
+			workspaceID, in.Name, r.Instance, authtoken.Hash(token), userID, labels).Scan(&r.ID, &r.CreatedAt)
 		if db.IsUniqueViolation(err) && attempt < 3 {
 			continue
 		}
@@ -109,11 +234,70 @@ func (s *Service) CreateRunner(ctx context.Context, cur workspaces.Current, user
 	}
 }
 
-// DeleteRunner removes a runner that has no open tasks; its token stops
-// working at once.
-func (s *Service) DeleteRunner(ctx context.Context, cur workspaces.Current, id string) error {
-	if !cur.CanManage() {
+// RunnerPatch is a PATCH /api/runners/{id} body; nil fields stay.
+type RunnerPatch struct {
+	Name      *string
+	Labels    *[]string // checked by UpdateRunner
+	Accepting *bool
+}
+
+// loadRunnerForEdit locks a runner the workspace sees and checks the
+// caller may edit it.
+func (s *Service) loadRunnerForEdit(ctx context.Context, tx pgx.Tx, cur workspaces.Current, admin bool, id string) error {
+	var shared bool
+	err := tx.QueryRow(ctx,
+		`SELECT workspace_id IS NULL FROM runners WHERE id = $1 AND (workspace_id = $2 OR workspace_id IS NULL) FOR UPDATE`,
+		id, cur.ID).Scan(&shared)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("tasks: load runner: %w", err)
+	}
+	if !canEditRunner(cur, admin, shared) {
 		return ErrForbidden
+	}
+	return nil
+}
+
+// UpdateRunner renames a runner, sets its labels or stops and resumes its
+// new claims (contracts m4 §5.2). It keeps its tasks either way.
+func (s *Service) UpdateRunner(ctx context.Context, cur workspaces.Current, userID, id string, in RunnerPatch) (Runner, error) {
+	admin, err := s.isInstallAdmin(ctx, userID)
+	if err != nil {
+		return Runner{}, err
+	}
+	var labels []string
+	if in.Labels != nil {
+		if labels, err = normLabels(*in.Labels); err != nil {
+			return Runner{}, err
+		}
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Runner{}, fmt.Errorf("tasks: begin: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	if err := s.loadRunnerForEdit(ctx, tx, cur, admin, id); err != nil {
+		return Runner{}, err
+	}
+	if _, err := tx.Exec(ctx,
+		`UPDATE runners SET name = COALESCE($2, name), labels = COALESCE($3::text[], labels), accepting = COALESCE($4, accepting)
+		 WHERE id = $1`, id, in.Name, labels, in.Accepting); err != nil {
+		return Runner{}, fmt.Errorf("tasks: update runner: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Runner{}, fmt.Errorf("tasks: commit runner: %w", err)
+	}
+	return s.getRunner(ctx, cur, admin, id)
+}
+
+// DeleteRunner removes a runner that has no open tasks (of any workspace,
+// for an install runner); its token stops working at once.
+func (s *Service) DeleteRunner(ctx context.Context, cur workspaces.Current, userID, id string) error {
+	admin, err := s.isInstallAdmin(ctx, userID)
+	if err != nil {
+		return err
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -121,15 +305,12 @@ func (s *Service) DeleteRunner(ctx context.Context, cur workspaces.Current, id s
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
 	// Locking the runner row waits out a poll that is claiming tasks for it.
-	var open int
-	err = tx.QueryRow(ctx,
-		`SELECT (SELECT count(*) FROM tasks t WHERE t.runner_id = r.id AND t.state <> 'closed')
-		 FROM runners r WHERE r.id = $1 AND r.workspace_id = $2 FOR UPDATE`, id, cur.ID).Scan(&open)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrNotFound
+	if err := s.loadRunnerForEdit(ctx, tx, cur, admin, id); err != nil {
+		return err
 	}
-	if err != nil {
-		return fmt.Errorf("tasks: load runner: %w", err)
+	var open int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM tasks WHERE runner_id = $1 AND state <> 'closed'`, id).Scan(&open); err != nil {
+		return fmt.Errorf("tasks: count runner tasks: %w", err)
 	}
 	if open > 0 {
 		return ErrOpenTasks
@@ -143,7 +324,9 @@ func (s *Service) DeleteRunner(ctx context.Context, cur workspaces.Current, id s
 	return nil
 }
 
-// caller is the runner a request authenticated as.
+// caller is the runner a request authenticated as. WorkspaceID is "" for
+// an install runner, which serves every workspace that allows it; runner
+// routes check t.runner_id = caller and use the task's own workspace.
 type caller struct {
 	ID, WorkspaceID, Instance string
 }
@@ -152,7 +335,7 @@ type caller struct {
 func (s *Service) authenticate(ctx context.Context, token string) (caller, error) {
 	var c caller
 	err := s.pool.QueryRow(ctx,
-		`SELECT id::text, workspace_id::text, instance FROM runners WHERE token_hash = $1`, authtoken.Hash(token),
+		`SELECT id::text, COALESCE(workspace_id::text, ''), instance FROM runners WHERE token_hash = $1`, authtoken.Hash(token),
 	).Scan(&c.ID, &c.WorkspaceID, &c.Instance)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return c, ErrNotFound
@@ -295,13 +478,24 @@ func (s *Service) Poll(ctx context.Context, c caller, req runnerapi.PollRequest)
 	}
 }
 
-// claimQueued claims only when the workspace has queued work, so a waiting
-// poll costs one read a second.
+// claimWorkspaces is "task t's workspace may be served by the runner whose
+// workspace is param": that workspace, or for an install runner (param
+// NULL) any workspace that allows install runners. Needs workspaces w
+// joined on t.
+func claimWorkspaces(param string) string {
+	return `(t.workspace_id = ` + param + `::uuid OR (` + param + `::uuid IS NULL AND w.install_runners))`
+}
+
+// claimQueued claims only when a workspace the runner serves has queued
+// work and the runner takes new tasks, so a waiting poll costs one read a
+// second.
 func (s *Service) claimQueued(ctx context.Context, c caller, req runnerapi.PollRequest) (int, error) {
 	var queued bool
 	if err := s.pool.QueryRow(ctx,
-		`SELECT EXISTS (SELECT 1 FROM tasks WHERE workspace_id = $1 AND runner_id IS NULL AND state = 'queued' AND desired = 'running')`,
-		c.WorkspaceID).Scan(&queued); err != nil {
+		`SELECT EXISTS (SELECT 1 FROM tasks t JOIN workspaces w ON w.id = t.workspace_id
+		                WHERE `+claimWorkspaces("$2")+` AND t.runner_id IS NULL AND t.state = 'queued' AND t.desired = 'running')
+		    AND EXISTS (SELECT 1 FROM runners WHERE id = $1 AND accepting)`,
+		c.ID, nilIfEmpty(c.WorkspaceID)).Scan(&queued); err != nil {
 		return 0, fmt.Errorf("tasks: queued check: %w", err)
 	}
 	if !queued {
@@ -311,8 +505,8 @@ func (s *Service) claimQueued(ctx context.Context, c caller, req runnerapi.PollR
 }
 
 // claim updates the runner's row and assigns it queued tasks in fair turns
-// (contracts m3 §5.5), in one transaction. It returns how many tasks it
-// claimed, shared backends included.
+// (contracts m3 §5.5, m4 §5.3), in one transaction. It returns how many
+// tasks it claimed, shared backends included.
 func (s *Service) claim(ctx context.Context, c caller, req runnerapi.PollRequest) (int, error) {
 	exts := slices.Clone(req.Servers.PostgresExtensions)
 	if exts == nil {
@@ -329,25 +523,40 @@ func (s *Service) claim(ctx context.Context, c caller, req runnerapi.PollRequest
 		return 0, fmt.Errorf("tasks: begin poll: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
-	// The row lock serialises polls of one runner.
-	if _, err := tx.Exec(ctx,
+	// The row lock serialises polls of one runner. Labels and accepting
+	// are the dashboard's; the poll only reads them.
+	var accepting bool
+	var labels []string
+	if err := tx.QueryRow(ctx,
 		`UPDATE runners SET last_seen_at = now(), version = $2, preview_url = $3, max_tasks = $4,
 		        max_memory_mib = $5, task_memory_mib = $6, servers = $7, leftovers = $8
-		 WHERE id = $1`,
-		c.ID, req.RunnerVersion, req.PreviewURL, req.MaxTasks, req.MaxMemoryMiB, req.TaskMemoryMiB, servers, leftovers); err != nil {
+		 WHERE id = $1 RETURNING accepting, labels`,
+		c.ID, req.RunnerVersion, req.PreviewURL, req.MaxTasks, req.MaxMemoryMiB, req.TaskMemoryMiB, servers, leftovers,
+	).Scan(&accepting, &labels); err != nil {
 		return 0, fmt.Errorf("tasks: runner seen: %w", err)
 	}
-	// Two runners of one workspace cannot both pass a workspace or person
-	// limit: their claims take turns.
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('shiplog.claim:' || $1, 0))`, c.WorkspaceID); err != nil {
+	// No two claims pass a workspace or person limit together, whichever
+	// runners make them: a workspace's own runner and an install runner
+	// can both take its tasks.
+	//
+	// ponytail: one lock for all claims of the install; the ceiling is
+	// claim throughput across workspaces. Upgrade: per-workspace locks
+	// taken in id order.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('shiplog.claim', 0))`); err != nil {
 		return 0, fmt.Errorf("tasks: lock claims: %w", err)
+	}
+	if labels == nil {
+		labels = []string{}
 	}
 	claimed := 0
 	for range runnerapi.MaxRunnerTasks {
+		if !accepting {
+			break
+		}
 		var taskID string
 		var backendID *string
 		err := tx.QueryRow(ctx, claimPick,
-			c.ID, c.WorkspaceID, req.MaxTasks, req.MaxMemoryMiB, req.TaskMemoryMiB).Scan(&taskID, &backendID)
+			c.ID, nilIfEmpty(c.WorkspaceID), req.MaxTasks, req.MaxMemoryMiB, req.TaskMemoryMiB, labels).Scan(&taskID, &backendID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			break
 		}
@@ -367,9 +576,11 @@ func (s *Service) claim(ctx context.Context, c caller, req runnerapi.PollRequest
 		claimed++
 	}
 	if _, err := tx.Exec(ctx,
-		`UPDATE tasks SET state = 'closed', closed_at = now(), updated_at = now()
-		 WHERE workspace_id = $1 AND desired = 'deleted' AND runner_id IS NULL AND state <> 'closed'`,
-		c.WorkspaceID); err != nil {
+		`UPDATE tasks t SET state = 'closed', closed_at = now(), updated_at = now()
+		 FROM workspaces w
+		 WHERE w.id = t.workspace_id AND `+claimWorkspaces("$1")+`
+		   AND t.desired = 'deleted' AND t.runner_id IS NULL AND t.state <> 'closed'`,
+		nilIfEmpty(c.WorkspaceID)); err != nil {
 		return 0, fmt.Errorf("tasks: close unclaimed: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -380,28 +591,30 @@ func (s *Service) claim(ctx context.Context, c caller, req runnerapi.PollRequest
 
 // claimPick is one round of the fair claim: the queued task that fits the
 // runner ($1: id, $3: max_tasks, $4: max_memory_mib, $5: task_memory_mib;
-// 0 = no memory limit) and the workspace's ($2) and its person's limits,
-// of the person with the least memory in use, oldest first; with the id of
-// its shared backend when that is not claimed yet and comes along. A UI-only
-// task whose backend another runner holds is never picked. A runner serves
-// one workspace, so the workspace's memory in use (first in the order of
-// design §16.1) is the same for every candidate and left out.
+// 0 = no memory limit; $6: its labels, all of the task's labels among them)
+// and its own workspace's and person's limits, from the workspaces the
+// runner serves ($2, NULL for an install runner); of the workspace with the
+// least memory in use, then the person with the least, oldest first; with
+// the id of its shared backend when that is not claimed yet and comes
+// along. A UI-only task whose backend another runner holds is never picked.
 const claimPick = `
-WITH rn AS (SELECT count(*) AS n, COALESCE(sum(memory_mib), 0) AS mem FROM tasks WHERE runner_id = $1 AND state <> 'closed'),
-     ws AS (SELECT count(*) AS n, COALESCE(sum(memory_mib), 0) AS mem FROM tasks
-            WHERE workspace_id = $2 AND runner_id IS NOT NULL AND state <> 'closed'),
-     wl AS (SELECT max_running, max_memory_mib FROM task_limits WHERE workspace_id = $2 AND user_id IS NULL)
+WITH rn AS (SELECT count(*) AS n, COALESCE(sum(memory_mib), 0) AS mem FROM tasks WHERE runner_id = $1 AND state <> 'closed')
 SELECT t.id::text, CASE WHEN b.runner_id IS NULL THEN b.id::text END
 FROM tasks t
+JOIN workspaces w ON w.id = t.workspace_id
 LEFT JOIN tasks b ON b.id = t.backend_task_id
-LEFT JOIN task_limits pl ON pl.workspace_id = $2 AND pl.user_id = t.created_by
+LEFT JOIN task_limits wl ON wl.workspace_id = t.workspace_id AND wl.user_id IS NULL
+LEFT JOIN task_limits pl ON pl.workspace_id = t.workspace_id AND pl.user_id = t.created_by
+CROSS JOIN LATERAL (SELECT count(*) AS n, COALESCE(sum(memory_mib), 0) AS mem FROM tasks x
+                    WHERE x.workspace_id = t.workspace_id AND x.runner_id IS NOT NULL AND x.state <> 'closed') ws
 CROSS JOIN LATERAL (SELECT count(*) AS n, COALESCE(sum(memory_mib), 0) AS mem FROM tasks p
-                    WHERE p.workspace_id = $2 AND p.created_by = t.created_by AND p.runner_id IS NOT NULL AND p.state <> 'closed') pu
+                    WHERE p.workspace_id = t.workspace_id AND p.created_by = t.created_by AND p.runner_id IS NOT NULL AND p.state <> 'closed') pu
 CROSS JOIN LATERAL (SELECT CASE WHEN b.id IS NOT NULL AND b.runner_id IS NULL THEN 1 ELSE 0 END AS n,
                            CASE WHEN b.id IS NOT NULL AND b.runner_id IS NULL THEN b.memory_mib ELSE 0 END AS mem) nb
-CROSS JOIN rn CROSS JOIN ws
-LEFT JOIN wl ON true
-WHERE t.workspace_id = $2 AND t.kind = 'task' AND t.runner_id IS NULL AND t.state = 'queued' AND t.desired = 'running'
+CROSS JOIN rn
+WHERE (t.workspace_id = $2::uuid OR ($2::uuid IS NULL AND w.install_runners))
+  AND t.kind = 'task' AND t.runner_id IS NULL AND t.state = 'queued' AND t.desired = 'running'
+  AND to_jsonb($6::text[]) @> COALESCE(t.settings->'labels', '[]'::jsonb)
   AND ($5 = 0 OR (t.memory_mib <= $5 AND nb.mem <= $5))
   AND (t.backend_task_id IS NULL OR (b.runner_id IS NULL AND b.state <> 'closed') OR b.runner_id = $1)
   AND rn.n + 1 + nb.n <= $3
@@ -410,7 +623,7 @@ WHERE t.workspace_id = $2 AND t.kind = 'task' AND t.runner_id IS NULL AND t.stat
   AND (wl.max_memory_mib IS NULL OR ws.mem + t.memory_mib + nb.mem <= wl.max_memory_mib)
   AND (pl.max_running IS NULL OR pu.n + 1 <= pl.max_running)
   AND (pl.max_memory_mib IS NULL OR pu.mem + t.memory_mib <= pl.max_memory_mib)
-ORDER BY pu.mem, t.created_at, t.id
+ORDER BY ws.mem, pu.mem, t.created_at, t.id
 LIMIT 1
 FOR UPDATE OF t SKIP LOCKED`
 
@@ -453,6 +666,7 @@ func (s *Service) runnerTasks(ctx context.Context, runnerID string) ([]runnerapi
 			return nil, 0, err
 		}
 		x.t.PreviewKey = base64.StdEncoding.EncodeToString(key)
+		x.t.Settings.Normalize()
 		newest = max(newest, x.t.Generation)
 		out = append(out, x.t)
 	}

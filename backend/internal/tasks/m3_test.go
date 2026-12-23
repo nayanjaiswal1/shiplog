@@ -399,7 +399,7 @@ func TestRunnerReportsStored(t *testing.T) {
 		Leftovers: []runnerapi.Leftover{{Kind: "bucket", Name: "sl-x-dead", TaskID: ""}}})
 	id := e.create(t, e.owner, e.alice, "")
 	e.pollWith(t, a, runnerapi.PollRequest{MaxTasks: 1, MaxMemoryMiB: 8192, TaskMemoryMiB: 4096})
-	page, err := e.s.ListRunners(e.ctx, e.team, pagination.Params{Limit: 50})
+	page, err := e.s.ListRunners(e.ctx, e.owner, e.alice, pagination.Params{Limit: 50})
 	if err != nil || len(page.Items) != 1 {
 		t.Fatal(err)
 	}

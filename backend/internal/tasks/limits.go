@@ -56,6 +56,9 @@ type LimitsView struct {
 	Usage     Usage          `json:"usage"`
 	Mine      MyLimits       `json:"mine"`
 	CanEdit   bool           `json:"can_edit"`
+	// InstallRunners: install runners may take the workspace's tasks
+	// (milestone 4).
+	InstallRunners bool `json:"install_runners"`
 }
 
 // PersonRef names a person with limits.
@@ -108,6 +111,9 @@ func (s *Service) TaskLimits(ctx context.Context, cur workspaces.Current, userID
 			DefaultDiskMiB: s.opts.Instance.DiskMiB, MaxDiskMiB: s.opts.Instance.MaxDiskMiB, MaxQueued: s.opts.MaxQueued,
 		},
 		CanEdit: cur.CanManage(),
+	}
+	if err := s.pool.QueryRow(ctx, `SELECT install_runners FROM workspaces WHERE id = $1`, cur.ID).Scan(&v.InstallRunners); err != nil {
+		return v, fmt.Errorf("tasks: workspace install runners: %w", err)
 	}
 	var err error
 	if v.Workspace, err = readLimits(ctx, s.pool, cur.ID, ""); err != nil {
@@ -225,9 +231,22 @@ func (s *Service) DeletePersonLimits(ctx context.Context, cur workspaces.Current
 	return nil
 }
 
+// SetInstallRunners lets install runners take the workspace's tasks, or
+// stops them; owners and admins only. Claimed tasks stay where they are.
+func (s *Service) SetInstallRunners(ctx context.Context, cur workspaces.Current, enabled bool) error {
+	if !cur.CanManage() {
+		return ErrForbidden
+	}
+	if _, err := s.pool.Exec(ctx, `UPDATE workspaces SET install_runners = $2 WHERE id = $1`, cur.ID, enabled); err != nil {
+		return fmt.Errorf("tasks: set install runners: %w", err)
+	}
+	return nil
+}
+
 func (s *Service) limitRoutes(r chi.Router) {
 	r.Get("/", s.handleGetLimits)
 	r.Put("/", s.handlePutLimits)
+	r.Put("/install-runners", s.handlePutInstallRunners)
 	r.Get("/people", s.handlePeopleLimits)
 	r.Delete("/people/{user_id}", s.handleDeletePersonLimits)
 }
@@ -288,6 +307,24 @@ func (s *Service) handleDeletePersonLimits(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if err := s.DeletePersonLimits(r.Context(), workspaces.FromContext(r.Context()), strings.ToLower(id)); err != nil {
+		writeErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Service) handlePutInstallRunners(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if !decodeStrict(w, r, &req) {
+		return
+	}
+	if req.Enabled == nil {
+		httputil.WriteFieldErrors(w, http.StatusUnprocessableEntity, map[string]string{"enabled": "Choose on or off."})
+		return
+	}
+	if err := s.SetInstallRunners(r.Context(), workspaces.FromContext(r.Context()), *req.Enabled); err != nil {
 		writeErr(w, err)
 		return
 	}

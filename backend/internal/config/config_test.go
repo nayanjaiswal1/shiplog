@@ -1,6 +1,7 @@
 package config
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/nayanjaiswal1/kit/envconf"
@@ -79,6 +80,24 @@ func TestTaskSettings(t *testing.T) {
 		cfg.validateTasks(&r)
 		if err := r.Err(); (err == nil) != c.ok {
 			t.Errorf("%s: err %v, want ok=%v", c.name, err, c.ok)
+		}
+	}
+}
+
+func TestInstallAdmins(t *testing.T) {
+	var r envconf.Reader
+	got := installAdmins(&r, " Alice, bob-2 ,,")
+	if err := r.Err(); err != nil || len(got) != 2 || got[0] != "alice" || got[1] != "bob-2" {
+		t.Fatalf("got %v, %v", got, err)
+	}
+	if got := installAdmins(&r, ""); got == nil || len(got) != 0 {
+		t.Fatalf("empty: %v", got)
+	}
+	for _, bad := range []string{"-x", "a--b", "a_b", strings.Repeat("a", 40)} {
+		var r envconf.Reader
+		installAdmins(&r, bad)
+		if r.Err() == nil {
+			t.Errorf("%q accepted", bad)
 		}
 	}
 }
