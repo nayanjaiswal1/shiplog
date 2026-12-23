@@ -61,6 +61,8 @@ An AI agent runs commands that nobody checked first, on code that may contain hi
 | **API key** (recommended) | Encrypted in shiplog; in memory in the runner | No |
 | **CLI login** with your own Claude or Codex subscription | A volume for that user on the runner | **Yes**, because the CLI itself must read it. The screen says so before you connect. |
 
+The API also decrypts an API key, in memory only, for two calls of its own: checking a key when it is added or replaced, and "Draft it for me" ([config](config.md#draft-it-for-me)), which sends the repo's quoted files to the key's provider. The key is never logged, stored elsewhere or put in an error, and these calls never run code from the repo.
+
 ### 5.1 How an API key reaches the agent, without the agent holding it
 
 ```
