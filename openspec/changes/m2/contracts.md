@@ -17,7 +17,7 @@ Already written and fixed (read them; do not change their meaning without changi
 
 Rules for every piece: production quality (no TODO, stubs or dev bypasses; `ponytail:` comments for deliberate limits); wrapped errors; validation at boundaries; queries scoped to the workspace; lists keyset-paginated, bounded, `[]` never `null`; [security.md](../../../docs/tasks/security.md) is binding. Pieces do not edit `tasks.md`; the merge ticks boxes after the checks ran. Cluster tests go behind `//go:build cluster` and must pass `go vet -tags=cluster ./...`. Nothing touches a cluster, docker, GitHub or any remote machine.
 
-**Base.** M2 is planned on top of the 1b *contract*; the 1b pieces (config parsing, prepare, data, project secrets API) are not built yet. M2 pieces do not build 1b features. Where M2 changes code a 1b piece also changes (`runner.go`, `kubernetes.go`, `objects.go`), keep the change small and in new files where possible; whichever lands second rebases.
+**Base.** M2 is built on `feat/tasks-m2`, which has 1b merged (full `preview.yml`, prepare Jobs and prepared archives, shared Postgres and MinIO, project secrets with `taskState.hide`/`redact`). M2 reuses that code and does not change 1b behaviour except where this file says so (§7 code volume). Keep M2 runner and runtime code in new files where possible (`turns.go`, `volume.go`, …) so `runner.go`, `objects.go` and `kubernetes.go` change only at their hook points.
 
 ## 1. What M2 does
 
@@ -152,7 +152,7 @@ The protocol stays major 1: only fields and routes are added and both sides ship
    ```
 
    so the pass is in the process environment only, never in argv, the Deployment or the exec URL.
-5. Stdout is split into lines (≤ 16 MiB each; a longer line becomes one cut `raw`), each `Parse`d; events get `index` from 0 and `at`, are **redacted** (the pass, the key value, and the 1b secret values when that code exists, replaced by `[secret]`), and sent in `MessageReport`s of ≤ `MaxAgentEvents`, at least every second while events arrive. `started.session` and `turn_finished.session` set the report's `session`. Stderr is kept (last 4 KiB) for the failure detail.
+5. Stdout is split into lines (≤ 16 MiB each; a longer line becomes one cut `raw`), each `Parse`d; events get `index` from 0 and `at`, are **redacted** with the task's existing `taskState.redact` (1b): the runner calls `hide("agent pass", pass)` when it issues a pass and `hide("agent key", value)` when it fetches a key, so the pass, the key and the project's secret values all show as `[secret <name>]`; the same applies to `detail` and stderr, and sent in `MessageReport`s of ≤ `MaxAgentEvents`, at least every second while events arrive. `started.session` and `turn_finished.session` set the report's `session`. Stderr is kept (last 4 KiB) for the failure detail.
 6. End: exit 0 and a non-failed `turn_finished` → `done`; otherwise `failed` with reason `limit` when the gateway refused for a limit during the turn, `key` when upstream answered 401/403 or the key was dropped, else `""` with the turn_finished text or stderr tail. Revoke the pass. Flush usage.
 7. **Stop.** When a poll answer no longer lists the running message (stopped, task deleted, key nil, or the task gone), or the turn passes `SHIPLOG_TURN_TIMEOUT`: revoke the pass first (in-flight requests are cancelled at once), cancel the exec stream, then `Exec(["sh","-c","kill -TERM -1; sleep 3; kill -KILL -1"])` in the agent container (PID 1 is `sleep`, so only turn processes die). A timeout reports `failed` "The turn ran longer than <timeout>." A stopped message gets no status report.
 8. Messages are run strictly one at a time per task, oldest first. Task delete: stop the turn before `rt.Delete`.
@@ -181,26 +181,40 @@ You are working in /code, a checkout of <repo> at <ref> for shiplog task #<numbe
 
 ## 7. Runtime (`preview/runtime/kubernetes`, `deploy/runner` RBAC and policy)
 
-- **Code volume.** Each task namespace gets PVC `code` (ReadWriteOnce, `Settings.StorageClass` or default, request `Limits.DiskMiB / 2` MiB), labelled. ResourceQuota: `persistentvolumeclaims: 1`, `requests.storage: <DiskMiB/2>Mi`; the emptyDir limits share the other half. All pods mount it, so they share files and stay on one node (local-path volumes bind to a node).
-- **Init container `code`** mounts the PVC at `/vol` and runs (fixed script; with the 1b prepared archive the unpack goes in the marked place):
+- **Code volume.** Each task namespace gets PVC `code` (ReadWriteOnce, `Settings.StorageClass` or default, request `Limits.DiskMiB / 2` MiB), labelled, created by `Apply` before the Deployments and deleted with the namespace. ResourceQuota: `persistentvolumeclaims: 1` (was 0), `requests.storage: <DiskMiB/2>Mi`; the emptyDir limits share the other half. Every **service** pod with code (not `NoCode`) mounts it instead of the 1b per-pod `code` emptyDir, so services and the agent share files and stay on one node (local-path volumes bind to a node). **Jobs** (1b prepare/setup) are unchanged: they keep their own emptyDir, `codeScript` and `uploadScript`, and never mount the PVC.
+- **Init container `code`** of a service pod mounts the PVC at `/vol` and, when the service has no `PersistentHome`, the `home` emptyDir at `/pack/home`; env `CODE_URL`, `PREPARED_URL` (1b, may be empty), `SERVICE`; it runs this fixed script (`volumeScript`, replacing `codeScript` for service pods only):
 
   ```sh
   set -eu
+  prep() { # unpack the 1b prepared archive (top folders code/ and home/) into $1
+    rm -rf "$1" && mkdir -p "$1" && wget -q -O - "$PREPARED_URL" | tar xzf - -C "$1"
+  }
   mkdir -p /vol/home
   if [ ! -f /vol/.code-ready ]; then
     if mkdir /vol/.code-lock 2>/dev/null; then
-      rm -rf /vol/code /vol/code.tmp && mkdir /vol/code.tmp
-      # 1b: prepared archive into /vol/code.tmp here
-      wget -qO- "$CODE_URL" | tar xz --strip-components=1 -C /vol/code.tmp
-      mv /vol/code.tmp /vol/code && touch /vol/.code-ready && rmdir /vol/.code-lock
+      rm -rf /vol/code && mkdir /vol/code
+      if [ -n "${PREPARED_URL:-}" ]; then
+        prep /vol/.prep-code
+        if [ -d /vol/.prep-code/code ]; then cp -a /vol/.prep-code/code/. /vol/code/; fi
+        rm -rf /vol/.prep-code
+      fi
+      wget -q -O - "$CODE_URL" | tar xzf - --strip-components=1 -C /vol/code
+      touch /vol/.code-ready && rmdir /vol/.code-lock
     else
-      i=0; while [ ! -f /vol/.code-ready ]; do i=$((i+1)); [ $i -gt 600 ] && { echo "code: another pod holds the lock for 10 minutes"; exit 1; }; sleep 1; done
+      i=0; while [ ! -f /vol/.code-ready ]; do i=$((i+1)); if [ $i -gt 600 ]; then echo "code: another pod holds the lock for 10 minutes" >&2; exit 1; fi; sleep 1; done
     fi
   fi
-  mkdir -p "/vol/home/$SERVICE"
+  if [ "${PERSISTENT_HOME:-}" = 1 ]; then h="/vol/home/$SERVICE"; else h=/pack/home; fi
+  mkdir -p "$h"
+  if [ -n "${PREPARED_URL:-}" ] && [ ! -f "$h/.shiplog-home-ready" ]; then
+    prep "/vol/.prep-$HOSTNAME"
+    if [ -d "/vol/.prep-$HOSTNAME/home" ]; then cp -a "/vol/.prep-$HOSTNAME/home/." "$h/"; fi
+    rm -rf "/vol/.prep-$HOSTNAME"
+  fi
+  touch "$h/.shiplog-home-ready"
   ```
 
-  (ponytail: a pod killed while holding the lock leaves it; delete the task to recover. Upgrade: lock with a timestamp.) Main containers mount subPath `code` at `/code`; with `PersistentHome`, subPath `home/<service>` at `/home/sl`, else the 1a emptyDir. Code is downloaded once per task, so the agent's edits survive pod restarts.
+  (`PERSISTENT_HOME=1` is set for a `PersistentHome` service. ponytail: a pod killed while holding the lock leaves it; delete the task to recover. Upgrade: lock with a timestamp.) Main containers mount PVC subPath `code` at `/code`; with `PersistentHome`, PVC subPath `home/<service>` at `/home/sl`, else the 1a `home` emptyDir. Code is downloaded once per task (a later generation with a new `CODE_URL` does not download again), so the agent's edits survive pod restarts and redeploys.
 - **Port 0.** No Service object, no ports, no probes; `Status.Ready[name]` = the pod's `app` container is running and ready.
 - **Network rule.** With `GatewayPort`, the task's `default` NetworkPolicy also allows egress to the runner pods on that TCP port (beside the code port).
 - **Exec** (written): `pods/exec` in the task role.
@@ -225,6 +239,15 @@ You are working in /code, a checkout of <repo> at <ref> for shiplog task #<numbe
 - Prompt box: textarea, Ctrl/Cmd+Enter sends, disabled while sending and when `!can_message` or the task is deleting/closed; optional model field. **Stop** while `agent.status = working`. A `needs_you` banner with the reason and a link to Settings → Coding agents (or a key picker that sends the next message with `key`).
 - Loading, empty ("Tell Claude what to change"), error states; 375 px, light and dark; keyboard reachable; live region for new agent messages.
 
-## 9. Open after M2
+## 9. Pieces (disjoint files; the files in the table at the top are fixed and owned by none)
+
+| Piece | Owns |
+|---|---|
+| `api` | `backend/internal/tasks/**` (new files `agentkeys.go`, `messages.go`, `events.go`, `agentrunner.go` and their tests; hooks in `tasks.go`, `http.go`, `runners.go`), `backend/cmd/shiplog/**` (the `map[string]coding.Agent` registry wiring) |
+| `runner` | `backend/internal/preview/runner/**`, `backend/internal/coding/gateway/**`, `backend/cmd/shiplog-runner/**`, `deploy/agent/**`, `deploy/runner/runner.yaml`, `deploy/runner/README.md`, `.github/workflows/ci.yml` |
+| `runtime` | `backend/internal/preview/runtime/kubernetes/**` except `exec.go`, `deploy/runner/rbac.yaml`, `deploy/runner/admission.yaml`, `deploy/runner/check-policy.sh` |
+| `web` | `frontend/app/(app)/settings/coding-agents/**`, `frontend/app/(app)/tasks/**`, `frontend/components/**` (nav entry in `nav-links.tsx`); not `frontend/lib/types.ts` |
+
+## 10. Open after M2
 
 Codex and CLI logins; questions from the agent; git commits per turn and a real changed-files view; usage limits shared across several runners (each runner counts on top of the API's number at key fetch); per-request source checks on the gateway (a pass works from any task pod that learns it); recording the real CLI output of the pinned version into `coding/claude/testdata`; measuring whether one process per message feels fast enough (roadmap "Decides").
