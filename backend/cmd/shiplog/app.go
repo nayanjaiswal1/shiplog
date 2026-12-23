@@ -30,6 +30,8 @@ import (
 	"github.com/nayanjaiswal1/kit/secrets"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/agent"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/api"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/coding"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/coding/claude"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/config"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/ghsync"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/github"
@@ -133,7 +135,7 @@ func newApp(ctx context.Context) (*app, error) {
 		cfg: cfg, pool: pool, sessions: sessions, users: us, ws: ws, syncer: syncer, queue: queue, qa: tester, mcpAuth: mcpAuth,
 		projects: &api.Handler{Projects: store, Workspaces: ws, Sync: syncer, Reports: reports, Users: us, QA: tester, Notes: notes},
 		wsAPI:    &workspaces.Handler{S: ws},
-		tasks:    tasks.New(pool, vault, ws, store),
+		tasks:    tasks.New(pool, vault, ws, store, map[string]coding.Agent{claude.Name: claude.New("")}),
 		mcp: &mcp.Server{
 			Name: "shiplog", Version: version, Instructions: mcptools.Instructions,
 			Tools: mcptools.Tools(store, reports, ws, notes), Prompts: mcptools.Prompts(),
@@ -275,9 +277,10 @@ var (
 	runnerLimit = ratelimit.New(1200, time.Minute)
 )
 
-// runnerMaxBody fits a state report: a 64 KiB preview.yml and 100 events of
-// 2000 characters, JSON-escaped.
-const runnerMaxBody = 4 << 20
+// runnerMaxBody fits the largest runner request: an agent message report of
+// runnerapi.MaxAgentEvents events of up to MaxAgentEventBytes each (12.5 MiB
+// with its JSON framing); a state report needs under 4 MiB.
+const runnerMaxBody = 16 << 20
 
 // healthRoutes serves only the probes, for the worker process.
 func (a *app) healthRoutes() http.Handler {

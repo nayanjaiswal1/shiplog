@@ -39,10 +39,10 @@ var errSpecs = map[error]httputil.ErrSpec{
 	github.ErrForbidden:    {Status: http.StatusForbidden, Message: "shiplog cannot read this repo on GitHub."},
 }
 
-var writeErr = httputil.DomainErrorWriter(errSpecs, "Something went wrong. Try again.")
+var writeErr = httputil.DomainErrorWriter(errSpecs, "Something went wrong. Try again.", writeAPIError)
 
-// Routes mounts /tasks and /runners; the caller wraps them in auth, CSRF and
-// workspaces.Middleware.
+// Routes mounts /tasks, /agent-keys and /runners; the caller wraps them in
+// auth, CSRF and workspaces.Middleware.
 func (s *Service) Routes(r chi.Router) {
 	r.Route("/tasks", func(r chi.Router) {
 		r.Get("/", s.handleList)
@@ -50,7 +50,12 @@ func (s *Service) Routes(r chi.Router) {
 		r.Get("/{id}", s.handleGet)
 		r.Delete("/{id}", s.handleDelete)
 		r.Post("/{id}/open", s.handleOpen)
+		r.Get("/{id}/messages", s.handleListMessages)
+		r.Post("/{id}/messages", s.handleSendMessage)
+		r.Post("/{id}/stop", s.handleStop)
+		r.Get("/{id}/events", s.handleEvents)
 	})
+	r.Route("/agent-keys", s.agentKeyRoutes)
 	r.Route("/runners", func(r chi.Router) {
 		r.Get("/", s.handleListRunners)
 		r.Post("/", s.handleCreateRunner)
@@ -100,6 +105,10 @@ type createRequest struct {
 	Repo    string `json:"repo"`
 	Ref     string `json:"ref"`
 	Title   string `json:"title"`
+	// The first message for the agent (milestone 2); "" = none.
+	Prompt string `json:"prompt"`
+	Model  string `json:"model"`
+	Key    string `json:"key"`
 }
 
 // validRef is a git branch or tag name: no spaces, control characters or
@@ -139,6 +148,10 @@ func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	if utf8.RuneCountInString(in.Title) > 200 || !utf8.ValidString(in.Title) {
 		fields["title"] = "Use at most 200 characters."
+	}
+	if req.Prompt != "" {
+		in.Message = &MessageInput{Body: req.Prompt, Model: req.Model, Key: req.Key}
+		messageProblems(*in.Message, "prompt", fields)
 	}
 	if len(fields) > 0 {
 		httputil.WriteFieldErrors(w, http.StatusUnprocessableEntity, fields)
@@ -282,6 +295,9 @@ func (s *Service) RunnerRoutes(r chi.Router) {
 	r.Post(runnerapi.PathState, s.handleState)
 	r.Get(runnerapi.PathCode, s.handleCode)
 	r.Post(runnerapi.PathSecrets, s.handleRunnerSecrets)
+	r.Post(runnerapi.PathAgentKey, s.handleRunnerAgentKey)
+	r.Post(runnerapi.PathMessage, s.handleRunnerMessage)
+	r.Post(runnerapi.PathUsage, s.handleRunnerUsage)
 }
 
 // requireRunner authenticates "Authorization: Bearer slr_..." (401) and

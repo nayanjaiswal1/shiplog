@@ -24,6 +24,7 @@ import (
 	"github.com/nayanjaiswal1/kit/db/dbtest"
 	"github.com/nayanjaiswal1/kit/pagination"
 	"github.com/nayanjaiswal1/kit/secrets"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/coding"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/manifest"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/projects"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/runnerapi"
@@ -85,7 +86,7 @@ func setup(t *testing.T) *env {
 	us := users.New(pool, vault, gh.URL)
 	ws := workspaces.New(pool, us, nil)
 	store := projects.NewStore(pool)
-	e := &env{ctx: ctx, pool: pool, s: New(pool, vault, ws, store)}
+	e := &env{ctx: ctx, pool: pool, s: New(pool, vault, ws, store, map[string]coding.Agent{"claude": fakeAgent{}})}
 	for _, u := range []*string{&e.alice, &e.bob, &e.carol} {
 		login := map[*string]string{&e.alice: "alice", &e.bob: "bob", &e.carol: "carol"}[u]
 		if *u, err = us.UpsertFromToken(ctx, "tok-"+login); err != nil {
