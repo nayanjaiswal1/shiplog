@@ -31,3 +31,14 @@ export async function removePersonLimits(userId: string): Promise<ActionResult> 
   if (res.ok) refresh();
   return res;
 }
+
+/** Lets install runners take this workspace's tasks, or stops it; claimed tasks stay where they are. */
+export async function setInstallRunners(enabled: boolean): Promise<ActionResult> {
+  if (typeof enabled !== "boolean") return { error: "Choose on or off." };
+  const res = await apiWrite<undefined>("PUT", "/api/task-limits/install-runners", { enabled });
+  if (res.ok) {
+    refresh();
+    revalidatePath("/settings/runners");
+  }
+  return res;
+}

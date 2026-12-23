@@ -22,7 +22,15 @@ export function TaskDetails({ task }: { task: TaskDetail }) {
       <div className="grid gap-6 p-4 md:grid-cols-2">
         <div className="flex min-w-0 flex-col gap-3">
           <h3 className="text-sm font-medium">Settings</h3>
-          <SettingRows settings={task.settings} sources={task.sources} />
+          <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5 text-sm">
+            <dt className="text-muted-foreground">Template</dt>
+            <dd className="min-w-0 truncate">
+              {task.template ? task.template.name : <span className="text-muted-foreground">None</span>}
+            </dd>
+            <dt className="text-muted-foreground">Runner</dt>
+            <dd className="min-w-0 truncate">{task.runner ? task.runner.name : <span className="text-muted-foreground">Not picked up yet</span>}</dd>
+          </dl>
+          <SettingRows settings={task.settings} sources={task.sources} names={{ template: task.template }} />
           <p className="text-sm text-muted-foreground tabular-nums">
             Files use {formatMiB(task.disk_used_mib)} of its {formatMiB(volume)} code volume; it may use up to {formatMiB(task.settings.memory_mib)} of memory.
           </p>

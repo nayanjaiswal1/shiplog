@@ -9,6 +9,7 @@ import { RelativeTime } from "@/components/relative-time";
 import type { Page, PersonLimits, TaskLimits, TaskLimitsView, TaskUsage, WorkspaceDetail } from "@/lib/types";
 import { formatMiB } from "../../tasks/labels";
 import { removePersonLimits } from "./actions";
+import { InstallRunnersSwitch } from "./install-runners-switch";
 import { PersonLimitsDialog, WorkspaceLimitsForm } from "./limits-form";
 
 export const metadata: Metadata = { title: "Task limits" };
@@ -74,7 +75,24 @@ export default async function TaskLimitsPage({ searchParams }: { searchParams: P
           </div>
         </section>
 
-        <aside aria-labelledby="my-limits" className="card-base h-fit">
+        <section aria-labelledby="shared-runners" className="card-base min-w-0 lg:col-span-2 lg:row-start-2">
+          <div className="card-header">
+            <h2 id="shared-runners">Use the install&rsquo;s shared runners</h2>
+          </div>
+          <div className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between">
+            <p className="text-sm text-muted-foreground">
+              Runners an install admin shares with every workspace may take this workspace&rsquo;s tasks. Turning it off leaves tasks they already run
+              where they are.
+            </p>
+            {view.can_edit ? (
+              <InstallRunnersSwitch enabled={view.install_runners !== false} />
+            ) : (
+              <p className="shrink-0 text-sm font-medium">{view.install_runners !== false ? "On" : "Off"}</p>
+            )}
+          </div>
+        </section>
+
+        <aside aria-labelledby="my-limits" className="card-base h-fit lg:row-start-1">
           <div className="card-header">
             <h2 id="my-limits">Yours</h2>
           </div>
