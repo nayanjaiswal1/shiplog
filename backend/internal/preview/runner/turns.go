@@ -39,6 +39,10 @@ const (
 )
 
 // errReserved fails a config that names a service like the agent.
+// agentReadySecs bounds the agent container's start; the image is large,
+// so a first pull takes minutes. A var for tests.
+var agentReadySecs = 300
+
 var errReserved = errors.New("the service name " + agentService + " is reserved")
 
 // reserved checks that the config does not use the agent's name.
@@ -108,7 +112,7 @@ func (r *Runner) agentService(t task) (runtime.Service, error) {
 		return runtime.Service{}, fmt.Errorf("this runner cannot run the coding agent %q", t.Agent.Provider)
 	}
 	return runtime.Service{
-		Name: agentService, Image: r.opt.AgentImage, Run: "exec sleep infinity", Port: 0, PersistentHome: true,
+		Name: agentService, Image: r.opt.AgentImage, Run: "exec sleep infinity", Port: 0, PersistentHome: true, ReadySecs: agentReadySecs,
 		MemoryMiB: r.opt.AgentMemoryMiB, Env: map[string]string{ag.Upstream().BaseURLEnv: r.opt.GatewayBase},
 	}, nil
 }
@@ -318,7 +322,8 @@ func (r *Runner) runTurn(ctx, tctx context.Context, t task, ts *taskState, a *ag
 			}
 		}
 	}
-	rep := &reporter{r: r, ctx: ctx, task: t.ID, msg: m.ID, ts: ts}
+	// A re-run after a restart numbers on from the stored events.
+	rep := &reporter{r: r, ctx: ctx, task: t.ID, msg: m.ID, ts: ts, stderr: tail{ts: ts}, next: max(m.Events, 0)}
 	ag := r.opt.Agents[t.Agent.Provider]
 	if ag == nil {
 		end(rep, runnerapi.MessageFailed, runnerapi.ReasonAgent, fmt.Sprintf("This runner cannot run the coding agent %q.", t.Agent.Provider))
@@ -506,8 +511,9 @@ func (r *Runner) kill(t task) {
 }
 
 // readLines splits out into lines of at most maxLine bytes and hands each
-// line's events to add; a longer line becomes one cut raw event. It reads
-// to the end, so the writer never blocks.
+// line's events to add; a longer line becomes one raw event of its first
+// maxLine bytes, which add redacts before it cuts. It reads to the end, so
+// the writer never blocks.
 func readLines(out io.Reader, parse func([]byte) []coding.Event, add func([]coding.Event)) {
 	br := bufio.NewReaderSize(out, 64<<10)
 	var line []byte
@@ -527,7 +533,7 @@ func readLines(out io.Reader, parse func([]byte) []coding.Event, add func([]codi
 		}
 		switch {
 		case long:
-			add([]coding.Event{{Kind: coding.KindRaw, Text: coding.Cut(string(line), coding.MaxField)}})
+			add([]coding.Event{{Kind: coding.KindRaw, Text: string(line)}})
 		case len(strings.TrimSpace(string(line))) > 0:
 			add(parse(line))
 		}
@@ -539,26 +545,40 @@ func readLines(out io.Reader, parse func([]byte) []coding.Event, add func([]codi
 	}
 }
 
-// tail keeps the last stderrKeep bytes written to it.
+// tail keeps the last stderrKeep bytes written to it, redacted. It keeps
+// the length of the longest secret more, so a secret cut at the start is
+// dropped whole instead of showing its end.
 type tail struct {
-	mu  sync.Mutex
-	buf []byte
+	ts      *taskState
+	mu      sync.Mutex
+	buf     []byte
+	trimmed bool // bytes before buf were dropped
 }
 
 func (t *tail) Write(p []byte) (int, error) {
+	keep := stderrKeep + t.ts.longest()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.buf = append(t.buf, p...)
-	if len(t.buf) > stderrKeep {
-		t.buf = t.buf[len(t.buf)-stderrKeep:]
+	if len(t.buf) > keep {
+		t.buf, t.trimmed = t.buf[len(t.buf)-keep:], true
 	}
 	return len(p), nil
 }
 
 func (t *tail) String() string {
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	return strings.ToValidUTF8(string(t.buf), "")
+	b := t.buf
+	if t.trimmed {
+		// What may be the end of a secret cut at the start.
+		b = b[min(t.ts.longest(), len(b)):]
+	}
+	s := t.ts.redact(string(b))
+	t.mu.Unlock()
+	if len(s) > stderrKeep {
+		s = s[len(s)-stderrKeep:]
+	}
+	return strings.ToValidUTF8(s, "")
 }
 
 // reporter collects a turn's events and sends them in MessageReports.
@@ -640,13 +660,21 @@ func (p *reporter) flush(status, reason, detail string) error {
 		if last {
 			rep.Status, rep.Reason, rep.Detail = status, reason, detail
 		}
+		dropped := false
 		if err := p.r.opt.API.Message(p.ctx, p.task, p.msg, rep); err != nil {
-			return err
+			var se *StatusError
+			if n == 0 || !errors.As(err, &se) || !se.Permanent() {
+				return err
+			}
+			// Sending these events again cannot pass: drop them, so the
+			// later ones and the status still get through.
+			p.r.log.Warn("drop turn events the API refused", "task", p.task, "message", p.msg, "events", n, "error", err)
+			dropped = true
 		}
 		p.mu.Lock()
 		p.pending = p.pending[n:]
 		p.mu.Unlock()
-		if last {
+		if last && (!dropped || status == "") {
 			return nil
 		}
 	}

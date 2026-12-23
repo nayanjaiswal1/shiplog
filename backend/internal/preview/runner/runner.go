@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -115,7 +116,9 @@ type taskState struct {
 	dataGone bool              // the task's database and bucket are deleted
 }
 
-// hide makes reports show value as "[secret name]".
+// hide makes reports show value as "[secret name]", also where it appears
+// JSON-escaped (a tool's raw input, a re-encoded block), with and without
+// HTML escaping.
 func (ts *taskState) hide(name, value string) {
 	if value == "" {
 		return
@@ -126,6 +129,25 @@ func (ts *taskState) hide(name, value string) {
 		ts.hidden = map[string]string{}
 	}
 	ts.hidden[value] = name
+	for _, html := range []bool{true, false} {
+		var b strings.Builder
+		enc := json.NewEncoder(&b)
+		enc.SetEscapeHTML(html)
+		_ = enc.Encode(value) // a string always encodes
+		q := b.String()       // "value"\n
+		ts.hidden[q[1:len(q)-2]] = name
+	}
+}
+
+// longest is the length of the longest hidden value.
+func (ts *taskState) longest() int {
+	ts.hmu.Lock()
+	defer ts.hmu.Unlock()
+	n := 0
+	for v := range ts.hidden {
+		n = max(n, len(v))
+	}
+	return n
 }
 
 // redact replaces every known secret value of the task in s, longest first.
@@ -716,10 +738,13 @@ func (r *Runner) reconcile(ctx context.Context, t task, ts *taskState) {
 	var late []string
 	waiting := false
 	for _, s := range spec.Services {
-		if st.Ready[s.Name] || s.Name == agentService {
+		if st.Ready[s.Name] {
 			continue
 		}
-		waiting = true
+		// The agent does not hold back ready, but one that never starts
+		// (a missing image) fails the task instead of leaving its
+		// messages queued without a word.
+		waiting = waiting || s.Name != agentService
 		if time.Since(ts.startedAt) > time.Duration(s.ReadySecs)*time.Second {
 			late = append(late, fmt.Sprintf("%s: not ready after %ds", s.Name, s.ReadySecs))
 		}
@@ -1075,8 +1100,10 @@ func (r *Runner) repairData(ctx context.Context, inst string) {
 	r.mu.Unlock()
 }
 
-// cut keeps s within the API's 2000-character limit, on a rune boundary.
+// cut keeps s within the API's 2000-character limit, on a rune boundary,
+// without NUL, which Postgres refuses in text.
 func cut(s string) string {
+	s = strings.ReplaceAll(s, "\x00", "")
 	if utf8.RuneCountInString(s) <= maxDetail {
 		return s
 	}

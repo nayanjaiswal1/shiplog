@@ -104,8 +104,9 @@ func Run(t *testing.T, newAgent func(baseURL string) coding.Agent, rec Recording
 		}
 		for _, junk := range [][]byte{[]byte("not json"), []byte(`{"type":"something_new"}`), []byte(strings.Repeat("x", 100<<10))} {
 			got := a.Parse(junk)
-			if len(got) != 1 || got[0].Kind != coding.KindRaw || len(got[0].Text) > coding.MaxField {
-				t.Errorf("unknown line must be one clipped raw event, got %d events", len(got))
+			// Whole: the runner redacts secrets before it cuts.
+			if len(got) != 1 || got[0].Kind != coding.KindRaw || got[0].Text != string(junk) {
+				t.Errorf("unknown line must be one whole raw event, got %d events", len(got))
 			}
 		}
 	})

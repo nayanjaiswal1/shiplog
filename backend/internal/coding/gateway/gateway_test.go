@@ -18,14 +18,23 @@ import (
 const realKey = "sk-ant-real-0123456789abcdef"
 
 type reports struct {
-	mu    sync.Mutex
-	items map[string][]runnerapi.UsageItem
-	fail  bool
+	mu        sync.Mutex
+	items     map[string][]runnerapi.UsageItem
+	fail      bool
+	permanent bool // fail with an error the API will not change its mind on
 }
+
+type refused struct{}
+
+func (refused) Error() string   { return "api answered 404" }
+func (refused) Permanent() bool { return true }
 
 func (r *reports) report(_ context.Context, task string, rep runnerapi.UsageReport) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.permanent {
+		return fmt.Errorf("report: %w", refused{})
+	}
 	if r.fail {
 		return fmt.Errorf("api down")
 	}
@@ -159,6 +168,19 @@ func TestFailedReportIsRetried(t *testing.T) {
 	g.Flush(context.Background(), "")
 	if items := rep.all("task1"); len(items) != 1 || items[0].Requests != 2 || items[0].OutputTokens != 40 {
 		t.Fatalf("usage %+v", items)
+	}
+}
+
+func TestRefusedReportIsDropped(t *testing.T) {
+	g, rep, _, base, pass := setup(t, runnerapi.AgentLimits{})
+	call(t, base, pass, "/v1/messages", msg)
+	rep.permanent = true
+	g.Flush(context.Background(), "")
+	rep.permanent = false
+	call(t, base, pass, "/v1/messages", msg)
+	g.Flush(context.Background(), "")
+	if items := rep.all("task1"); len(items) != 1 || items[0].Requests != 1 {
+		t.Fatalf("usage %+v: the refused batch was kept", items)
 	}
 }
 

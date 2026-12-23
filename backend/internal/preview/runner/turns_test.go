@@ -505,7 +505,87 @@ func TestReadLinesCutsLongLine(t *testing.T) {
 	readLines(strings.NewReader("a\n"+long+"\nb"), func(l []byte) []coding.Event {
 		return []coding.Event{{Kind: coding.KindMessage, Text: strings.TrimSpace(string(l))}}
 	}, func(e []coding.Event) { got = append(got, e...) })
-	if len(got) != 3 || got[0].Text != "a" || got[1].Kind != coding.KindRaw || len(got[1].Text) > coding.MaxField || got[2].Text != "b" {
+	if len(got) != 3 || got[0].Text != "a" || got[1].Kind != coding.KindRaw || len(got[1].Text) != maxLine || got[2].Text != "b" {
 		t.Fatalf("%d events", len(got))
+	}
+}
+
+// A secret is redacted before any cut: across the field limit, in a tool's
+// raw JSON input with characters JSON escapes, and NUL never reaches the API.
+func TestRedactBeforeCut(t *testing.T) {
+	e := setupAgent(t)
+	const key = `sk-ant-a&b"c<d>e\f-0123456789`
+	e.api.keyValue = key
+	e.cli.do = func(_ context.Context, _ string, out io.Writer) int {
+		long := strings.Repeat("x", coding.MaxField-10) + key
+		lines(out, initLine("sess-1"),
+			map[string]any{"type": "assistant", "message": map[string]any{"content": []any{
+				map[string]any{"type": "tool_use", "id": "t1", "name": "Bash", "input": map[string]any{"command": "echo " + key}},
+				map[string]any{"type": "server_new", "text": key},
+			}}},
+			map[string]any{"type": "user", "message": map[string]any{"content": []any{
+				map[string]any{"type": "tool_result", "tool_use_id": "t1", "content": long + "\x00bin"},
+			}}},
+			resultLine("ok", false, "sess-1"))
+		return 0
+	}
+	feed(t, e.r, testCtx(t), agentTask(2, ref(1), queued(1, "go")))
+	eventually(t, "done", func() bool { return equal(e.api.statuses("1"), []string{"running", "done"}) })
+	evs := e.api.events("1")
+	if len(evs) != 5 {
+		t.Fatalf("events %+v", evs)
+	}
+	for _, ev := range evs {
+		b, _ := json.Marshal(ev.Event)
+		for _, part := range []string{"sk-ant-a", "0123456789", `\u0000`} {
+			if strings.Contains(string(b), part) {
+				t.Fatalf("%q shown in %s", part, b)
+			}
+		}
+	}
+	if !strings.Contains(evs[1].Input, "[secret agent key]") || !strings.Contains(evs[2].Text, "[secret agent key]") {
+		t.Fatalf("not redacted: %q %q", evs[1].Input, evs[2].Text)
+	}
+}
+
+// The stderr tail never starts with the end of a secret it cut.
+func TestTailDropsCutSecret(t *testing.T) {
+	const secret = "s3cr3t-value-0123456789"
+	ts := &taskState{}
+	ts.hide("s", secret)
+	tl := tail{ts: ts}
+	_, _ = tl.Write([]byte("aaa" + secret + strings.Repeat("y", stderrKeep+5) + secret + "z"))
+	out := tl.String()
+	if strings.Contains(out, secret[5:]) || !strings.HasSuffix(out, "[secret s]z") || len(out) > stderrKeep {
+		t.Fatalf("tail %q", out)
+	}
+}
+
+// A message run again after a restart numbers its events after the stored ones.
+func TestRerunContinuesIndex(t *testing.T) {
+	e := setupAgent(t)
+	e.cli.do = func(_ context.Context, _ string, out io.Writer) int {
+		lines(out, initLine("sess-1"), resultLine("ok", false, "sess-1"))
+		return 0
+	}
+	m := runnerapi.AgentMessage{ID: 1, Body: "go", Status: runnerapi.MessageRunning, Events: 41}
+	feed(t, e.r, testCtx(t), agentTask(2, ref(1), m))
+	eventually(t, "done", func() bool { s := e.api.statuses("1"); return len(s) > 0 && s[len(s)-1] == "done" })
+	if evs := e.api.events("1"); len(evs) != 2 || evs[0].Index != 41 || evs[1].Index != 42 {
+		t.Fatalf("events %+v", evs)
+	}
+}
+
+// An agent container that never starts fails the task with its reason.
+func TestAgentNeverReadyFails(t *testing.T) {
+	defer func(s int) { agentReadySecs = s }(agentReadySecs)
+	agentReadySecs = 1
+	e := setupAgent(t)
+	e.rt.notReady = map[string]bool{agentService: true}
+	e.rt.problems = nil
+	feed(t, e.r, testCtx(t), agentTask(2, ref(1), queued(1, "go")))
+	eventually(t, "failed", func() bool { s := e.api.states(); return len(s) > 0 && s[len(s)-1] == runnerapi.StateFailed })
+	if d := e.api.last().Detail; d != agentService+": not ready after 1s" || e.cli.turns() != 0 {
+		t.Fatalf("detail %q, %d turns", d, e.cli.turns())
 	}
 }

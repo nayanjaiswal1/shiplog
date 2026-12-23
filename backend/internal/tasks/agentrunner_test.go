@@ -64,6 +64,8 @@ func TestRunnerAgentKeyAndReports(t *testing.T) {
 		"negative":   {Events: []runnerapi.AgentEvent{{Index: -1, At: time.Now(), Event: coding.Event{Kind: "raw"}}}},
 		"big event":  {Events: []runnerapi.AgentEvent{{Index: 0, At: time.Now(), Event: coding.Event{Kind: "raw", Text: strings.Repeat("x", 70<<10)}}}},
 		"bad reason": {Status: "done", Reason: "limit"},
+		"nul event":  {Events: []runnerapi.AgentEvent{{Index: 0, At: time.Now(), Event: coding.Event{Kind: "tool_finished", Output: "bin\x00ary"}}}},
+		"nul detail": {Status: "running", Detail: "a\x00b"},
 		"stopped":    {Status: "stopped"},
 	} {
 		var bad errBadReport
@@ -78,6 +80,10 @@ func TestRunnerAgentKeyAndReports(t *testing.T) {
 		}
 	}
 	report(runnerapi.MessageReport{Status: "running", Session: "sess-1", Events: []runnerapi.AgentEvent{event(0, "started"), event(1, "message")}})
+	// A message still running tells a re-run where its events go on.
+	if m := e.poll(t, a, 1).Tasks[0].Agent.Messages[0]; m.Status != "running" || m.Events != 2 {
+		t.Fatalf("running message %+v", m)
+	}
 	report(runnerapi.MessageReport{Events: []runnerapi.AgentEvent{event(1, "raw"), event(2, "tool_started")}})
 	report(runnerapi.MessageReport{Status: "running"}) // repeated: ignored
 	report(runnerapi.MessageReport{Status: "done", Events: []runnerapi.AgentEvent{event(3, "turn_finished")}})
@@ -120,11 +126,22 @@ func TestRunnerAgentKeyAndReports(t *testing.T) {
 	if err := e.pool.QueryRow(e.ctx, `INSERT INTO task_messages (task_id, user_id, body) VALUES ($1, $2, 'x') RETURNING id`, other, e.alice).Scan(&otherMsg); err != nil {
 		t.Fatal(err)
 	}
+	// Items of a key or message that is not the task's (deleted since the
+	// turn) are skipped; the rest of the report is stored.
+	if err := e.s.ReportUsage(e.ctx, a, id, runnerapi.UsageReport{Items: []runnerapi.UsageItem{
+		{KeyID: carolKey.ID, MessageID: msg, Model: "m", Requests: 1},
+		{KeyID: k.ID, MessageID: otherMsg, Model: "m", Requests: 1},
+		{KeyID: "00000000-0000-0000-0000-000000000000", MessageID: msg, Model: "m", Requests: 1},
+		{KeyID: k.ID, MessageID: msg, Model: "m", Requests: 1, InputTokens: 1},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.pool.QueryRow(e.ctx, `SELECT count(*), sum(requests) FROM agent_usage WHERE task_id = $1`, id).Scan(&rows, &reqs); err != nil || rows != 2 || reqs != 7 {
+		t.Fatalf("usage rows %d requests %d %v", rows, reqs, err)
+	}
 	for name, it := range map[string]runnerapi.UsageItem{
-		"other workspace's key": {KeyID: carolKey.ID, MessageID: msg, Model: "m"},
-		"other task's message":  {KeyID: k.ID, MessageID: otherMsg, Model: "m"},
-		"negative":              {KeyID: k.ID, MessageID: msg, Model: "m", Requests: -1},
-		"bad model":             {KeyID: k.ID, MessageID: msg, Model: "a b"},
+		"negative":  {KeyID: k.ID, MessageID: msg, Model: "m", Requests: -1},
+		"bad model": {KeyID: k.ID, MessageID: msg, Model: "a b"},
 	} {
 		var bad errBadReport
 		if err := e.s.ReportUsage(e.ctx, a, id, runnerapi.UsageReport{Items: []runnerapi.UsageItem{it}}); !errors.As(err, &bad) {

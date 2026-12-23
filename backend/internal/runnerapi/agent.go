@@ -74,6 +74,10 @@ type AgentMessage struct {
 	Body   string `json:"body"`
 	Model  string `json:"model"`  // "" = AgentTask.Model
 	Status string `json:"status"` // queued | running
+	// Events is the index a re-run of a running message starts its events
+	// at: one more than the highest stored (0 when none), so a run after a
+	// runner restart does not collide with the first run's events.
+	Events int `json:"events"`
 }
 
 // AgentKeyRequest asks for the task's key. The API answers 409 unless

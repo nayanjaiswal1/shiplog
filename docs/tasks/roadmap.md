@@ -43,6 +43,24 @@ No dates: milestone 1 is there to find out how hard the rest is.
 - `cmd/shiplog-runner` wires `data.NewPostgres` and `data.NewMinIO` by their contract signatures; any later merge of the data or runner pieces must run `go build ./...` and `go vet -tags=cluster ./...` before ticking task boxes.
 - Still open from 2026-12-22: which Postgres major the shared server runs (the contract assumes 16; MindForge's dv preview uses 17); whether MindForge's `migrate` works with only `DATABASE_URL`/`PG*` set (else a `data.postgres.env` key, a contract change); public browser links to MinIO files (not in 1b); and the security trade-offs (the runner holds the shared Postgres superuser login, secret values sit as env values in task Deployment specs, the upload scan does not open nested archives or encoded forms).
 
+### Status of milestone 2, Claude in the task (2026-12-23)
+
+**Built** (branch `feat/tasks-m2`, [task list](../../openspec/changes/m2/tasks.md), [contract](../../openspec/changes/m2/contracts.md)): agent keys (add with a check, edit, pause, replace, delete, limits, usage), messages, Stop and the live chat over SSE, prompt in Start preview, the runner's turns (pass on stdin, `--resume`, timeout, redaction), the model gateway (pass per turn, real key only in the runner's memory, model and rate limits, usage), the code volume shared by services and the agent, port 0 services, the agent Dockerfile and manifests. Review fixes: secrets are redacted before any cut and in their JSON-escaped forms; NUL never reaches Postgres; usage of a deleted key no longer blocks a task's other usage; a turn run again after a runner restart keeps its earlier events; an agent container that never starts fails the task with its reason.
+
+**Checked here:** `gofmt`, `go vet` (also `-tags=cluster`), `go build`, all Go tests including the Postgres DB tests, `go mod tidy`, and the frontend typecheck, lint and tests.
+
+**Unverified:** nothing has run on a cluster or against the real Claude API. The cluster tests (3.4), the dashboard at 375 px and in both themes (4.4) and the real-cluster checks (section 5) wait for CI or the owner.
+
+**Open decisions (owner):**
+
+- Real cluster checks (tasks.md §5) need the owner with a cluster and a real Claude API key: an edit shows in the preview without a restart, `--resume` keeps memory, no key is readable inside the agent container, Stop and Pause cut in-flight requests.
+- Pin the exact `@anthropic-ai/claude-code` version in `deploy/agent/Dockerfile`, and record that version's real stream-json output into `coding/claude/testdata`; the current recording is hand-made.
+- Agent image registry and owner (`ghcr.io/nayanjaiswal1/shiplog-agent`) and publishing it through CI; nothing is pushed or published here.
+- A storage class that binds ReadWriteOnce volumes is required (k3s local-path works); the owner confirms `SHIPLOG_STORAGE_CLASS` for their clusters.
+- Product choices to confirm: code is downloaded once per task, so a later `CODE_URL` change does not download again; usage limits are counted per runner, not shared across runners; the task's creator stands in for the message sender when the poll answer checks key usability; the gateway pass is not bound to a source pod; an agent not ready in 300 s fails the whole task.
+- Frontend checks: `node_modules` were missing earlier; they are now installed here and typecheck, lint and tests pass.
+- The merge of `feat/tasks-m1b` into `feat/tasks-m2` had conflicts in `kubernetes.go`, `kube.go` and `go.sum`, resolved as the union of both sides; build, vet, `vet -tags=cluster` and the tasks DB tests pass. Nothing was pushed.
+
 ## Order
 
 **The dashboard comes first.** From milestone 1 on, everything is started and seen in the dashboard. Each milestone adds to the same screens, so there is always something real to use.

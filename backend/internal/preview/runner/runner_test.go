@@ -200,6 +200,7 @@ type fakeRuntime struct {
 	last     map[string]runtime.Spec // by namespace
 	jobs     map[string]runtime.JobStatus
 	ready    bool
+	notReady map[string]bool // services never ready, whatever ready says
 	problems []string
 	exists   map[string]bool
 	deletes  []string
@@ -228,7 +229,7 @@ func (f *fakeRuntime) Status(_ context.Context, ns string) (runtime.Status, erro
 	f.statuses++
 	st := runtime.Status{Exists: f.exists[ns], Ready: map[string]bool{"web": f.ready}, Problems: f.problems, Jobs: map[string]runtime.JobStatus{}}
 	for _, s := range f.last[ns].Services {
-		st.Ready[s.Name] = f.ready
+		st.Ready[s.Name] = f.ready && !f.notReady[s.Name]
 	}
 	for _, j := range f.last[ns].Jobs {
 		st.Jobs[j.Name] = f.jobs[j.Name]

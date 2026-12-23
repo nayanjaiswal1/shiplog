@@ -23,22 +23,23 @@ Built against [contracts.md](contracts.md). A box is ticked only after its check
 - [x] 2.5 Redaction of pass and key in events
 - [x] 2.6 Agent Dockerfile, CI image build, runner manifests and README
 - [x] 2.7 Unit tests of contracts §6
+- [x] 2.8 Review fixes with regression tests: secrets redacted before any cut and in their JSON-escaped forms; NUL stripped by the runner and refused by the API (DB test); usage of a deleted key skipped by the API and refused reports dropped by the gateway; a re-run numbers its events after the stored ones; an agent container not ready in 300 s fails the task
 
 ## 3. Runtime
 - [x] 3.1 Code PVC, lock script, persistent home, quota
 - [x] 3.2 Port 0 services; gateway egress rule
 - [x] 3.3 RBAC and admission policy for PVCs and exec
-- [ ] 3.4 Cluster tests (CI; needs cluster)
+- [ ] 3.4 Cluster tests (CI; needs cluster; `go vet -tags=cluster` passes)
 
 ## 4. Dashboard
 - [x] 4.1 Settings → Coding agents: keys, add, edit, replace, pause, delete, usage
 - [x] 4.2 Task chat with live events, prompt box, Stop, needs-you banner
 - [x] 4.3 Prompt in Start preview
-- [ ] 4.4 375 px, light and dark, loading, empty and error states
+- [ ] 4.4 375 px, light and dark, loading, empty and error states (needs a browser check; typecheck, lint and unit tests pass)
 
 ## 5. On a real cluster (owner; needs cluster and a key)
-- [ ] 5.1 Edit visible in the preview without a restart
-- [ ] 5.2 A follow-up message remembers the first
-- [ ] 5.3 No key or token readable inside the agent container (env, files, process list)
-- [ ] 5.4 Stop and Pause cut a running request at once
-- [ ] 5.5 Record the pinned CLI's real output into `coding/claude/testdata`; decide whether one process per message is fast enough
+- [ ] 5.1 Edit visible in the preview without a restart (needs cluster)
+- [ ] 5.2 A follow-up message remembers the first (needs cluster)
+- [ ] 5.3 No key or token readable inside the agent container (env, files, process list) (needs cluster)
+- [ ] 5.4 Stop and Pause cut a running request at once (needs cluster)
+- [ ] 5.5 Record the pinned CLI's real output into `coding/claude/testdata`; decide whether one process per message is fast enough (needs cluster)

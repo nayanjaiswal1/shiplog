@@ -26,7 +26,8 @@ type Agent interface {
 	// Command is what to run in the agent container for one message.
 	Command(t Turn) (Exec, error)
 	// Parse turns one line of the CLI's output into common events. A line it
-	// does not know becomes one KindRaw event; it never fails.
+	// does not know becomes one KindRaw event; it never fails. Fields are
+	// not cut or redacted: the caller redacts, then calls Clip.
 	Parse(line []byte) []Event
 }
 
@@ -124,9 +125,10 @@ func (e Event) Clip() Event {
 }
 
 // Cut returns s cut to at most n bytes on a character boundary, ending in
-// a mark when anything was removed. Invalid UTF-8 is replaced.
+// a mark when anything was removed. Invalid UTF-8 is replaced and NUL
+// removed, as Postgres refuses it in text and jsonb.
 func Cut(s string, n int) string {
-	s = strings.ToValidUTF8(s, "\uFFFD")
+	s = strings.ReplaceAll(strings.ToValidUTF8(s, "\uFFFD"), "\x00", "")
 	if len(s) <= n {
 		return s
 	}

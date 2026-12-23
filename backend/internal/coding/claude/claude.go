@@ -149,15 +149,16 @@ type usage struct {
 // editTools write the file named in their input's file_path or notebook_path.
 var editTools = map[string]bool{"Edit": true, "MultiEdit": true, "Write": true, "NotebookEdit": true}
 
-// Parse implements coding.Agent.
+// Parse implements coding.Agent. Fields are not cut: the caller redacts
+// secrets first, then clips, so no part of a secret survives a cut.
 func (a *Agent) Parse(raw []byte) []coding.Event {
 	var l line
 	if err := json.Unmarshal(raw, &l); err != nil || l.Type == "" {
-		return clip(coding.Event{Kind: coding.KindRaw, Text: string(raw)})
+		return []coding.Event{{Kind: coding.KindRaw, Text: string(raw)}}
 	}
 	switch {
 	case l.Type == "system" && l.Subtype == "init":
-		return clip(coding.Event{Kind: coding.KindStarted, Session: l.SessionID, Model: l.Model})
+		return []coding.Event{{Kind: coding.KindStarted, Session: l.SessionID, Model: l.Model}}
 	case l.Type == "assistant" && l.Message != nil:
 		return assistant(raw, l.Message.Content)
 	case l.Type == "user" && l.Message != nil:
@@ -171,15 +172,15 @@ func (a *Agent) Parse(raw []byte) []coding.Event {
 			e.Usage = &coding.Usage{InputTokens: l.Usage.InputTokens, OutputTokens: l.Usage.OutputTokens,
 				CacheReadTokens: l.Usage.CacheReadTokens, CacheWriteTokens: l.Usage.CacheWriteTokens, CostUSD: l.CostUSD}
 		}
-		return clip(e)
+		return []coding.Event{e}
 	}
-	return clip(coding.Event{Kind: coding.KindRaw, Text: string(raw)})
+	return []coding.Event{{Kind: coding.KindRaw, Text: string(raw)}}
 }
 
 func assistant(raw []byte, content json.RawMessage) []coding.Event {
 	var blocks []block
 	if err := json.Unmarshal(content, &blocks); err != nil {
-		return clip(coding.Event{Kind: coding.KindRaw, Text: string(raw)})
+		return []coding.Event{{Kind: coding.KindRaw, Text: string(raw)}}
 	}
 	var out []coding.Event
 	for _, b := range blocks {
@@ -211,7 +212,7 @@ func assistant(raw []byte, content json.RawMessage) []coding.Event {
 			}
 		}
 	}
-	return clip(out...)
+	return out
 }
 
 func toolResults(content json.RawMessage) []coding.Event {
@@ -225,7 +226,7 @@ func toolResults(content json.RawMessage) []coding.Event {
 			out = append(out, coding.Event{Kind: coding.KindToolFinished, ToolID: b.ToolUseID, Output: resultText(b.Content), Failed: b.IsError})
 		}
 	}
-	return clip(out...)
+	return out
 }
 
 // resultText is a tool result's content: a string, or the text of its blocks.
@@ -255,11 +256,4 @@ func relPath(p string) string {
 		return rest
 	}
 	return p
-}
-
-func clip(es ...coding.Event) []coding.Event {
-	for i := range es {
-		es[i] = es[i].Clip()
-	}
-	return es
 }

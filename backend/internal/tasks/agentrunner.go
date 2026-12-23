@@ -61,7 +61,10 @@ func (s *Service) fillAgents(ctx context.Context, runnerID string, list []runner
 		return nil
 	}
 	rows, err = s.pool.Query(ctx,
-		`SELECT task_id::text, id, body, model, status FROM (
+		`SELECT task_id::text, id, body, model, status,
+		        CASE WHEN status = 'running' THEN
+		          (SELECT coalesce(max(e.idx) + 1, 0) FROM task_agent_events e WHERE e.message_id = x.id) ELSE 0 END
+		 FROM (
 		   SELECT m.*, row_number() OVER (PARTITION BY m.task_id ORDER BY m.id) AS n
 		   FROM task_messages m JOIN tasks t ON t.id = m.task_id
 		   WHERE m.task_id = ANY($1::uuid[]) AND m.status IN ('queued', 'running') AND t.desired = 'running') x
@@ -70,7 +73,7 @@ func (s *Service) fillAgents(ctx context.Context, runnerID string, list []runner
 		return fmt.Errorf("tasks: runner messages: %w", err)
 	}
 	var m runnerapi.AgentMessage
-	if _, err := pgx.ForEachRow(rows, []any{&id, &m.ID, &m.Body, &m.Model, &m.Status}, func() error {
+	if _, err := pgx.ForEachRow(rows, []any{&id, &m.ID, &m.Body, &m.Model, &m.Status, &m.Events}, func() error {
 		agents[id].Messages = append(agents[id].Messages, m)
 		return nil
 	}); err != nil {
@@ -156,6 +159,9 @@ func validateMessageReport(rep *runnerapi.MessageReport, now time.Time) ([]strin
 		if e.Index < 0 {
 			return nil, badReport("event index must not be negative")
 		}
+		if hasNUL(e.Event) {
+			return nil, badReport("event %d holds a NUL character", e.Index)
+		}
 		if d := e.At.Sub(now); d > eventClock || d < -eventClock {
 			return nil, badReport("event time is more than 24 hours from the server's")
 		}
@@ -168,8 +174,22 @@ func validateMessageReport(rep *runnerapi.MessageReport, now time.Time) ([]strin
 		}
 		bodies[i] = string(b)
 	}
+	if strings.ContainsRune(rep.Detail, 0) {
+		return nil, badReport("detail holds a NUL character")
+	}
 	rep.Detail = cutBytes(strings.ToValidUTF8(rep.Detail, "?"), maxDetail)
 	return bodies, nil
+}
+
+// hasNUL reports a NUL in any text of e; Postgres refuses it in jsonb, so
+// the report is refused with a 400 the runner drops, not a 500 it retries.
+func hasNUL(e coding.Event) bool {
+	for _, f := range []string{e.Text, e.Tool, e.ToolID, e.Input, e.Output, e.Path, e.Session, e.Model} {
+		if strings.ContainsRune(f, 0) {
+			return true
+		}
+	}
+	return false
 }
 
 // ReportMessage stores a turn's events and moves its message on
@@ -282,33 +302,20 @@ func (s *Service) ReportUsage(ctx context.Context, c caller, taskID string, rep 
 		keys[i], msgs[i], models[i] = strings.ToLower(it.KeyID), it.MessageID, it.Model
 		reqs[i], in[i], out[i] = it.Requests, it.InputTokens, it.OutputTokens
 	}
-	var badKeys, badMsgs int
-	if err := s.pool.QueryRow(ctx,
-		`SELECT
-		   (SELECT count(*) FROM unnest($1::uuid[]) AS x(id) WHERE NOT EXISTS (
-		      SELECT 1 FROM agent_keys k WHERE k.id = x.id AND k.workspace_id = $3)),
-		   (SELECT count(*) FROM unnest($2::bigint[]) AS x(id) WHERE NOT EXISTS (
-		      SELECT 1 FROM task_messages m WHERE m.id = x.id AND m.task_id = $4))`,
-		keys, msgs, c.WorkspaceID, taskID).Scan(&badKeys, &badMsgs); err != nil {
-		return fmt.Errorf("tasks: check usage: %w", err)
-	}
-	if badKeys > 0 {
-		return badReport("key_id must be a key of the task's workspace")
-	}
-	if badMsgs > 0 {
-		return badReport("message_id must be a message of this task")
-	}
+	// Items whose key or message is gone (deleted since the turn) are
+	// skipped: refusing the batch would block the task's other usage.
 	if _, err := s.pool.Exec(ctx,
 		`INSERT INTO agent_usage (key_id, task_id, user_id, model, day, requests, input_tokens, output_tokens)
 		 SELECT x.k, $1, m.user_id, x.mo, (now() AT TIME ZONE 'UTC')::date, sum(x.r), sum(x.i), sum(x.o)
 		 FROM unnest($2::uuid[], $3::bigint[], $4::text[], $5::bigint[], $6::bigint[], $7::bigint[]) AS x(k, msg, mo, r, i, o)
-		 JOIN task_messages m ON m.id = x.msg
+		 JOIN task_messages m ON m.id = x.msg AND m.task_id = $1
+		 JOIN agent_keys k ON k.id = x.k AND k.workspace_id = $8
 		 GROUP BY x.k, m.user_id, x.mo
 		 ON CONFLICT (key_id, task_id, user_id, model, day) DO UPDATE SET
 		   requests = agent_usage.requests + EXCLUDED.requests,
 		   input_tokens = agent_usage.input_tokens + EXCLUDED.input_tokens,
 		   output_tokens = agent_usage.output_tokens + EXCLUDED.output_tokens`,
-		taskID, keys, msgs, models, reqs, in, out); err != nil {
+		taskID, keys, msgs, models, reqs, in, out, c.WorkspaceID); err != nil {
 		return fmt.Errorf("tasks: save usage: %w", err)
 	}
 	return nil

@@ -147,6 +147,12 @@ type StatusError struct {
 
 func (e *StatusError) Error() string { return fmt.Sprintf("api answered %d: %s", e.Code, e.Msg) }
 
+// Permanent reports a refusal that sending the same request again cannot
+// change: a 4xx other than 408 and 429.
+func (e *StatusError) Permanent() bool {
+	return e.Code >= 400 && e.Code < 500 && e.Code != http.StatusRequestTimeout && e.Code != http.StatusTooManyRequests
+}
+
 // apiMessage reads the "error" field of the API's JSON envelope, or the
 // start of the body when it is not JSON.
 func apiMessage(r io.Reader) string {

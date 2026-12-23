@@ -11,6 +11,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -226,7 +227,8 @@ func (g *Gateway) Run(ctx context.Context) {
 func (g *Gateway) Flush(ctx context.Context, taskID string) { g.flush(ctx, taskID) }
 
 // flush reports the counted usage of one task, or of all with "". A failed
-// report keeps its counts for the next one.
+// report keeps its counts for the next one, unless its error has a
+// Permanent method that reports true.
 func (g *Gateway) flush(ctx context.Context, only string) {
 	g.mu.Lock()
 	byTask := map[string][]runnerapi.UsageItem{}
@@ -242,6 +244,14 @@ func (g *Gateway) flush(ctx context.Context, only string) {
 		for len(items) > 0 {
 			n := min(len(items), runnerapi.MaxUsageItems)
 			if err := g.report(ctx, task, runnerapi.UsageReport{Items: items[:n]}); err != nil {
+				var p interface{ Permanent() bool }
+				if errors.As(err, &p) && p.Permanent() {
+					// The API refuses this batch for good (the task is gone):
+					// drop it, so it does not block the rest.
+					g.log.Warn("gateway: drop usage the API refused", "task", task, "items", n, "error", err)
+					items = items[n:]
+					continue
+				}
 				g.log.Warn("gateway: report usage", "task", task, "error", err)
 				g.mu.Lock()
 				for _, it := range items {
