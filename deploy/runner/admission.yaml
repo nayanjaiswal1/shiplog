@@ -29,7 +29,7 @@ spec:
       - apiGroups: ["*"]
         apiVersions: ["*"]
         operations: [CREATE, UPDATE, DELETE, CONNECT]
-        resources: ["*", "*/*"]
+        resources: ["*/*"]
         scope: "*"
   matchConditions:
     - name: runner
@@ -64,8 +64,8 @@ spec:
         request.resource.group != 'rbac.authorization.k8s.io' || request.resource.resource != 'rolebindings' || object == null ||
         (object.roleRef.kind == 'ClusterRole' && object.roleRef.name == 'shiplog-runner-task' &&
         has(object.subjects) && size(object.subjects) == 1 && object.subjects[0].kind == 'ServiceAccount' &&
-        object.subjects[0].name == 'shiplog-runner' && has(object.subjects[0].__namespace__) &&
-        object.subjects[0].__namespace__ == 'shiplog-runner')
+        object.subjects[0].name == 'shiplog-runner' && has(object.subjects[0].namespace) &&
+        object.subjects[0].namespace == 'shiplog-runner')
       message: shiplog-runner RoleBindings may only bind ClusterRole shiplog-runner-task to the runner's ServiceAccount
 ---
 apiVersion: admissionregistration.k8s.io/v1

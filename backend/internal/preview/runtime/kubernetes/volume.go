@@ -81,8 +81,16 @@ func codeClaim(ns string, labels map[string]string, lim runtime.Limits, class st
 // ensureClaim creates the code volume once. A PVC's class and size are
 // fixed once bound, so a later Spec with other limits keeps the first one
 // (the quota still bounds it); the runner may create but not patch PVCs.
+// It looks first: with the quota's one claim in use, a second create is
+// refused as over quota before the API server reports that it exists.
 func (r *Runtime) ensureClaim(ctx context.Context, ns string, labels map[string]string, lim runtime.Limits) error {
-	_, err := r.c.CoreV1().PersistentVolumeClaims(ns).Create(ctx, codeClaim(ns, labels, lim, r.set.StorageClass), metav1.CreateOptions{FieldManager: fieldManager})
+	claims := r.c.CoreV1().PersistentVolumeClaims(ns)
+	if _, err := claims.Get(ctx, claimName, metav1.GetOptions{}); err == nil {
+		return nil
+	} else if !apierrors.IsNotFound(err) {
+		return fmt.Errorf("read code volume: %w", err)
+	}
+	_, err := claims.Create(ctx, codeClaim(ns, labels, lim, r.set.StorageClass), metav1.CreateOptions{FieldManager: fieldManager})
 	if err != nil && !apierrors.IsAlreadyExists(err) {
 		return fmt.Errorf("create code volume: %w", err)
 	}

@@ -30,16 +30,16 @@ allowed() { # retried for a few seconds: a new RoleBinding authorizes a moment a
   echo "ok: allowed: $what"
 }
 service() { # name, extra spec lines
-  printf 'apiVersion: v1\nkind: Service\nmetadata: { name: %s, namespace: %s }\nspec:\n  ports: [{ port: 80 }]\n%s\n' "$1" "$ns" "$2" | kubectl $as apply -f -
+  printf 'apiVersion: v1\nkind: Service\nmetadata: { name: %s, namespace: %s }\nspec:\n  ports: [{ port: 80 }]\n%s\n' "$1" "$ns" "$2" | kubectl $as apply --server-side --force-conflicts --field-manager=shiplog-runner -f -
 }
 rolebinding() { # name, role, subject name
-  printf 'apiVersion: rbac.authorization.k8s.io/v1\nkind: RoleBinding\nmetadata: { name: %s, namespace: %s }\nroleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: %s }\nsubjects: [{ kind: ServiceAccount, name: %s, namespace: shiplog-runner }]\n' "$1" "$ns" "$2" "$3" | kubectl $as apply -f -
+  printf 'apiVersion: rbac.authorization.k8s.io/v1\nkind: RoleBinding\nmetadata: { name: %s, namespace: %s }\nroleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: %s }\nsubjects: [{ kind: ServiceAccount, name: %s, namespace: shiplog-runner }]\n' "$1" "$ns" "$2" "$3" | kubectl $as apply --server-side --force-conflicts --field-manager=shiplog-runner -f -
 }
 claim() { # namespace, name: a 1 MiB PersistentVolumeClaim, created as the runner
   printf 'apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata: { name: %s, namespace: %s }\nspec:\n  accessModes: [ReadWriteOnce]\n  resources: { requests: { storage: 1Mi } }\n' "$2" "$1" | kubectl $as create -f -
 }
 apply_namespace() { # name, labels (flow mapping), applied as the runner
-  printf 'apiVersion: v1\nkind: Namespace\nmetadata: { name: %s, labels: %s }\n' "$1" "$2" | kubectl $as apply -f -
+  printf 'apiVersion: v1\nkind: Namespace\nmetadata: { name: %s, labels: %s }\n' "$1" "$2" | kubectl $as apply --server-side --force-conflicts --field-manager=shiplog-runner -f -
 }
 
 kubectl delete namespace shiplog-policy-victim "$ns" --ignore-not-found --wait=true >/dev/null
