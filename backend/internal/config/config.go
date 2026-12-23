@@ -11,6 +11,7 @@ import (
 
 	"github.com/nayanjaiswal1/kit/envconf"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/plan"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/setup"
 )
 
 // Config is the server configuration.
@@ -73,6 +74,9 @@ type Config struct {
 	// PRCheckInterval (milestone 5) is how often open PRs are listed for PR
 	// previews, for installs without webhooks; 0 turns the check off.
 	PRCheckInterval time.Duration
+	// SetupToken (milestone 7) opens the first-run setup page while GitHub
+	// is not configured: the page creates the GitHub App with it.
+	SetupToken string
 }
 
 // Load reads and validates the environment, reporting every problem at once.
@@ -124,6 +128,7 @@ func Load() (*Config, error) {
 		TaskMaxQueued:   r.Int("SHIPLOG_TASK_MAX_QUEUED", 20),
 		InstallAdmins:   installAdmins(&r, r.String("SHIPLOG_INSTALL_ADMINS", "")),
 		PRCheckInterval: prCheckInterval(&r, r.String("SHIPLOG_PR_CHECK_INTERVAL", "1m")),
+		SetupToken:      r.String("SHIPLOG_SETUP_TOKEN", ""),
 	}
 	c.validateTasks(&r)
 	switch c.AgentProvider {
@@ -178,8 +183,13 @@ func Load() (*Config, error) {
 			r.Fail("SHIPLOG_TRUSTED_PROXIES: %q is not a CIDR (e.g. 10.0.0.0/8)", cidr)
 		}
 	}
-	if c.GitHubClientID == "" && !c.Dev {
-		r.Fail("SHIPLOG_GITHUB_CLIENT_ID/SECRET are required unless SHIPLOG_DEV=1 (local dev login via gh)")
+	if c.SetupToken != "" && len(c.SetupToken) < setup.MinTokenLen {
+		r.Fail("SHIPLOG_SETUP_TOKEN must be at least %d characters", setup.MinTokenLen)
+	}
+	// With a setup token the GitHub App can come from the setup page
+	// (install_github_app) instead of the environment.
+	if c.GitHubClientID == "" && !c.Dev && c.SetupToken == "" {
+		r.Fail("SHIPLOG_GITHUB_CLIENT_ID/SECRET are required unless SHIPLOG_SETUP_TOKEN is set (first-run setup page) or SHIPLOG_DEV=1 (local dev login via gh)")
 	}
 	return c, r.Err()
 }

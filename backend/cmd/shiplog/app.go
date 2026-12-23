@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -43,6 +44,7 @@ import (
 	"github.com/nayanjaiswal1/shiplog/backend/internal/ratelimit"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/releasenotes"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/report"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/setup"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/store/migrations"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/tasks"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/users"
@@ -69,6 +71,10 @@ type app struct {
 	mcpAuth  *mcpauth.Service
 	agent    *agent.Handler
 	tasks    *tasks.Service
+	setup    *setup.Handler
+	// restart is signalled when the GitHub App was stored while in setup
+	// mode: run shuts the server down and builds the app again.
+	restart  chan struct{}
 	stop     context.CancelFunc // ends background work
 	bg       sync.WaitGroup
 	draining atomic.Bool // SIGTERM received: /readyz fails so traffic moves away
@@ -109,6 +115,12 @@ func newApp(ctx context.Context) (*app, error) {
 	if err != nil {
 		pool.Close()
 		return nil, fmt.Errorf("sessions: %w", err)
+	}
+	setupStore := setup.NewStore(pool, vault)
+	source, stored, err := resolveGitHub(ctx, cfg, setupStore)
+	if err != nil {
+		pool.Close()
+		return nil, err
 	}
 	us := users.New(pool, vault, cfg.GitHubAPIURL)
 	var ghApp *github.App
@@ -153,6 +165,19 @@ func newApp(ctx context.Context) (*app, error) {
 			},
 		},
 	}
+	a.restart = make(chan struct{}, 1)
+	a.setup = &setup.Handler{
+		Store: setupStore, Source: source, App: stored, SetupMode: source == setup.SourceMissing && !cfg.DevLoginEnabled(),
+		Token: cfg.SetupToken, PublicURL: cfg.PublicURL, Webhooks: webhooksReachable(cfg.PublicURL), SecureCookies: cfg.SecureCookies(),
+		GitHubWebURL: cfg.GitHubWebURL(), GitHubAPIURL: cfg.GitHubAPIURL, AppEnabled: cfg.AppEnabled(), AppSlug: cfg.GitHubAppSlug,
+		TaskMemoryMiB: cfg.TaskInstance.MemoryMiB, Workspaces: ws, Tasks: taskService,
+		Restart: func() {
+			select {
+			case a.restart <- struct{}{}:
+			default:
+			}
+		},
+	}
 	if cfg.AppEnabled() {
 		a.wsAPI.App = workspaces.AppInfo{WebURL: cfg.GitHubWebURL(), Slug: cfg.GitHubAppSlug}
 		a.webhook = &ghsync.Webhook{Pool: pool, Secret: cfg.GitHubAppWebhookSecret, WS: ws}
@@ -174,6 +199,38 @@ func newApp(ctx context.Context) (*app, error) {
 		})
 	}
 	return a, nil
+}
+
+// resolveGitHub decides once, after migrations, where GitHub's settings
+// come from (contracts m7 §3.1): the SHIPLOG_GITHUB_* environment, else the
+// App the setup page stored, which fills cfg before anything reads it, else
+// none (setup mode). The person who made a stored App on their own account
+// becomes an install admin (§3.4).
+func resolveGitHub(ctx context.Context, cfg *config.Config, store *setup.Store) (string, *setup.StoredApp, error) {
+	if cfg.GitHubClientID != "" {
+		return setup.SourceEnv, nil, nil
+	}
+	app, err := store.Load(ctx)
+	if err != nil {
+		return "", nil, err
+	}
+	if app == nil {
+		return setup.SourceMissing, nil, nil
+	}
+	cfg.GitHubClientID, cfg.GitHubClientSecret = app.ClientID, app.ClientSecret
+	cfg.GitHubAppID, cfg.GitHubAppSlug = app.AppID, app.Slug
+	cfg.GitHubAppPrivateKey, cfg.GitHubAppWebhookSecret = app.PrivateKey, app.WebhookSecret
+	if app.OwnerType == "User" && !slices.Contains(cfg.InstallAdmins, app.OwnerID) {
+		cfg.InstallAdmins = append(cfg.InstallAdmins, app.OwnerID)
+	}
+	return setup.SourceStored, app, nil
+}
+
+// webhooksReachable: GitHub can deliver webhooks only to an https URL that
+// is not loopback; otherwise the setup page makes the App without one.
+func webhooksReachable(publicURL string) bool {
+	u, err := url.Parse(publicURL)
+	return err == nil && u.Scheme == "https" && !config.IsLoopbackAddr(u.Hostname())
 }
 
 // serverProvider is the AI provider configured for the whole server, nil
@@ -244,7 +301,8 @@ func newAgent(cfg *config.Config, pool *pgxpool.Pool, us *users.Service) *agent.
 }
 
 // start runs the agent's idle reaper and, if enabled, its replay worker,
-// the sync job workers and the reconcile loop.
+// the sync job workers and the reconcile loop; in setup mode also the watch
+// for the stored GitHub App.
 func (a *app) start(ctx context.Context) {
 	ctx, a.stop = context.WithCancel(ctx)
 	go a.agent.M.Reap(ctx)
@@ -258,6 +316,9 @@ func (a *app) start(ctx context.Context) {
 	if a.cfg.PRCheckInterval > 0 {
 		a.bg.Go(func() { a.tasks.CheckPRs(ctx, a.cfg.PRCheckInterval) })
 	}
+	if a.setup.SetupMode {
+		a.bg.Go(func() { a.watchSetup(ctx) })
+	}
 }
 
 // close stops background work; running sync jobs go back to the queue.
@@ -270,6 +331,9 @@ func (a *app) close() {
 	a.qa.Shutdown()
 	a.pool.Close()
 }
+
+// setupLimit caps setup token guesses per client IP (contracts m7 §3.2).
+var setupLimit = ratelimit.New(10, time.Minute)
 
 // Per client IP limits on the unauthenticated endpoints. Remote MCP clients
 // (claude.ai, ChatGPT) register and refresh for all their users from a few
@@ -371,6 +435,11 @@ func (a *app) routes() http.Handler {
 		r.Handle("/mcp", a.mcpAuth.Challenge(a.mcp))
 
 		r.Route("/api", func(r chi.Router) {
+			// First-run setup: public; the manifest needs the setup token and
+			// the callback the state cookie.
+			r.Get("/setup", a.setup.HandleStatus)
+			r.With(setupLimit.Middleware).Post("/setup/github/manifest", a.setup.HandleManifest)
+			r.Get("/setup/github/callback", a.setup.HandleCallback)
 			r.Route("/auth", func(r chi.Router) {
 				r.Get("/methods", users.HandleMethods(a.cfg.OAuthEnabled(), a.cfg.DevLoginEnabled()))
 				signIn := r.With(signInLimit.Middleware)
@@ -390,6 +459,7 @@ func (a *app) routes() http.Handler {
 			r.Group(func(r chi.Router) {
 				r.Use(a.sessions.RequireAuth, a.sessions.RequireCSRF, a.ws.Middleware)
 				r.Get("/me", a.users.HandleMe)
+				r.Get("/setup/checks", a.setup.HandleChecks)
 				a.wsAPI.Routes(r)
 				r.Route("/projects", func(r chi.Router) {
 					a.projects.Routes(r)

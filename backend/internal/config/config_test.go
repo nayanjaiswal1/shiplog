@@ -2,6 +2,7 @@ package config
 
 import (
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -118,6 +119,29 @@ func TestPRCheckInterval(t *testing.T) {
 		prCheckInterval(&r, bad)
 		if r.Err() == nil {
 			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+func TestSetupToken(t *testing.T) {
+	for k, v := range map[string]string{
+		"SHIPLOG_DATABASE_URL": "postgres://x", "SHIPLOG_JWT_SECRET": "j", "SHIPLOG_COOKIE_SECRET": "c",
+		"SHIPLOG_ENCRYPTION_KEY": "e", "SHIPLOG_ADDR": "127.0.0.1:8080", "SHIPLOG_DEV": "",
+		"SHIPLOG_GITHUB_CLIENT_ID": "", "SHIPLOG_GITHUB_CLIENT_SECRET": "",
+	} {
+		t.Setenv(k, v)
+	}
+	for token, ok := range map[string]bool{
+		"":                      false, // no GitHub, no dev login, no setup page
+		strings.Repeat("t", 31): false,
+		strings.Repeat("t", 32): true, // CLIENT_ID no longer required
+	} {
+		t.Setenv("SHIPLOG_SETUP_TOKEN", token)
+		cfg, err := Load()
+		if (err == nil) != ok {
+			t.Errorf("token of %d: %v, want ok=%v", len(token), err, ok)
+		} else if ok && cfg.SetupToken != token {
+			t.Errorf("SetupToken %q", cfg.SetupToken)
 		}
 	}
 }
