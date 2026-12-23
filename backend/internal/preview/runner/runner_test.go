@@ -97,6 +97,7 @@ type fakeAPI struct {
 	tasks   []runnerapi.Task
 	codeErr bool          // the code endpoint answers 500
 	gate    chan struct{} // when set, a code download waits for it
+	agent                 // milestone 2 endpoints
 }
 
 func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -166,6 +167,10 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "application/gzip")
 		_, _ = w.Write(f.code)
+	case strings.Replace(runnerapi.PathAgentKey, "{id}", r.PathValue("id"), 1),
+		strings.Replace(strings.Replace(runnerapi.PathMessage, "{id}", r.PathValue("id"), 1), "{message}", r.PathValue("message"), 1),
+		strings.Replace(runnerapi.PathUsage, "{id}", r.PathValue("id"), 1):
+		f.serveAgent(w, r)
 	default:
 		http.NotFound(w, r)
 	}
@@ -202,6 +207,7 @@ type fakeRuntime struct {
 	found    []runtime.Found
 	statuses int
 	isoErrs  []error // CheckIsolation answers these in turn, then nil
+	exec     func(ctx context.Context, ns, svc string, e runtime.Exec) (int, error)
 }
 
 func (f *fakeRuntime) Ensure(_ context.Context, s runtime.Spec) error {
@@ -247,10 +253,15 @@ func (f *fakeRuntime) Address(ns, svc string, port int) string {
 	return svc + "." + ns + ".svc:" + strconv.Itoa(port)
 }
 
-// Exec is not used by the preview tests; the agent tests (milestone 2) give
-// the fake their own recorded output.
-func (f *fakeRuntime) Exec(context.Context, string, string, runtime.Exec) (int, error) {
-	return -1, errors.New("fake runtime: no exec")
+// Exec runs the scripted exec of the agent tests (milestone 2).
+func (f *fakeRuntime) Exec(ctx context.Context, ns, svc string, e runtime.Exec) (int, error) {
+	f.mu.Lock()
+	run := f.exec
+	f.mu.Unlock()
+	if run == nil {
+		return -1, errors.New("fake runtime: no exec")
+	}
+	return run(ctx, ns, svc, e)
 }
 
 func (f *fakeRuntime) CheckIsolation(context.Context) error {
@@ -270,6 +281,7 @@ func setup(t *testing.T, code []byte) (*Runner, *fakeAPI, *fakeRuntime) {
 	mux := http.NewServeMux()
 	mux.Handle("/api/runner/poll", api)
 	mux.Handle("/api/runner/tasks/{id}/{what}", api)
+	mux.Handle("/api/runner/tasks/{id}/messages/{message}", api)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	rt := &fakeRuntime{exists: map[string]bool{}, goneAt: 1, jobs: map[string]runtime.JobStatus{}}

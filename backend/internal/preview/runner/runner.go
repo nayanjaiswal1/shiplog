@@ -22,6 +22,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/nayanjaiswal1/kit/httputil"
 
+	"github.com/nayanjaiswal1/shiplog/backend/internal/coding"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/coding/gateway"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/config"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/data"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/proxy"
@@ -74,6 +76,15 @@ type Options struct {
 	Postgres data.Postgres
 	MinIO    data.MinIO
 	Log      *slog.Logger
+	// Coding agent (milestone 2). Agents are the CLIs by provider name;
+	// Gateway swaps a turn's pass for the key; GatewayBase is how agent
+	// containers reach it, "http://<service>.<runner namespace>.svc:<port>".
+	Agents         map[string]coding.Agent
+	Gateway        *gateway.Gateway
+	GatewayBase    string
+	AgentImage     string
+	AgentMemoryMiB int
+	TurnTimeout    time.Duration // 0 = DefaultTurnTimeout
 }
 
 // task is a validated poll entry.
@@ -99,6 +110,7 @@ type taskState struct {
 	services []runtime.Service // what a Job runs beside: the services the task runs
 	jobs     []runtime.Job     // the Jobs in the task's Spec now
 	jobGen   map[string]int64  // generation that added each Job in jobs
+	hmu      sync.Mutex        // guards hidden: turns redact beside the worker
 	hidden   map[string]string // secret value → name, replaced in every report
 	dataGone bool              // the task's database and bucket are deleted
 }
@@ -108,6 +120,8 @@ func (ts *taskState) hide(name, value string) {
 	if value == "" {
 		return
 	}
+	ts.hmu.Lock()
+	defer ts.hmu.Unlock()
 	if ts.hidden == nil {
 		ts.hidden = map[string]string{}
 	}
@@ -116,6 +130,8 @@ func (ts *taskState) hide(name, value string) {
 
 // redact replaces every known secret value of the task in s, longest first.
 func (ts *taskState) redact(s string) string {
+	ts.hmu.Lock()
+	defer ts.hmu.Unlock()
 	if len(ts.hidden) == 0 {
 		return s
 	}
@@ -141,6 +157,7 @@ type Runner struct {
 
 	// Test hooks; production uses the constants above and config.Parse.
 	startRecheck, deleteRecheck, retryAfter, isolationRetry time.Duration
+	turnTimeout, reportEvery                                time.Duration
 	parse                                                   func([]byte) (*config.Config, error)
 
 	mu        sync.Mutex
@@ -164,6 +181,8 @@ type Runner struct {
 	locks       map[string]string  // build lock → task id holding it
 	uploads     map[string]*upload // task id → its running prepare's upload
 	prepared    map[string]string  // task id → its prepared archive
+	agents      map[string]*agentState
+	gwKeys      map[string]bool // key ids given to the gateway
 }
 
 // New prepares a runner; Run starts it.
@@ -175,13 +194,18 @@ func New(opt Options) (*Runner, error) {
 	if opt.Log == nil {
 		opt.Log = slog.Default()
 	}
+	if opt.TurnTimeout == 0 {
+		opt.TurnTimeout = DefaultTurnTimeout
+	}
 	return &Runner{
 		opt: opt, log: opt.Log, cache: c, sem: make(chan struct{}, concurrency),
 		startRecheck: startRecheck, deleteRecheck: deleteRecheck, retryAfter: retryAfter, isolationRetry: isolationRetry,
+		turnTimeout: opt.TurnTimeout, reportEvery: reportEvery,
 		parse:  config.Parse,
 		latest: map[string]task{}, states: map[string]*taskState{},
 		running: map[string]bool{}, dirty: map[string]bool{},
 		locks: map[string]string{}, uploads: map[string]*upload{}, prepared: map[string]string{},
+		agents: map[string]*agentState{}, gwKeys: map[string]bool{},
 	}, nil
 }
 
@@ -446,6 +470,7 @@ func (r *Runner) handle(ctx context.Context, resp runnerapi.PollResponse) {
 	}
 	r.latest = next
 	r.mu.Unlock()
+	r.syncTurns(ctx)
 	r.kickAll(ctx)
 }
 
@@ -614,6 +639,9 @@ func (r *Runner) reconcile(ctx context.Context, t task, ts *taskState) {
 
 	// 2. Parse.
 	cfg, err := r.parse(ts.body)
+	if err == nil {
+		err = reserved(cfg)
+	}
 	if err != nil {
 		r.fail(ctx, t, ts, err.Error())
 		return
@@ -678,10 +706,17 @@ func (r *Runner) reconcile(ctx context.Context, t task, ts *taskState) {
 		return
 	}
 	ts.failures = 0
+	if t.Agent != nil {
+		// The agent does not hold back ready; turns wait for it.
+		r.setAgent(ctx, t.ID, st.Ready[agentService], r.agentNote(t, spec.Services))
+		if !st.Ready[agentService] {
+			r.after(ctx, r.startRecheck, t.ID, ts)
+		}
+	}
 	var late []string
 	waiting := false
 	for _, s := range spec.Services {
-		if st.Ready[s.Name] {
+		if st.Ready[s.Name] || s.Name == agentService {
 			continue
 		}
 		waiting = true
@@ -701,11 +736,16 @@ func (r *Runner) reconcile(ctx context.Context, t task, ts *taskState) {
 
 func (r *Runner) reconcileDelete(ctx context.Context, rt runtime.Runtime, t task, ts *taskState, inst, ns string) {
 	r.dropRoute(ts)
+	r.agentDown(t.ID)
 	if ts.state != runnerapi.StateDeleting {
 		if !r.setState(ctx, t, ts, runnerapi.StateDeleting, "", "Removing the preview", nil) {
 			r.after(ctx, r.retryAfter, t.ID, ts)
 			return
 		}
+	}
+	if r.turnBusy(t.ID) {
+		r.after(ctx, r.deleteRecheck, t.ID, ts) // the turn is stopped before the namespace goes
+		return
 	}
 	gone, err := rt.Delete(ctx, ns)
 	if err != nil {
@@ -755,6 +795,7 @@ func (r *Runner) dropRoute(ts *taskState) {
 // fail reports failed; the task is not retried until its generation changes.
 func (r *Runner) fail(ctx context.Context, t task, ts *taskState, detail string) {
 	r.dropRoute(ts)
+	r.agentDown(t.ID)
 	ts.failures = 0
 	r.mu.Lock()
 	for k, o := range r.locks {
@@ -840,9 +881,20 @@ func (r *Runner) setState(ctx context.Context, t task, ts *taskState, state, det
 
 // spec builds the runtime spec and returns the public service.
 func (r *Runner) spec(t task, cfg *config.Config, inst, ns string, vals config.Values) (runtime.Spec, config.Service, error) {
-	svcs, public, err := r.services(cfg, r.image(cfg), vals)
+	agentMiB := 0
+	if t.Agent != nil {
+		agentMiB = r.opt.AgentMemoryMiB
+	}
+	svcs, public, err := r.services(cfg, r.image(cfg), vals, agentMiB)
 	if err != nil {
 		return runtime.Spec{}, config.Service{}, err
+	}
+	if t.Agent != nil {
+		a, err := r.agentService(t)
+		if err != nil {
+			return runtime.Spec{}, config.Service{}, err
+		}
+		svcs = append(svcs, a)
 	}
 	s := r.baseSpec(t, cfg, inst, ns)
 	s.Services = svcs
@@ -867,14 +919,15 @@ func (r *Runner) baseSpec(t task, cfg *config.Config, inst, ns string) runtime.S
 }
 
 // services are the config's services with their final env, plus the
-// task's Redis, and the public one. Their memory must fit the task's.
-func (r *Runner) services(cfg *config.Config, image string, vals config.Values) ([]runtime.Service, config.Service, error) {
+// task's Redis, and the public one. Their memory, with extraMiB (the
+// agent's), must fit the task's.
+func (r *Runner) services(cfg *config.Config, image string, vals config.Values, extraMiB int) ([]runtime.Service, config.Service, error) {
 	env, err := cfg.Env(vals)
 	if err != nil {
 		return nil, config.Service{}, err
 	}
 	var public config.Service
-	total := 0
+	total := extraMiB
 	svcs := make([]runtime.Service, 0, len(cfg.Services)+1)
 	for _, s := range cfg.Services {
 		if s.Public {

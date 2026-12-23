@@ -41,8 +41,8 @@ kubectl -n shiplog-runner create configmap shiplog-runner-instance \
 
 Optional settings go into the `shiplog-runner` ConfigMap too: `SHIPLOG_MAX_TASKS` (default 5),
 `SHIPLOG_TASK_MEMORY_MIB` (default 4096), `SHIPLOG_TASK_CPU_MILLI` (default 4000),
-`SHIPLOG_CODE_CACHE_MIB` (default 6144, at least 3048), `SHIPLOG_DEFAULT_IMAGE` and
-`SHIPLOG_DATA_NAMESPACE` (both below). After a change, run
+`SHIPLOG_CODE_CACHE_MIB` (default 6144, at least 3048), `SHIPLOG_DEFAULT_IMAGE`,
+`SHIPLOG_DATA_NAMESPACE` and the coding agent settings (all below). After a change, run
 `kubectl -n shiplog-runner rollout restart deploy/shiplog-runner`.
 
 `SHIPLOG_PREVIEW_URL` must put `{host}` as the first label of the host name and nowhere else
@@ -98,6 +98,33 @@ to drop that rule when you run no data servers.
 The runner never deletes databases, buckets or logins of previews shiplog does not list; it
 shows them under `unknown_data` on `/readyz`.
 
+### Coding agents
+
+A task with a prompt gets one more container, `shiplog-agent`, beside its services: the image
+`SHIPLOG_AGENT_IMAGE` (default `ghcr.io/nayanjaiswal1/shiplog-agent:main`, built from
+`deploy/agent/Dockerfile`: the toolchain plus a pinned Claude Code CLI). It shares the task's
+code volume with the services, so dev servers reload on its edits, and keeps its home there,
+so the CLI's sessions survive restarts. For each message the runner runs one `claude -p` in it.
+
+The model key never enters the container. The runner fetches the key from shiplog when a turn
+starts, keeps it in memory only, and gives the CLI its **model gateway** address and a pass
+valid for that one turn. The gateway (`SHIPLOG_GATEWAY_ADDR`, default `:8083`, reached by task
+pods only) swaps the pass for the key, forwards only the provider's message endpoints, applies
+the key's limits (models, requests per minute, tokens per task and per day) and reports the
+tokens used every 10 seconds. Stopping a task or pausing its key revokes the pass, which cuts
+requests in flight at once, then ends the CLI.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `SHIPLOG_GATEWAY_ADDR` | `:8083` | the gateway's listener; keep the port in `runner.yaml` (container, Service, NetworkPolicy) in step |
+| `SHIPLOG_AGENT_IMAGE` | `ghcr.io/nayanjaiswal1/shiplog-agent:main` | the agent container's image; pin a `sha-<commit>` tag for repeatable runs |
+| `SHIPLOG_AGENT_MEMORY_MIB` | 1536 | the agent container's memory, counted in `SHIPLOG_TASK_MEMORY_MIB` |
+| `SHIPLOG_TURN_TIMEOUT` | `60m` | the longest one message may run, at most `4h`; the message then fails |
+| `SHIPLOG_STORAGE_CLASS` | cluster default | storage class of each task's code volume |
+
+The CLI's telemetry, error reports and auto-update are turned off, so its only model traffic
+goes through the gateway.
+
 ## 3. Install
 
 ```sh
@@ -107,8 +134,8 @@ kubectl apply -k deploy/runner
 This applies the namespace, the ServiceAccount with its roles (cluster-wide only namespaces;
 everything else through a RoleBinding the runner creates in each preview namespace), the
 admission policy, the
-runner Deployment, its Service (8080 previews, 8081 code downloads for task pods) and a
-NetworkPolicy. To pin a release instead of `main`, set the tag in a kustomize overlay:
+runner Deployment, its Service (8080 previews, 8081 code downloads and 8083 the model gateway,
+both for task pods only) and a NetworkPolicy. To pin a release instead of `main`, set the tag in a kustomize overlay:
 
 ```yaml
 # kustomization.yaml in your own folder

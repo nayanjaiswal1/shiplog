@@ -40,6 +40,8 @@ func newKube(s settings) (func(instance string) (runtime.Runtime, error), error)
 			RESTConfig:      cfg,
 			ToolImage:       s.defaultImage,
 			DataNamespace:   s.dataNamespace,
+			GatewayPort:     s.gatewayPort,
+			StorageClass:    s.storageClass,
 		})
 	}, nil
 }
