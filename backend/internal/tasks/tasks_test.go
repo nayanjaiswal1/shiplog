@@ -234,7 +234,7 @@ func TestVisibility(t *testing.T) {
 	if _, err := e.s.Get(e.ctx, carol, e.carol, id); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("carol get: %v", err)
 	}
-	if err := e.s.Delete(e.ctx, carol, e.carol, id); !errors.Is(err, ErrNotFound) {
+	if err := e.s.Delete(e.ctx, carol, e.carol, id, false); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("carol delete: %v", err)
 	}
 
@@ -247,7 +247,7 @@ func TestVisibility(t *testing.T) {
 	if err != nil || d.CanDelete || d.CanApprove {
 		t.Fatalf("bob detail: %+v %v", d, err)
 	}
-	if err := e.s.Delete(e.ctx, e.member, e.bob, id); !errors.Is(err, ErrForbidden) {
+	if err := e.s.Delete(e.ctx, e.member, e.bob, id, false); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("member deletes another's task: %v", err)
 	}
 
@@ -422,7 +422,7 @@ func TestRunnerReports(t *testing.T) {
 	}
 
 	// Delete: the runner gets desired=deleted, then may close it; later reports are ignored.
-	if err := e.s.Delete(e.ctx, e.owner, e.alice, id); err != nil {
+	if err := e.s.Delete(e.ctx, e.owner, e.alice, id, false); err != nil {
 		t.Fatal(err)
 	}
 	if got := e.poll(t, a, 1); len(got.Tasks) != 1 || got.Tasks[0].Desired != "deleted" || got.Tasks[0].State != "ready" {
@@ -472,14 +472,14 @@ func TestDeleteUnclaimedClosesAtOnce(t *testing.T) {
 	e := setup(t)
 	e.runner(t, e.owner, "a")
 	id := e.create(t, e.owner, e.alice, "")
-	if err := e.s.Delete(e.ctx, e.owner, e.alice, id); err != nil {
+	if err := e.s.Delete(e.ctx, e.owner, e.alice, id, false); err != nil {
 		t.Fatal(err)
 	}
 	d, err := e.s.Get(e.ctx, e.owner, e.alice, id)
 	if err != nil || d.State != "closed" || d.Desired != "deleted" {
 		t.Fatalf("after delete: %+v %v", d.Summary, err)
 	}
-	if err := e.s.Delete(e.ctx, e.owner, e.alice, id); err != nil {
+	if err := e.s.Delete(e.ctx, e.owner, e.alice, id, false); err != nil {
 		t.Fatalf("second delete: %v", err)
 	}
 }
@@ -511,7 +511,7 @@ func TestPollWaitsForChange(t *testing.T) {
 	}
 	go func() {
 		time.Sleep(80 * time.Millisecond)
-		if err := e.s.Delete(e.ctx, e.owner, e.alice, id); err != nil {
+		if err := e.s.Delete(e.ctx, e.owner, e.alice, id, false); err != nil {
 			t.Error(err)
 		}
 	}()
@@ -544,7 +544,7 @@ func TestPollWakesForOlderTask(t *testing.T) {
 	since := generation(t, e, newer)
 	go func() {
 		time.Sleep(80 * time.Millisecond)
-		if err := e.s.Delete(e.ctx, e.owner, e.alice, older); err != nil {
+		if err := e.s.Delete(e.ctx, e.owner, e.alice, older, false); err != nil {
 			t.Error(err)
 		}
 	}()
@@ -616,7 +616,7 @@ func TestDeleteRunner(t *testing.T) {
 	if err != nil || len(page.Items) != 1 || page.Items[0].OpenTasks != 1 || !page.Items[0].Online || page.Items[0].MaxTasks != 1 {
 		t.Fatalf("runners: %+v %v", page, err)
 	}
-	if err := e.s.Delete(e.ctx, e.owner, e.alice, id); err != nil {
+	if err := e.s.Delete(e.ctx, e.owner, e.alice, id, false); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.s.Report(e.ctx, a, id, runnerapi.StateReport{State: "closed"}); err != nil {

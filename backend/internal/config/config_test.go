@@ -3,6 +3,7 @@ package config
 import (
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/nayanjaiswal1/kit/envconf"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/plan"
@@ -97,6 +98,22 @@ func TestInstallAdmins(t *testing.T) {
 	for _, bad := range []string{"alice", "0", "-3", "1.5", "99999999999999999999"} {
 		var r envconf.Reader
 		installAdmins(&r, bad)
+		if r.Err() == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+func TestPRCheckInterval(t *testing.T) {
+	for v, want := range map[string]time.Duration{"1m": time.Minute, "0": 0, " 30s ": 30 * time.Second, "2h": 2 * time.Hour} {
+		var r envconf.Reader
+		if got := prCheckInterval(&r, v); got != want || r.Err() != nil {
+			t.Errorf("%q: %v, %v", v, got, r.Err())
+		}
+	}
+	for _, bad := range []string{"29s", "-1m", "soon", "0s1"} {
+		var r envconf.Reader
+		prCheckInterval(&r, bad)
 		if r.Err() == nil {
 			t.Errorf("%q accepted", bad)
 		}

@@ -124,6 +124,12 @@ func (s *Service) GitHub(ctx context.Context, workspaceID, userID string) (*gith
 	return s.users.GitHub(ctx, userID)
 }
 
+// Installation returns the usable App installation id of a workspace (not
+// suspended), 0 when it has none. The git provider factory uses it.
+func (s *Service) Installation(ctx context.Context, workspaceID string) (int64, error) {
+	return s.installation(ctx, workspaceID)
+}
+
 // installation returns the usable installation id of a workspace, 0 if none.
 func (s *Service) installation(ctx context.Context, workspaceID string) (int64, error) {
 	var inst *int64

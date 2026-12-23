@@ -35,6 +35,7 @@ import (
 	"github.com/nayanjaiswal1/shiplog/backend/internal/config"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/ghsync"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/github"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/gitprovider/ghprovider"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/jobs"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/mcpauth"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/mcptools"
@@ -132,7 +133,9 @@ func newApp(ctx context.Context) (*app, error) {
 	notes.Register(queue)
 	mcpAuth := mcpauth.New(pool, cfg.PublicURL)
 	taskService := tasks.New(pool, vault, ws, store, map[string]coding.Agent{claude.Name: claude.New("")},
-		tasks.Options{Instance: cfg.TaskInstance, MaxQueued: cfg.TaskMaxQueued, InstallAdmins: cfg.InstallAdmins})
+		tasks.Options{Instance: cfg.TaskInstance, MaxQueued: cfg.TaskMaxQueued, InstallAdmins: cfg.InstallAdmins,
+			Git: ghprovider.NewFactory(ghApp, ws.Installation, cfg.GitHubWebURL()), PublicURL: cfg.PublicURL})
+	taskService.Register(queue)
 	a := &app{
 		cfg: cfg, pool: pool, sessions: sessions, users: us, ws: ws, syncer: syncer, queue: queue, qa: tester, mcpAuth: mcpAuth,
 		projects: &api.Handler{Projects: store, Workspaces: ws, Sync: syncer, Reports: reports, Users: us, QA: tester, Notes: notes},
@@ -253,6 +256,9 @@ func (a *app) start(ctx context.Context) {
 		a.bg.Go(func() { a.queue.Run(ctx) })
 	}
 	a.bg.Go(func() { a.syncer.Maintain(ctx, a.cfg.ReconcileEvery) })
+	if a.cfg.PRCheckInterval > 0 {
+		a.bg.Go(func() { a.tasks.CheckPRs(ctx, a.cfg.PRCheckInterval) })
+	}
 }
 
 // close stops background work; running sync jobs go back to the queue.

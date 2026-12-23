@@ -212,7 +212,7 @@ func TestEventStream(t *testing.T) {
 			t.Error(err)
 		}
 		time.Sleep(60 * time.Millisecond)
-		if err := e.s.Delete(e.ctx, e.owner, e.alice, id); err != nil {
+		if err := e.s.Delete(e.ctx, e.owner, e.alice, id, false); err != nil {
 			t.Error(err)
 		}
 		if err := e.s.Report(e.ctx, a, id, runnerapi.StateReport{State: "closed"}); err != nil {

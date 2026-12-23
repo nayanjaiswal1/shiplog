@@ -23,6 +23,7 @@ import (
 	"github.com/nayanjaiswal1/kit/secrets"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/coding"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/github"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/gitprovider"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/plan"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/projects"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/runnerapi"
@@ -81,6 +82,12 @@ type Options struct {
 	// InstallAdmins are the numeric GitHub account ids that may create,
 	// edit and delete install runners (contracts m4 §5.1).
 	InstallAdmins []int64
+	// Git is the git host of pushes, pull requests and PR previews
+	// (milestone 5); nil acts as gitprovider.ErrNoApp for every workspace.
+	Git gitprovider.Factory
+	// PublicURL is the dashboard's origin (SHIPLOG_PUBLIC_URL), for links in
+	// PR bodies and comments.
+	PublicURL string
 }
 
 // Service reads and writes tasks and runners.
@@ -140,6 +147,11 @@ type Summary struct {
 	// (Detail.Agent, milestone 2) takes the "agent" key instead.
 	AgentName string `json:"agent"`
 	MemoryMiB int    `json:"memory_mib"`
+	// Milestone 5: the task's pull request; PRState is "", open, closed or
+	// merged.
+	PRNumber *int   `json:"pr_number"`
+	PRURL    string `json:"pr_url"`
+	PRState  string `json:"pr_state"`
 }
 
 // RunnerRef is the runner a task is assigned to.
@@ -187,6 +199,24 @@ type Detail struct {
 	// Template is the template the task was made from (milestone 4); nil
 	// when none.
 	Template *TemplateRef `json:"template"`
+
+	// Milestone 5 (contracts m5 §6).
+	Branch           string       `json:"branch"`
+	PullRequest      *PullRequest `json:"pull_request"`
+	Push             *Push        `json:"push"` // the latest push request
+	Unpushed         bool         `json:"unpushed"`
+	CanPush          bool         `json:"can_push"`
+	CanApproveCommit bool         `json:"can_approve_commit"`
+}
+
+// PullRequest is Detail.pull_request.
+type PullRequest struct {
+	Number      int    `json:"number"`
+	URL         string `json:"url"`
+	State       string `json:"state"`
+	Fork        bool   `json:"fork"`
+	HeadSHA     string `json:"head_sha"`
+	ApprovedSHA string `json:"approved_sha"`
 }
 
 // TaskResource is one cleanup-ledger row of a task.
@@ -220,7 +250,8 @@ const visibleTask = `t.workspace_id = $1 AND (
 	OR (p.id IS NOT NULL AND ` + projects.Visible + `))`
 
 const summaryCols = `t.id::text, t.number, t.title, p.slug, p.name, t.repo, t.ref, t.commit_sha,
-	t.desired, t.state, t.detail, u.login, t.created_at, t.updated_at, t.kind, t.type, t.agent, t.memory_mib`
+	t.desired, t.state, t.detail, u.login, t.created_at, t.updated_at, t.kind, t.type, t.agent, t.memory_mib,
+	t.pr_number, t.pr_url, t.pr_state`
 
 const summaryFrom = `FROM tasks t
 	LEFT JOIN projects p ON p.id = t.project_id
@@ -230,7 +261,8 @@ func scanSummary(row pgx.Row, extra ...any) (Summary, error) {
 	var s Summary
 	var slug, name, login *string
 	dest := append([]any{&s.ID, &s.Number, &s.Title, &slug, &name, &s.Repo, &s.Ref, &s.Commit,
-		&s.Desired, &s.State, &s.Detail, &login, &s.CreatedAt, &s.UpdatedAt, &s.Kind, &s.Type, &s.AgentName, &s.MemoryMiB}, extra...)
+		&s.Desired, &s.State, &s.Detail, &login, &s.CreatedAt, &s.UpdatedAt, &s.Kind, &s.Type, &s.AgentName, &s.MemoryMiB,
+		&s.PRNumber, &s.PRURL, &s.PRState}, extra...)
 	if err := row.Scan(dest...); err != nil {
 		return s, err
 	}
@@ -306,11 +338,14 @@ func (s *Service) Get(ctx context.Context, cur workspaces.Current, userID, id st
 	var backendNumber *int64
 	var templateID *string
 	var templateName string
+	var prFork bool
+	var prHead, prApproved string
 	row := s.pool.QueryRow(ctx,
 		`SELECT `+summaryCols+`, t.created_by::text, r.id::text, r.name, r.last_seen_at > now() - $5::interval, r.preview_url,
 		        t.preview_host, t.config_sha256, c.body, c.approved_at IS NOT NULL,
 		        t.settings, t.sources, t.choices, t.disk_used_mib, b.id::text, b.number, b.state,
-		        (SELECT count(*) FROM tasks ut WHERE `+backendUsers("t.id")+`), t.template_id::text, t.template_name
+		        (SELECT count(*) FROM tasks ut WHERE `+backendUsers("t.id")+`), t.template_id::text, t.template_name,
+		        t.branch, t.pr_fork, t.pr_head_sha, t.pr_approved_sha, `+unpushed+`
 		 `+summaryFrom+`
 		 LEFT JOIN runners r ON r.id = t.runner_id
 		 LEFT JOIN preview_configs c ON c.project_id = t.project_id AND c.sha256 = t.config_sha256
@@ -319,7 +354,8 @@ func (s *Service) Get(ctx context.Context, cur workspaces.Current, userID, id st
 		cur.ID, userID, cur.CanManage(), id, onlineWindow.String())
 	sum, err := scanSummary(row, &createdBy, &runnerID, &runnerName, &runnerOnline, &previewTmpl,
 		&previewHost, &cfgSHA, &cfgBody, &cfgApproved,
-		&d.Settings, &d.Sources, &d.Choices, &d.DiskUsedMiB, &backendID, &backendNumber, &backendState, &d.UITasks, &templateID, &templateName)
+		&d.Settings, &d.Sources, &d.Choices, &d.DiskUsedMiB, &backendID, &backendNumber, &backendState, &d.UITasks, &templateID, &templateName,
+		&d.Branch, &prFork, &prHead, &prApproved, &d.Unpushed)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return d, ErrNotFound
 	}
@@ -350,7 +386,7 @@ func (s *Service) Get(ctx context.Context, cur workspaces.Current, userID, id st
 		d.Runner = &RunnerRef{ID: *runnerID, Name: *runnerName, Online: runnerOnline != nil && *runnerOnline}
 		// A shared backend has no public link (contract §5.2): the runner
 		// registers no route for it.
-		if sum.State == runnerapi.StateReady && sum.Kind == runnerapi.KindTask && *previewTmpl != "" {
+		if sum.State == runnerapi.StateReady && sum.Kind != runnerapi.KindBackend && *previewTmpl != "" {
 			d.PreviewURL = previewURL(*previewTmpl, previewHost)
 		}
 	}
@@ -360,6 +396,16 @@ func (s *Service) Get(ctx context.Context, cur workspaces.Current, userID, id st
 	d.CanDelete = cur.CanManage() || (createdBy != nil && *createdBy == userID)
 	d.CanApprove = cur.CanManage() && d.Config != nil && !d.Config.Approved && sum.Project != nil
 	d.CanMessage = canMessage(cur, userID, sum.Kind, createdBy)
+	if sum.PRNumber != nil {
+		d.PullRequest = &PullRequest{Number: *sum.PRNumber, URL: sum.PRURL, State: sum.PRState, Fork: prFork,
+			HeadSHA: prHead, ApprovedSHA: prApproved}
+	}
+	d.CanPush = sum.AgentName != "" && d.CanMessage && sum.Desired == runnerapi.DesiredRunning && sum.State != runnerapi.StateClosed
+	d.CanApproveCommit = cur.CanManage() && sum.Kind == runnerapi.KindPR && prFork && prHead != "" && prHead != prApproved &&
+		sum.Desired == runnerapi.DesiredRunning
+	if d.Push, err = latestPush(ctx, s.pool, id); err != nil {
+		return d, err
+	}
 	if d.Agent, err = s.taskAgent(ctx, id); err != nil {
 		return d, err
 	}
@@ -647,6 +693,7 @@ type newTask struct {
 	settings                                  runnerapi.Settings
 	sources                                   plan.Sources
 	templateName                              string
+	pr                                        *gitprovider.PR // kind pr: the PR it previews
 }
 
 // insertTask inserts a task with the workspace's next number and a new
@@ -665,14 +712,21 @@ func (s *Service) insertTask(ctx context.Context, tx pgx.Tx, n newTask) (string,
 		return "", fmt.Errorf("tasks: next number: %w", err)
 	}
 	var id string
+	var prNumber *int
+	var pr gitprovider.PR
+	if n.pr != nil {
+		pr, prNumber = *n.pr, &n.pr.Number
+	}
 	err = tx.QueryRow(ctx,
 		`INSERT INTO tasks (workspace_id, project_id, number, title, created_by, repo, ref, commit_sha,
 		                    preview_host, preview_key_enc, idempotency_key, kind, settings, sources, backend_task_id,
-		                    template_id, template_name)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) RETURNING id::text`,
+		                    template_id, template_name, pr_number, pr_url, pr_state, pr_head_sha, pr_fork)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
+		 RETURNING id::text`,
 		n.workspaceID, n.projectID, number, n.title, n.createdBy, n.repo, n.ref, n.commit,
 		previewHost(number, n.slug), base64.StdEncoding.EncodeToString(sealed), n.idempotencyKey,
 		n.kind, n.settings, n.sources, n.backendID, n.templateID, n.templateName,
+		prNumber, pr.URL, pr.State, pr.HeadSHA, pr.Fork,
 	).Scan(&id)
 	if err != nil {
 		return "", fmt.Errorf("tasks: insert: %w", err)
@@ -733,8 +787,14 @@ func countUsers(ctx context.Context, tx pgx.Tx, backendID string) (int, error) {
 }
 
 // markDeleted sets a task desired deleted with a generation bump, closing it
-// at once when no runner claimed it. The caller holds lockGenerations.
+// at once when no runner claimed it, and fails its push request, which no
+// runner will run any more. The caller holds lockGenerations.
 func markDeleted(ctx context.Context, tx pgx.Tx, id string) error {
+	if _, err := tx.Exec(ctx,
+		`UPDATE task_pushes SET status = 'failed', reason = 'error', detail = 'The task was deleted.', updated_at = now()
+		 WHERE task_id = $1 AND status IN ('queued', 'running')`, id); err != nil {
+		return fmt.Errorf("tasks: end push of deleted task: %w", err)
+	}
 	if _, err := tx.Exec(ctx,
 		`UPDATE tasks SET desired = 'deleted', generation = nextval('task_generation_seq'), updated_at = now(),
 		        state = CASE WHEN runner_id IS NULL THEN 'closed' ELSE state END,
@@ -821,7 +881,8 @@ func lockGenerations(ctx context.Context, tx pgx.Tx) error {
 // Delete asks for the task's preview to be removed. A task no runner ever
 // claimed is closed at once. Repeating it is harmless. A UI-only task's
 // shared backend goes with its last user; a backend with users is refused.
-func (s *Service) Delete(ctx context.Context, cur workspaces.Current, userID, id string) error {
+// A task with work never pushed is refused unless discard (contracts m5 §6).
+func (s *Service) Delete(ctx context.Context, cur workspaces.Current, userID, id string, discard bool) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("tasks: begin: %w", err)
@@ -832,11 +893,12 @@ func (s *Service) Delete(ctx context.Context, cur workspaces.Current, userID, id
 	}
 	var createdBy, backendID *string
 	var desired, state, kind string
+	var hasUnpushed bool
 	err = tx.QueryRow(ctx,
-		`SELECT t.created_by::text, t.desired, t.state, t.kind, t.backend_task_id::text FROM tasks t
+		`SELECT t.created_by::text, t.desired, t.state, t.kind, t.backend_task_id::text, `+unpushed+` FROM tasks t
 		 LEFT JOIN projects p ON p.id = t.project_id
 		 WHERE `+visibleTask+` AND t.id = $4 FOR UPDATE OF t`,
-		cur.ID, userID, cur.CanManage(), id).Scan(&createdBy, &desired, &state, &kind, &backendID)
+		cur.ID, userID, cur.CanManage(), id).Scan(&createdBy, &desired, &state, &kind, &backendID, &hasUnpushed)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -848,6 +910,9 @@ func (s *Service) Delete(ctx context.Context, cur workspaces.Current, userID, id
 	}
 	if desired == runnerapi.DesiredDeleted || state == runnerapi.StateClosed {
 		return nil
+	}
+	if hasUnpushed && !discard {
+		return errUnpushed
 	}
 	if kind == runnerapi.KindBackend {
 		users, err := countUsers(ctx, tx, id)
@@ -889,7 +954,7 @@ func (s *Service) Open(ctx context.Context, cur workspaces.Current, userID, id s
 	if err != nil {
 		return "", fmt.Errorf("tasks: load for open: %w", err)
 	}
-	if kind != runnerapi.KindTask || state != runnerapi.StateReady || desired != runnerapi.DesiredRunning || tmpl == nil || *tmpl == "" {
+	if kind == runnerapi.KindBackend || state != runnerapi.StateReady || desired != runnerapi.DesiredRunning || tmpl == nil || *tmpl == "" {
 		return "", ErrNotReady
 	}
 	key, err := s.previewKey(keyEnc)

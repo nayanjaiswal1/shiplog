@@ -494,7 +494,8 @@ func (s *Service) claimQueued(ctx context.Context, c caller, req runnerapi.PollR
 	var queued bool
 	if err := s.pool.QueryRow(ctx,
 		`SELECT EXISTS (SELECT 1 FROM tasks t JOIN workspaces w ON w.id = t.workspace_id
-		                WHERE `+claimWorkspaces("$2")+` AND t.runner_id IS NULL AND t.state = 'queued' AND t.desired = 'running')
+		                WHERE `+claimWorkspaces("$2")+` AND t.runner_id IS NULL AND t.state = 'queued' AND t.desired = 'running'
+		                  AND `+claimable+`)
 		    AND EXISTS (SELECT 1 FROM runners WHERE id = $1 AND accepting)`,
 		c.ID, nilIfEmpty(c.WorkspaceID)).Scan(&queued); err != nil {
 		return 0, fmt.Errorf("tasks: queued check: %w", err)
@@ -614,7 +615,8 @@ CROSS JOIN LATERAL (SELECT CASE WHEN b.id IS NOT NULL AND b.runner_id IS NULL TH
                            CASE WHEN b.id IS NOT NULL AND b.runner_id IS NULL THEN b.memory_mib ELSE 0 END AS mem) nb
 CROSS JOIN rn
 WHERE (t.workspace_id = $2::uuid OR ($2::uuid IS NULL AND w.install_runners))
-  AND t.kind = 'task' AND t.runner_id IS NULL AND t.state = 'queued' AND t.desired = 'running'
+  AND t.kind IN ('task', 'pr') AND t.runner_id IS NULL AND t.state = 'queued' AND t.desired = 'running'
+  AND ` + claimable + `
   AND to_jsonb($6::text[]) @> COALESCE(t.settings->'labels', '[]'::jsonb)
   AND ($5 = 0 OR (t.memory_mib <= $5 AND nb.mem <= $5))
   AND (t.backend_task_id IS NULL OR (b.runner_id IS NULL AND b.state <> 'closed') OR b.runner_id = $1)
@@ -627,6 +629,10 @@ WHERE (t.workspace_id = $2::uuid OR ($2::uuid IS NULL AND w.install_runners))
 ORDER BY ws.mem, pu.mem, t.created_at, t.id
 LIMIT 1
 FOR UPDATE OF t SKIP LOCKED`
+
+// claimable is "queued task t may be claimed": a fork PR preview only at a
+// commit an owner or admin approved (contracts m5 §3.3).
+const claimable = `(NOT t.pr_fork OR t.pr_approved_sha = t.commit_sha)`
 
 // runnerTasks returns the runner's open tasks and their largest generation.
 //
@@ -641,22 +647,32 @@ func (s *Service) runnerTasks(ctx context.Context, runnerID string) ([]runnerapi
 		        t.preview_host, t.preview_key_enc,
 		        COALESCE((SELECT array_agg(c.sha256 ORDER BY c.sha256) FROM preview_configs c
 		                  WHERE c.project_id = t.project_id AND c.approved_at IS NOT NULL), '{}'),
-		        t.kind, t.settings, COALESCE(t.backend_task_id::text, '')
-		 FROM tasks t WHERE t.runner_id = $1 AND t.state <> 'closed' ORDER BY t.created_at, t.id`, runnerID)
+		        t.kind, t.settings, COALESCE(t.backend_task_id::text, ''), t.pr_fork, tp.id, tp.status, tp.branch
+		 FROM tasks t
+		 LEFT JOIN task_pushes tp ON tp.task_id = t.id AND tp.status IN ('queued', 'running') AND t.desired = 'running'
+		 WHERE t.runner_id = $1 AND t.state <> 'closed' ORDER BY t.created_at, t.id`, runnerID)
 	if err != nil {
 		return nil, 0, fmt.Errorf("tasks: runner tasks: %w", err)
 	}
 	var newest int64
 	out := []runnerapi.Task{}
 	type row struct {
-		t   runnerapi.Task
-		enc string
+		t                      runnerapi.Task
+		enc                    string
+		pushID                 *int64
+		pushStatus, pushBranch *string
 	}
 	list, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (row, error) {
 		var x row
-		return x, r.Scan(&x.t.ID, &x.t.Number, &x.t.Generation, &x.t.Desired, &x.t.State, &x.t.Repo, &x.t.Ref, &x.t.Commit,
+		if err := r.Scan(&x.t.ID, &x.t.Number, &x.t.Generation, &x.t.Desired, &x.t.State, &x.t.Repo, &x.t.Ref, &x.t.Commit,
 			&x.t.Project, &x.t.BaseBranch, &x.t.PreviewHost, &x.enc, &x.t.ApprovedConfigs,
-			&x.t.Kind, &x.t.Settings, &x.t.BackendID)
+			&x.t.Kind, &x.t.Settings, &x.t.BackendID, &x.t.Fork, &x.pushID, &x.pushStatus, &x.pushBranch); err != nil {
+			return x, err
+		}
+		if x.pushID != nil {
+			x.t.Push = &runnerapi.PushRequest{ID: *x.pushID, Status: *x.pushStatus, Branch: *x.pushBranch, BaseCommit: x.t.Commit}
+		}
+		return x, nil
 	})
 	if err != nil {
 		return nil, 0, fmt.Errorf("tasks: scan runner tasks: %w", err)
@@ -750,9 +766,10 @@ func (s *Service) Report(ctx context.Context, c caller, taskID string, rep runne
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
 	var state, desired string
 	var projectID *string
+	var hasPR bool
 	err = tx.QueryRow(ctx,
-		`SELECT state, desired, project_id::text FROM tasks WHERE id = $1 AND runner_id = $2 FOR UPDATE`,
-		taskID, c.ID).Scan(&state, &desired, &projectID)
+		`SELECT state, desired, project_id::text, pr_number IS NOT NULL FROM tasks WHERE id = $1 AND runner_id = $2 FOR UPDATE`,
+		taskID, c.ID).Scan(&state, &desired, &projectID, &hasPR)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -797,6 +814,11 @@ func (s *Service) Report(ctx context.Context, c caller, taskID string, rep runne
 		        choices = COALESCE($5::jsonb, choices), disk_used_mib = COALESCE($6::int, disk_used_mib)
 		 WHERE id = $1`, taskID, rep.State, rep.Detail, cfgSHA, choices, disk); err != nil {
 		return fmt.Errorf("tasks: update state: %w", err)
+	}
+	if hasPR && rep.State != state && commentStates[rep.State] {
+		if err := enqueueComment(ctx, tx, taskID); err != nil {
+			return err
+		}
 	}
 	if len(rep.Events) > 0 {
 		at := make([]time.Time, len(rep.Events))

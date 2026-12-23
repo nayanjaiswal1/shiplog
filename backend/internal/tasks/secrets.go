@@ -195,14 +195,18 @@ func (s *Service) RunnerSecrets(ctx context.Context, c caller, taskID string, re
 	}
 	var desired, state string
 	var projectID *string
+	var fork bool
 	err := s.pool.QueryRow(ctx,
-		`SELECT desired, state, project_id::text FROM tasks WHERE id = $1 AND runner_id = $2`, taskID, c.ID,
-	).Scan(&desired, &state, &projectID)
+		`SELECT desired, state, project_id::text, pr_fork FROM tasks WHERE id = $1 AND runner_id = $2`, taskID, c.ID,
+	).Scan(&desired, &state, &projectID, &fork)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return none, ErrNotFound
 	}
 	if err != nil {
 		return none, fmt.Errorf("tasks: load for secrets: %w", err)
+	}
+	if fork {
+		return none, errConflict{"a fork PR preview gets no project secrets"}
 	}
 	if desired != runnerapi.DesiredRunning || state == runnerapi.StateClosed || projectID == nil {
 		return none, errConflict{"secrets are given only to a running task that has a project"}
