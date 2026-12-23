@@ -31,8 +31,15 @@ type RepoOption = { full_name: string; default_branch: string };
 const SELECT =
   "h-11 w-full rounded-md border border-input bg-background px-3 font-mono text-sm shadow-card aria-invalid:border-destructive disabled:opacity-50 lg:h-10";
 
+type Props =
+  | { projects: ProjectSummary[]; moreProjects: boolean; project?: undefined }
+  /** A fixed project (the project page): no project select. */
+  | { project: { slug: string; name: string }; projects?: undefined; moreProjects?: undefined };
+
 /** The Start preview button and its dialog: project, then repo, then branch, then title. */
-export function StartPreview({ projects, moreProjects }: { projects: ProjectSummary[]; moreProjects: boolean }) {
+export function StartPreview(props: Props) {
+  const fixed = props.project;
+  const projects = fixed ? [fixed] : props.projects;
   const dialog = useRef<HTMLDialogElement>(null);
   const latest = useRef("");
   const [repos, setRepos] = useState<RepoOption[] | null>(null);
@@ -122,10 +129,21 @@ export function StartPreview({ projects, moreProjects }: { projects: ProjectSumm
           </div>
         ) : (
           <form noValidate onSubmit={form.handleSubmit(onSubmit)} className="flex flex-col gap-4 p-4">
+            {fixed ? (
+              <p className="flex min-w-0 flex-col gap-1 text-sm">
+                <span className="font-medium">Project</span>
+                <span className="truncate text-muted-foreground">{fixed.name}</span>
+                {errors.project?.message ? (
+                  <span role="alert" className="text-destructive">
+                    {errors.project.message}
+                  </span>
+                ) : null}
+              </p>
+            ) : (
             <Field
               id="sp-project"
               label="Project"
-              hint={moreProjects ? "Showing your first 50 projects." : undefined}
+              hint={props.moreProjects ? "Showing your first 50 projects." : undefined}
               error={errors.project?.message}
             >
               {(a) => (
@@ -146,6 +164,7 @@ export function StartPreview({ projects, moreProjects }: { projects: ProjectSumm
                 </select>
               )}
             </Field>
+            )}
             <Field
               id="sp-repo"
               label="Repo"

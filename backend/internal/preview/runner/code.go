@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -36,30 +37,37 @@ var (
 	errCacheFull      = errors.New("the runner's code cache is full")
 )
 
-// cache keeps one gzip tar per task at <dir>/<task>.tar.gz. A file exists
-// only once it is complete: downloads go to a temp file that is renamed.
-// A download starts only while MaxCode more fits in budget bytes, so the
+// cache keeps one gzip tar per task at <dir>/<task>.tar.gz, and the
+// prepared archives under <prepared>. A file exists only once it is
+// complete: downloads go to a temp file that is renamed. A download or an
+// upload starts only while its largest size fits in budget bytes, so the
 // cache never fills the data volume (an emptyDir over its sizeLimit gets
 // the runner pod evicted).
 type cache struct {
-	dir    string
-	budget int64
+	dir      string
+	prepared string
+	budget   int64
 
 	mu       sync.Mutex
-	reserved int64 // MaxCode for each download in progress
+	reserved int64 // the largest size of each transfer in progress
 }
 
 func newCache(dataDir string, budget int64) (*cache, error) {
 	dir := filepath.Join(dataDir, "code")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("code cache: %w", err)
+	prepared := filepath.Join(dataDir, "prepared")
+	for _, d := range []string{dir, prepared} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return nil, fmt.Errorf("code cache: %w", err)
+		}
 	}
 	// Temp files left by a crash are never complete.
-	tmps, _ := filepath.Glob(filepath.Join(dir, "*.tmp"))
-	for _, t := range tmps {
-		_ = os.Remove(t)
+	for _, pat := range []string{filepath.Join(dir, "*.tmp"), filepath.Join(prepared, "*.part"), filepath.Join(prepared, "*", "*.part")} {
+		tmps, _ := filepath.Glob(pat)
+		for _, t := range tmps {
+			_ = os.Remove(t)
+		}
 	}
-	return &cache{dir: dir, budget: budget}, nil
+	return &cache{dir: dir, prepared: prepared, budget: budget}, nil
 }
 
 // path is only called with ids validated as UUIDs.
@@ -72,10 +80,10 @@ func (c *cache) fetch(ctx context.Context, taskID string, open func(context.Cont
 	if _, err := os.Stat(dst); err == nil {
 		return dst, nil
 	}
-	if err := c.reserve(); err != nil {
+	if err := c.reserve(MaxCode); err != nil {
 		return "", err
 	}
-	defer c.release()
+	defer c.release(MaxCode)
 	body, err := open(ctx, taskID)
 	if err != nil {
 		return "", err
@@ -120,41 +128,76 @@ func (c *cache) fetch(ctx context.Context, taskID string, open func(context.Cont
 	return dst, nil
 }
 
-// reserve claims room for one more archive: the complete archives on disk
-// plus MaxCode for each download in progress (its temp file included) must
-// stay within the budget.
-func (c *cache) reserve() error {
+// reserve claims room for one more archive of at most n bytes: the
+// complete archives on disk (code and prepared) plus the largest size of
+// each transfer in progress (its temp file included) must stay within the
+// budget.
+func (c *cache) reserve(n int64) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	es, err := os.ReadDir(c.dir)
-	if err != nil {
-		return fmt.Errorf("code cache: %w", err)
-	}
 	var used int64
-	for _, e := range es {
-		if fi, err := e.Info(); err == nil && strings.HasSuffix(e.Name(), ".tar.gz") {
-			used += fi.Size()
+	for _, d := range []string{c.dir, c.prepared} {
+		err := filepath.WalkDir(d, func(_ string, e fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if fi, err := e.Info(); err == nil && !e.IsDir() && strings.HasSuffix(e.Name(), ".tar.gz") {
+				used += fi.Size()
+			}
+			return nil
+		})
+		if err != nil {
+			return fmt.Errorf("code cache: %w", err)
 		}
 	}
-	if used+c.reserved+MaxCode > c.budget {
+	if used+c.reserved+n > c.budget {
 		return fmt.Errorf("%w (%d MiB of %d MiB in use); waiting for other previews to close",
 			errCacheFull, (used+c.reserved)>>20, c.budget>>20)
 	}
-	c.reserved += MaxCode
+	c.reserved += n
 	return nil
 }
 
-func (c *cache) release() {
+func (c *cache) release(n int64) {
 	c.mu.Lock()
-	c.reserved -= MaxCode
+	c.reserved -= n
 	c.mu.Unlock()
 }
 
+// remove deletes the task's code and its own prepared archives.
 func (c *cache) remove(taskID string) error {
 	if err := os.Remove(c.path(taskID)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove code: %w", err)
 	}
+	if err := os.RemoveAll(filepath.Join(c.prepared, taskID)); err != nil {
+		return fmt.Errorf("remove prepared archives: %w", err)
+	}
 	return nil
+}
+
+// preparedPath is where a prepared archive lives: shared ones by key,
+// a task's own under its id (removed with the task).
+func (c *cache) preparedPath(taskID, key string, shared bool) string {
+	if shared {
+		return filepath.Join(c.prepared, key+".tar.gz")
+	}
+	return filepath.Join(c.prepared, taskID, key+".tar.gz")
+}
+
+// dropUnused deletes shared prepared archives not used since before,
+// except those in inUse (assigned to a task whose pods may restart later).
+func (c *cache) dropUnused(before time.Time, inUse map[string]bool) []string {
+	files, _ := filepath.Glob(filepath.Join(c.prepared, "*.tar.gz"))
+	var dropped []string
+	for _, f := range files {
+		if inUse[f] {
+			continue
+		}
+		if fi, err := os.Stat(f); err == nil && fi.ModTime().Before(before) && os.Remove(f) == nil {
+			dropped = append(dropped, filepath.Base(f))
+		}
+	}
+	return dropped
 }
 
 // checkArchive reads the whole gzip tar, so truncation or a bad checksum fails.
@@ -231,26 +274,61 @@ func readConfigFile(path string) ([]byte, error) {
 	return readConfig(f)
 }
 
-// codeServer serves GET /code/<task id>/<Derive(key,"code")> to task pods.
-// Anything else, including a wrong secret, is 404.
+// codeServer serves task pods: GET /code/<task id>/<Derive(key,"code")>,
+// GET /prepared/<task id>/<Derive(key,"prepared")> and the prepare Job's
+// POST /prepared/<task id>/<Derive(key,"prepare-upload")>. Anything else,
+// including a wrong secret, is 404.
 type codeServer struct {
 	cache *cache
 	key   func(taskID string) ([]byte, bool) // preview key of a task in the latest poll
+	// prepared is the archive assigned to the task, "" when none.
+	prepared func(taskID string) string
+	// upload is the task's running prepare Job's upload, nil when none.
+	upload func(taskID string) *upload
 }
 
 func (s *codeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(r.URL.Path, "/")
-	if (r.Method != http.MethodGet && r.Method != http.MethodHead) || len(parts) != 4 || parts[0] != "" || parts[1] != "code" || !validID(parts[2]) {
+	if len(parts) != 4 || parts[0] != "" || !validID(parts[2]) {
 		http.NotFound(w, r)
 		return
 	}
 	id, secret := parts[2], parts[3]
 	key, ok := s.key(id)
-	if !ok || subtle.ConstantTimeCompare([]byte(runnerapi.Derive(key, "code")), []byte(secret)) != 1 {
+	if !ok {
 		http.NotFound(w, r)
 		return
 	}
-	f, err := os.Open(s.cache.path(id))
+	is := func(purpose string) bool {
+		return subtle.ConstantTimeCompare([]byte(runnerapi.Derive(key, purpose)), []byte(secret)) == 1
+	}
+	get := r.Method == http.MethodGet || r.Method == http.MethodHead
+	switch {
+	case parts[1] == "code" && get && is("code"):
+		serveFile(w, r, s.cache.path(id))
+	case parts[1] == "prepared" && get && is("prepared"):
+		p := s.prepared(id)
+		if p == "" {
+			http.NotFound(w, r)
+			return
+		}
+		now := time.Now()
+		_ = os.Chtimes(p, now, now) // in use: keeps a shared archive from expiring
+		serveFile(w, r, p)
+	case parts[1] == "prepared" && r.Method == http.MethodPost && is("prepare-upload"):
+		u := s.upload(id)
+		if u == nil {
+			http.NotFound(w, r)
+			return
+		}
+		s.receive(w, r, u)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func serveFile(w http.ResponseWriter, r *http.Request, path string) {
+	f, err := os.Open(path)
 	if err != nil {
 		http.NotFound(w, r)
 		return

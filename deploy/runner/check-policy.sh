@@ -62,6 +62,17 @@ allowed "quota in $ns" kubectl $as -n "$ns" create quota q --hard=pods=1
 refused "NodePort Service in $ns" kubectl $as -n "$ns" create service nodeport np --tcp=80
 refused "ClusterIP Service with externalIPs in $ns" service ext '  externalIPs: [1.2.3.4]'
 allowed "ClusterIP Service in $ns" kubectl $as -n "$ns" create service clusterip web --tcp=80
+# Jobs and their Secrets: created and deleted in the runner's namespaces, Secrets never read.
+allowed "Job in $ns" kubectl $as -n "$ns" create job j --image=busybox:1.37 -- true
+allowed "reading Jobs in $ns" kubectl $as -n "$ns" get jobs
+allowed "Secret in $ns" kubectl $as -n "$ns" create secret generic s --from-literal=K=v
+denied "reading a Secret in $ns" kubectl $as -n "$ns" get secret s
+denied "listing Secrets in $ns" kubectl $as -n "$ns" get secrets
+denied "changing a Secret in $ns" kubectl $as -n "$ns" label secret s x=y
+allowed "deleting a Secret in $ns" kubectl $as -n "$ns" delete secret s
+allowed "deleting a Job in $ns" kubectl $as -n "$ns" delete job j --cascade=background
+denied "Secret in \"default\"" kubectl $as -n default create secret generic x --from-literal=K=v
+denied "Job in \"default\"" kubectl $as -n default create job x --image=busybox:1.37 -- true
 refused "dropping Pod Security from $ns" kubectl $as label namespace "$ns" pod-security.kubernetes.io/enforce-
 allowed "deleting $ns" kubectl $as delete namespace "$ns" --wait=false
 

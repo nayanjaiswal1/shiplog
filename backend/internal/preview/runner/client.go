@@ -86,6 +86,22 @@ func (c *Client) Code(ctx context.Context, taskID string) (io.ReadCloser, error)
 	return res.Body, nil
 }
 
+// Secrets asks for the project secrets the task's approved config names.
+func (c *Client) Secrets(ctx context.Context, taskID string, req runnerapi.SecretsRequest) (runnerapi.SecretsResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	var out runnerapi.SecretsResponse
+	res, err := c.do(ctx, http.MethodPost, taskPath(runnerapi.PathSecrets, taskID), req)
+	if err != nil {
+		return out, fmt.Errorf("project secrets: %w", err)
+	}
+	defer res.Body.Close()
+	if err := json.NewDecoder(io.LimitReader(res.Body, 8<<20)).Decode(&out); err != nil {
+		return out, fmt.Errorf("project secrets: decode answer: %w", err)
+	}
+	return out, nil
+}
+
 func taskPath(p, id string) string { return strings.Replace(p, "{id}", url.PathEscape(id), 1) }
 
 // do sends one request and returns the response only for a 2xx status.

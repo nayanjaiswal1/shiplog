@@ -24,24 +24,24 @@ No dates: milestone 1 is there to find out how hard the rest is.
 
 **Limits agreed so far:** nothing goes public without the owner's yes; existing apps on the ideapad are not changed; the laptop's `docker` command points to a small remote server, so do not create previews there.
 
-### Status of milestone 1b, data and MindForge (2026-12-22)
+### Status of milestone 1b, data and MindForge (2026-12-23)
 
-**Built:** the contract ([m1b/contracts.md](../../openspec/changes/m1b/contracts.md)), migration `011_project_secrets.sql`, and the shared types: runner API secrets route and task fields, config types, runtime Jobs, data names, keys and interfaces. The contract now keeps prepare secrets and shared caches to the base branch, retries failed Jobs, keeps templates while they are built, rebuilds prepare per commit without `watch`, keeps the MinIO secret within 40 characters and scans uploads after decompression. Unit tests cover the keys and these rules.
+**Built** (branch `feat/tasks-m1b`, [task list](../../openspec/changes/m1b/tasks.md)): the full `preview.yml` format (`image` optional, `prepare`, `data.postgres`, `data.redis`, `data.minio`, `${secrets.*}`), the project secrets API and page, the runner secrets route, Kubernetes Jobs with Secrets and the upload step, prepared archives and no-code pods, egress to the data namespace, the toolchain Dockerfile and its CI build entry, shared Postgres (template, closed-then-opened task copies, REVOKE, extensions) and MinIO (bucket, policy, login, seeded tag), `deploy/data`, the runner steps (secrets, prepare with secret scan, template Job, task data, Redis, redaction, delete and repair), and Start preview on project pages. Review fixes of 2026-12-23: no task database accepts a connection before its `REVOKE`, a fresh task starts no service before its prepared archive, repair keeps archives in use, the MinIO seed survives a failed pass or restart, and the runner closes its Postgres pool.
 
-**Not built yet:** config parsing of the new keys, the project secrets API and page, the Kubernetes Jobs, the Postgres and MinIO code, `deploy/data`, the runner steps and the dashboard parts ([task list](../../openspec/changes/m1b/tasks.md)).
+**Checked here:** `go vet` (also `-tags=cluster`), `go build`, all Go tests including the Postgres DB tests, `go mod tidy`, and the frontend typecheck, lint and tests.
 
-**Unverified:** nothing has run on a cluster; cluster tests and the MindForge checks (1a tasks 0.3 and 5.x, 1b section 7) need the owner's cluster.
+**Unverified:** nothing has run on a cluster. The runtime and MinIO cluster tests (tasks 3.6, 4.5), `check-policy.sh`, the toolchain image build, the dashboard at 375 px and in both themes, and MindForge end to end (section 7) wait for CI or the owner.
 
 **Open decisions (owner):**
 
-- Make kit public, or keep the `KIT_READ_TOKEN` project secret for MindForge's prepare. Prepare secrets now reach only previews of the base branch, so previews of other MindForge branches cannot install a private kit until it is public. The licence choice stays with the owner.
-- Which Postgres major version the shared data server runs: MindForge compose uses 16, its dv preview uses 17. The contract assumes 16, and tasks must match the server's major version.
-- MinIO image source and licence: upstream stopped publishing community images and binaries in 2025. Pick a pinned release tag or registry, or another S3 server (e.g. Garage or SeaweedFS), before installing `deploy/data`.
-- Publishing the toolchain image to ghcr (through CI on main), and whether the runner's default is the mutable `:main` tag or a pinned `sha-` tag.
-- Whether MindForge's `migrate` works with only `DATABASE_URL`/`PG*` set (the template Job gives it nothing else). If not, the config needs a `data.postgres.env` key, which is a contract change.
-- Public browser links to MinIO files for previews (not in 1b). MinIO is reachable only inside the cluster.
-- Running it on a real cluster: installing `deploy/data` and the runner with its data Secret, plus the MindForge checks. Owner only; nothing here touched a cluster, docker or GitHub.
-- Security trade-offs to confirm: the runner holds the shared Postgres superuser login; project-secret and database values sit as env values in task Deployment specs (readable only by the runner's role); the upload scan sees raw bytes inside the tar, not nested archives or encoded forms.
+- Licence and visibility of kit: until kit is public, MindForge needs a `KIT_READ_TOKEN` project secret (`prepare.secrets`); the owner decides whether to make kit public and which licence.
+- Toolchain image registry and owner, and publishing: CI builds `ghcr.io/<owner>/shiplog-toolchain` on main; the owner confirms the registry path, the package visibility and that the `SHIPLOG_DEFAULT_IMAGE` default (`ghcr.io/nayanjaiswal1/shiplog-toolchain:main`) is right.
+- Installing `deploy/data` on the real cluster (Postgres and MinIO admin Secrets `shiplog-data-postgres`, `shiplog-data-minio`, runner Secret `shiplog-runner-data`), the PVC sizes (20 Gi each) and the storage class: owner action, tasks 7.1 to 7.3.
+- Which MinIO release tag to pin, and whether its licence (AGPL) is acceptable for this deployment.
+- The cluster tests (runtime 3.6, MinIO 4.5) and running MindForge end to end can only be run by CI or the owner on a real cluster.
+- New Go dependencies `minio-go` and `madmin-go/v3` (data piece); the owner may prefer a different MinIO admin approach.
+- `cmd/shiplog-runner` wires `data.NewPostgres` and `data.NewMinIO` by their contract signatures; any later merge of the data or runner pieces must run `go build ./...` and `go vet -tags=cluster ./...` before ticking task boxes.
+- Still open from 2026-12-22: which Postgres major the shared server runs (the contract assumes 16; MindForge's dv preview uses 17); whether MindForge's `migrate` works with only `DATABASE_URL`/`PG*` set (else a `data.postgres.env` key, a contract change); public browser links to MinIO files (not in 1b); and the security trade-offs (the runner holds the shared Postgres superuser login, secret values sit as env values in task Deployment specs, the upload scan does not open nested archives or encoded forms).
 
 ## Order
 

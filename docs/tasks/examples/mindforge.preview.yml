@@ -1,0 +1,57 @@
+# MindForge's .shiplog/preview.yml, from docs/tasks/config.md in the
+# milestone 1b format. It has not been run on a real cluster yet.
+version: 1
+# no image: the runner's default toolchain image has Go, Bun, Node, git and psql
+
+prepare:
+  run:
+    - (cd backend && go mod download)
+    - go install github.com/air-verse/air@v1.61.7
+    - (cd frontend && bun install --frozen-lockfile)
+  watch: [backend/go.sum, frontend/bun.lock]
+  secrets: [KIT_READ_TOKEN]           # private kit packages; not needed once kit is public
+
+services:
+  backend:
+    dir: backend
+    run: air -c .air.toml             # already uses polling, so reload does not depend on file events
+    port: 8090
+    ready: /ready
+    ready_timeout: 180s               # the first Go build is slow
+    env:
+      ENV: development
+      DATABASE_URL: ${postgres.url}
+      REDIS_URL: ${redis.url}
+      FRONTEND_URL: ${preview.url}
+      CORS_EXTRA_ORIGINS: ${preview.url}
+      MINIO_ENDPOINT: ${minio.endpoint}
+      MINIO_BUCKET: ${minio.bucket}
+      MINIO_ACCESS_KEY: ${minio.access_key}
+      MINIO_SECRET_KEY: ${minio.secret_key}
+      JWT_SECRET: ${random.jwt}
+      COOKIE_SECRET: ${random.cookie}
+      ENCRYPTION_KEY: ${random.encryption}
+      LAB_TOKEN_SECRET: ${random.lab}
+      PRESENCE_ID_SECRET: ${random.presence}
+      DIGEST_UNSUBSCRIBE_SECRET: ${random.digest}
+      LLM_PROVIDER: disabled
+  frontend:
+    dir: frontend
+    run: bun run dev -H 0.0.0.0 -p 3000
+    port: 3000
+    public: true
+    env:
+      BACKEND_URL: ${services.backend.url}
+      NEXT_ALLOWED_DEV_ORIGINS: ${preview.host}
+
+data:
+  postgres:
+    version: 16
+    extensions: [btree_gist, citext, pg_stat_statements, pg_trgm, pgcrypto]
+    migrate: cd backend && go run ./cmd/server migrate
+    seed: [backend/db/fixtures/dev_seed.sql]
+    watch: [backend/db]               # migrations and fixtures; a change makes a new template
+  redis: { version: 7 }
+  minio: {}
+
+# checks and types.ui come in a later milestone.

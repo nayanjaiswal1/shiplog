@@ -278,7 +278,11 @@ func (s *Service) claim(ctx context.Context, c caller, req runnerapi.PollRequest
 // for the handful a project collects, cap or prune it if one gathers hundreds.
 func (s *Service) runnerTasks(ctx context.Context, runnerID string) ([]runnerapi.Task, int64, error) {
 	rows, err := s.pool.Query(ctx,
-		`SELECT t.id::text, t.number, t.generation, t.desired, t.state, t.repo, t.commit_sha, t.preview_host, t.preview_key_enc,
+		`SELECT t.id::text, t.number, t.generation, t.desired, t.state, t.repo, t.ref, t.commit_sha,
+		        COALESCE(t.project_id::text, ''),
+		        COALESCE((SELECT r.default_branch FROM repos r
+		                  WHERE r.project_id = t.project_id AND lower(r.full_name) = t.repo LIMIT 1), ''),
+		        t.preview_host, t.preview_key_enc,
 		        COALESCE((SELECT array_agg(c.sha256 ORDER BY c.sha256) FROM preview_configs c
 		                  WHERE c.project_id = t.project_id AND c.approved_at IS NOT NULL), '{}')
 		 FROM tasks t WHERE t.runner_id = $1 AND t.state <> 'closed' ORDER BY t.created_at, t.id`, runnerID)
@@ -293,8 +297,8 @@ func (s *Service) runnerTasks(ctx context.Context, runnerID string) ([]runnerapi
 	}
 	list, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (row, error) {
 		var x row
-		return x, r.Scan(&x.t.ID, &x.t.Number, &x.t.Generation, &x.t.Desired, &x.t.State, &x.t.Repo, &x.t.Commit,
-			&x.t.PreviewHost, &x.enc, &x.t.ApprovedConfigs)
+		return x, r.Scan(&x.t.ID, &x.t.Number, &x.t.Generation, &x.t.Desired, &x.t.State, &x.t.Repo, &x.t.Ref, &x.t.Commit,
+			&x.t.Project, &x.t.BaseBranch, &x.t.PreviewHost, &x.enc, &x.t.ApprovedConfigs)
 	})
 	if err != nil {
 		return nil, 0, fmt.Errorf("tasks: scan runner tasks: %w", err)
