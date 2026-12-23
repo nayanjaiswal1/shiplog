@@ -42,7 +42,7 @@ Generation bumps follow the 1a rule: `lockGenerations` first in the transaction,
 
 - `plan.Instance` comes from the API's environment (§9). `Instance.Check()` runs at start; a bad value stops the API.
 - **Merge**: `plan.Merge(inst, layers...)` over `BuiltIn(inst)`. M3 passes one layer, `{Source: SourceTask, Partial: <request settings>}`. Unknown JSON fields are refused by `ParseLayer`. Errors are `*plan.FieldError`; the API answers 422 with `{fields: {<Field>: <Message>}}`.
-- Allowed values: type `full|ui`; data postgres and minio `auto|shared|container`, redis `auto|container`; env ≤ 50 names (`^[A-Za-z_][A-Za-z0-9_]{0,99}$`, no `SHIPLOG_` prefix, values ≤ 4096 bytes, no NUL); memory ≥ 256 MiB, disk ≥ 1024 MiB, both cut to the ceiling with source `ceiling`.
+- Allowed values: type `full|ui`; data postgres and minio `auto|shared|container`, redis `auto|container`; env ≤ 50 names (`^[A-Za-z_][A-Za-z0-9_]{0,99}$`, no `SHIPLOG_` prefix, values ≤ 4096 bytes, no NUL; all env together ≤ 32 KiB as JSON (`plan.MaxEnvBytes`, so the merged settings fit the 64 KiB `tasks.settings` check), 422 on `settings.env`); memory ≥ 256 MiB, disk ≥ 1024 MiB, both cut to the ceiling with source `ceiling`.
 - **Split** (UI-only): needs `types.ui`; a service is UI when its `dir` is inside a `types.ui` path (root dir never is); the public service must be UI; a UI service must not use `${postgres.*}`, `${redis.*}`, `${minio.*}`.
 - **Data**: order backend, postgres, redis, minio. Full stack: backend `own`; Postgres `shared` unless no shared server, other major, or a missing extension (then `container`, the reason says which), `container` when asked, a `*FieldError` when `shared` is asked and impossible; Redis always `container` (no shared Redis in M3); MinIO `shared` when the runner has one, else `container`, `container` when asked. UI-only: backend `shared`, each data service `backend`; any data choice other than `auto` is a `*FieldError`. A data container is a service named `postgres` or `minio`; a config service of that name is a `*FieldError`. `Servers.PostgresExtensions` must be sorted.
 - `InUI(cfg, path)`: path relative to the repo root.
@@ -88,6 +88,8 @@ In the create transaction, after the workspace lock: select the open backend for
 ponytail: a shared backend with users is not updated to a newer base commit; a new one starts once its users are gone. Upgrade: update in place when no UI-only task is working (design §7.7).
 
 Users of a backend = tasks with that `backend_task_id`, `state <> 'closed'`, `desired = 'running'`.
+
+A backend has no creator, so its code download (`GET /api/runner/tasks/{id}/code`) reads GitHub as the creator of its oldest open user, which also works without a GitHub App installation (user-token mode). A backend runs no agent and has no public link: `Detail.can_message` is false and `preview_url` empty, `POST …/messages` and `…/stop` answer 409, `POST …/open` answers 409 `ErrNotReady`, and the task page shows no Open preview button.
 
 ### 5.3 Release and delete
 

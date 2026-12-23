@@ -25,6 +25,7 @@ const agentProvider = "claude"
 
 var (
 	errTaskDeleting = apiError{status: http.StatusConflict, msg: "The task is being deleted."}
+	errNoAgent      = apiError{status: http.StatusConflict, msg: "A shared backend has no coding agent."}
 	errQueueFull    = apiError{status: http.StatusConflict, msg: fmt.Sprintf("At most %d messages can wait.", runnerapi.MaxQueuedMessages)}
 	errNoKey        = fieldError("key", "Choose a key you may use for this project.")
 )
@@ -234,21 +235,21 @@ func (s *Service) taskAgent(ctx context.Context, taskID string) (*TaskAgent, err
 // taskRow is what message writes need to know about a visible task.
 type taskRow struct {
 	createdBy, projectID, keyID *string
-	desired, state, model       string
+	desired, state, model, kind string
 }
 
 // loadTask loads a task the caller can see (ErrNotFound) and locks it when
 // q is a transaction.
 func loadTask(ctx context.Context, q querier, cur workspaces.Current, userID, id string, lock bool) (taskRow, error) {
 	var t taskRow
-	sql := `SELECT t.created_by::text, t.project_id::text, t.agent_key_id::text, t.desired, t.state, t.agent_model
+	sql := `SELECT t.created_by::text, t.project_id::text, t.agent_key_id::text, t.desired, t.state, t.agent_model, t.kind
 		FROM tasks t LEFT JOIN projects p ON p.id = t.project_id
 		WHERE ` + visibleTask + ` AND t.id = $4`
 	if lock {
 		sql += ` FOR UPDATE OF t`
 	}
 	err := q.QueryRow(ctx, sql, cur.ID, userID, cur.CanManage(), id).Scan(
-		&t.createdBy, &t.projectID, &t.keyID, &t.desired, &t.state, &t.model)
+		&t.createdBy, &t.projectID, &t.keyID, &t.desired, &t.state, &t.model, &t.kind)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return t, ErrNotFound
 	}
@@ -259,8 +260,21 @@ func loadTask(ctx context.Context, q querier, cur workspaces.Current, userID, id
 }
 
 // canMessage: the task's creator, or an owner or admin (the task is visible).
-func canMessage(cur workspaces.Current, userID string, createdBy *string) bool {
-	return cur.CanManage() || (createdBy != nil && *createdBy == userID)
+// A shared backend runs no agent, so nobody messages it.
+func canMessage(cur workspaces.Current, userID, kind string, createdBy *string) bool {
+	return kind == runnerapi.KindTask && (cur.CanManage() || (createdBy != nil && *createdBy == userID))
+}
+
+// messageable refuses a shared backend before the permission check, so an
+// admin gets the reason rather than a bare 403.
+func messageable(cur workspaces.Current, userID string, t taskRow) error {
+	if t.kind == runnerapi.KindBackend {
+		return errNoAgent
+	}
+	if !canMessage(cur, userID, t.kind, t.createdBy) {
+		return ErrForbidden
+	}
+	return nil
 }
 
 // ListMessages returns one page of a visible task's messages, newest first.
@@ -296,8 +310,8 @@ func (s *Service) SendMessage(ctx context.Context, cur workspaces.Current, userI
 	if err != nil {
 		return TaskMessage{}, err
 	}
-	if !canMessage(cur, userID, t.createdBy) {
-		return TaskMessage{}, ErrForbidden
+	if err := messageable(cur, userID, t); err != nil {
+		return TaskMessage{}, err
 	}
 	if t.desired == runnerapi.DesiredDeleted || t.state == runnerapi.StateClosed {
 		return TaskMessage{}, errTaskDeleting
@@ -342,8 +356,8 @@ func (s *Service) Stop(ctx context.Context, cur workspaces.Current, userID, id s
 	if err != nil {
 		return err
 	}
-	if !canMessage(cur, userID, t.createdBy) {
-		return ErrForbidden
+	if err := messageable(cur, userID, t); err != nil {
+		return err
 	}
 	if _, err := tx.Exec(ctx,
 		`UPDATE task_messages SET status = 'stopped', finished_at = now(), updated_at = now()

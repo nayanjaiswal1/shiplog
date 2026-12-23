@@ -2,6 +2,7 @@ package plan
 
 import (
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -39,6 +40,22 @@ func TestMerge(t *testing.T) {
 	}
 }
 
+func TestMergeEnvBytesLimit(t *testing.T) {
+	// 7 x 4096 bytes plus names and quotes stays under MaxEnvBytes.
+	if _, _, err := Merge(inst, Layer{Source: SourceTask, Partial: Partial{Env: bigEnv(7, MaxEnvValue, "<")}}); err != nil {
+		t.Fatalf("7 full values: %v", err)
+	}
+}
+
+// bigEnv has n values of size bytes made of c.
+func bigEnv(n, size int, c string) map[string]string {
+	env := map[string]string{}
+	for i := range n {
+		env["V"+strconv.Itoa(i)] = strings.Repeat(c, size)
+	}
+	return env
+}
+
 func TestMergeRefuses(t *testing.T) {
 	cases := []struct {
 		p     Partial
@@ -51,6 +68,10 @@ func TestMergeRefuses(t *testing.T) {
 		{Partial{Env: map[string]string{"X": "a\x00"}}, "settings.env.X"},
 		{Partial{MemoryMiB: ptr(10)}, "settings.memory_mib"},
 		{Partial{DiskMiB: ptr(10)}, "settings.disk_mib"},
+		// Each value passes alone, but together they would not fit tasks.settings.
+		{Partial{Env: bigEnv(20, 4000, "a")}, "settings.env"},
+		// Control characters grow 6x as JSON.
+		{Partial{Env: bigEnv(2, 4000, "\x01")}, "settings.env"},
 	}
 	for _, tc := range cases {
 		_, _, err := Merge(inst, Layer{Source: SourceTask, Partial: tc.p})

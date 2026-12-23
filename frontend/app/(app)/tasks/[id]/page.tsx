@@ -88,7 +88,8 @@ export default async function TaskPage({ params }: Params) {
                 run={deleteTask.bind(null, task.id)}
               />
             ) : null}
-            {deleting ? null : <OpenPreviewButton id={task.id} ready={task.state === "ready"} />}
+            {/* A shared backend has no public link (contract §5.2). */}
+            {deleting || task.kind === "backend" ? null : <OpenPreviewButton id={task.id} ready={task.state === "ready"} />}
           </div>
         )}
       </PageHeader>

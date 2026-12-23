@@ -3,6 +3,7 @@ package tasks
 import (
 	"bytes"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -716,5 +717,48 @@ func TestResolve(t *testing.T) {
 	var fe *plan.FieldError
 	if _, err := e.s.Resolve(e.ctx, e.owner, e.alice, bad); !errors.As(err, &fe) {
 		t.Fatalf("bad setting: %v", err)
+	}
+}
+
+// A shared backend in a workspace without a GitHub App installation (these
+// tests run in user-token mode) downloads its code with its user's token,
+// takes no messages and has no public link.
+func TestSharedBackendCodeAndLimits(t *testing.T) {
+	e := setup(t)
+	a, _ := e.runner(t, e.owner, "r")
+	e.withDefaultBranch(t)
+	ui := e.createWith(t, e.owner, e.alice, uiOnly)
+	backend := e.detail(t, ui).Backend.ID
+	e.pollWith(t, a, runnerapi.PollRequest{MaxTasks: 2})
+
+	rc, err := e.s.Code(e.ctx, a, backend)
+	if err != nil {
+		t.Fatalf("backend code: %v", err)
+	}
+	body, err := io.ReadAll(rc)
+	rc.Close()
+	if err != nil || string(body) != archive {
+		t.Fatalf("backend archive: %q %v", body, err)
+	}
+
+	dbtest.Exec(t, e.pool, `UPDATE tasks SET state = 'ready' WHERE id IN ($1, $2)`, ui, backend)
+	if d := e.detail(t, ui); d.PreviewURL == "" || !d.CanMessage {
+		t.Fatalf("ui task: url %q can_message %v", d.PreviewURL, d.CanMessage)
+	}
+	if d := e.detail(t, backend); d.PreviewURL != "" || d.CanMessage {
+		t.Fatalf("backend: url %q can_message %v", d.PreviewURL, d.CanMessage)
+	}
+	if _, err := e.s.Open(e.ctx, e.owner, e.alice, backend, time.Now()); !errors.Is(err, ErrNotReady) {
+		t.Fatalf("open backend: %v", err)
+	}
+	if _, err := e.s.SendMessage(e.ctx, e.owner, e.alice, backend, MessageInput{Body: "fix the API"}); !errors.Is(err, errNoAgent) {
+		t.Fatalf("message backend: %v", err)
+	}
+	if err := e.s.Stop(e.ctx, e.owner, e.alice, backend); !errors.Is(err, errNoAgent) {
+		t.Fatalf("stop backend: %v", err)
+	}
+	var agent string
+	if err := e.pool.QueryRow(e.ctx, `SELECT agent FROM tasks WHERE id = $1`, backend).Scan(&agent); err != nil || agent != "" {
+		t.Fatalf("backend agent = %q %v", agent, err)
 	}
 }

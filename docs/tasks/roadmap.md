@@ -61,6 +61,28 @@ No dates: milestone 1 is there to find out how hard the rest is.
 - Frontend checks: `node_modules` were missing earlier; they are now installed here and typecheck, lint and tests pass.
 - The merge of `feat/tasks-m1b` into `feat/tasks-m2` had conflicts in `kubernetes.go`, `kube.go` and `go.sum`, resolved as the union of both sides; build, vet, `vet -tags=cluster` and the tasks DB tests pass. Nothing was pushed.
 
+### Status of milestone 3, many tasks and data choices (2026-12-23)
+
+**Built** (branch `feat/tasks-m3`, [task list](../../openspec/changes/m3/tasks.md), [contract](../../openspec/changes/m3/contracts.md)): task settings with layered merge and sources, resolve ("What will be created"), Postgres and MinIO per task as containers or on the shared servers, shared backends with UI-only tasks and growth to full stack, workspace and person limits with a queue limit, fair claims, the runner's cleanup ledger with leftovers and repair, disk checks, and the dashboard pieces (filters, settings, details, ledger, runners, task limits). Review fixes: a shared backend downloads its code as its oldest open user, so UI-only tasks work without a GitHub App installation; all env values together are capped at 32 KiB as JSON (API and form) so settings always fit their column; a shared backend takes no messages or Stop and has no preview link or Open button.
+
+**Checked here:** `gofmt`, `go vet` (also `-tags=cluster`), `go build`, all Go tests including the Postgres DB tests, `go mod tidy`, and the frontend typecheck, lint and tests.
+
+**Unverified:** nothing has run on a cluster. Cluster tests for data containers (tasks 2.9) are not written yet, the dashboard at 375 px and in both themes (3.5) needs a browser, and the real-cluster checks (section 4) need the owner or CI.
+
+**Open decisions (owner):**
+
+- Backend-only task type (spec §7: frontend from the base branch) is left out of M3. Settings.Type accepts only full or ui. Confirm, or schedule it.
+- Shared Redis with data.redis.prefix_env is not in M3: every task gets its own Redis container. Confirm, and say when a per-prefix Redis login is wanted.
+- When a UI-only task grows to full stack and memory is short, it fails with the reason instead of asking first (spec §9). Confirm that this is acceptable until milestone 4.
+- A shared backend that has users is not updated to a newer base commit. A new one starts only once its users are gone (contract §5.2 ponytail). Confirm, or require in-place update when no UI task is working.
+- Growth is detected only from the agent's file_changed events. A file changed by a shell command is not seen; the shared backend still never runs it. Confirm the trade-off.
+- The backend URL a UI-only task gets has a path prefix (`<code port>/backend/<task>/<secret>/<service>`). Apps that drop the path of their backend URL must use full stack. Check that MindForge's frontend keeps the path.
+- Data container images: `postgres:{version}-bookworm` and the pinned MinIO release `quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z` (AGPL; same pin as deploy/data). Confirm the images and the licence for this deployment.
+- The local cleanup ledger lives in DataDir, which is an emptyDir. It survives a runner crash but not a deleted pod. Decide whether the runner gets a small PVC.
+- Defaults to confirm: API ceilings of 8192 MiB memory and 20480 MiB disk per task, 20 queued tasks per person, runner `SHIPLOG_MAX_MEMORY_MIB=0` (no total memory limit unless the admin sets one, design suggests 60% of free memory).
+- Resolve uses the servers of the workspace's most recently seen runner. With several runners, the claiming runner's choices may differ from what resolve showed.
+- Still open from earlier milestones: kit visibility and licence, the shiplog licence, registries for the toolchain and agent images, installing deploy/data on the real cluster. Also the real-cluster checks in m3/tasks.md section 4 (data isolation of three tasks, killing the runner at every step, UI-only growth, fair turns), which need the owner or CI.
+
 ## Order
 
 **The dashboard comes first.** From milestone 1 on, everything is started and seen in the dashboard. Each milestone adds to the same screens, so there is always something real to use.

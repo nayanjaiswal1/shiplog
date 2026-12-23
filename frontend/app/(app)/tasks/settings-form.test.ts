@@ -71,6 +71,13 @@ describe("settingsSchema", () => {
     const env = Array.from({ length: 51 }, (_, i) => ({ name: `V${i}`, value: "" }));
     expect(issues(form({ env }))).toEqual(["env: Use at most 50 values."]);
   });
+
+  it("refuses env values that fit alone but not together", () => {
+    const env = Array.from({ length: 20 }, (_, i) => ({ name: `V${i}`, value: "a".repeat(4000) }));
+    expect(issues(form({ env }))).toEqual(["env: Keep all values together under 32 KiB."]);
+    expect(settingsInputSchema.safeParse(settingsBody(form({ env }))).success).toBe(false);
+    expect(issues(form({ env: env.slice(0, 7) }))).toEqual([]);
+  });
 });
 
 describe("mapFieldErrors", () => {

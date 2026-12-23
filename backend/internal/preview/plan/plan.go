@@ -38,6 +38,9 @@ const (
 	MinDiskMiB   = 1024
 	MaxEnv       = 50
 	MaxEnvValue  = 4096 // bytes
+	// MaxEnvBytes caps the JSON of all env values together, so the merged
+	// settings fit the tasks.settings column (64 KiB, migration 013).
+	MaxEnvBytes = 32 << 10
 )
 
 // Instance holds the install's defaults and ceilings (API environment).
@@ -192,6 +195,11 @@ func Merge(in Instance, layers ...Layer) (runnerapi.Settings, Sources, error) {
 			s.DiskMiB, src["disk_mib"] = *p.DiskMiB, l.Source
 		}
 	}
+	if n, err := envBytes(s.Env); err != nil {
+		return s, nil, err
+	} else if n > MaxEnvBytes {
+		return s, nil, fieldErr("settings.env", "all values together must be at most %d bytes as JSON", MaxEnvBytes)
+	}
 	if s.MemoryMiB > in.MaxMemoryMiB {
 		s.MemoryMiB, src["memory_mib"] = in.MaxMemoryMiB, SourceCeiling
 	}
@@ -199,6 +207,18 @@ func Merge(in Instance, layers ...Layer) (runnerapi.Settings, Sources, error) {
 		s.DiskMiB, src["disk_mib"] = in.MaxDiskMiB, SourceCeiling
 	}
 	return s, src, nil
+}
+
+// envBytes is the size of env as JSON, without HTML escapes (as the
+// browser's JSON.stringify counts it).
+func envBytes(env map[string]string) (int, error) {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(env); err != nil {
+		return 0, fmt.Errorf("plan: encode env: %w", err)
+	}
+	return b.Len() - 1, nil // Encode adds a newline
 }
 
 // InUI reports whether a repo path (relative to the repo root) is inside

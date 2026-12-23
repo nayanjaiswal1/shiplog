@@ -8,6 +8,7 @@ const MIN_MEMORY_MIB = 256;
 const MIN_DISK_MIB = 1024;
 export const MAX_ENV = 50;
 const MAX_ENV_VALUE = 4096; // bytes
+const MAX_ENV_BYTES = 32 << 10; // all values together, as JSON (plan.MaxEnvBytes)
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,99}$/;
 
 export type Instance = TaskLimitsView["instance"];
@@ -39,6 +40,8 @@ export interface SettingsInput {
 }
 
 const bytes = (s: string) => new TextEncoder().encode(s).length;
+const envTooBig = (env: Record<string, string>) => bytes(JSON.stringify(env)) > MAX_ENV_BYTES;
+const envTooBigMessage = `Keep all values together under ${MAX_ENV_BYTES / 1024} KiB.`;
 
 function mib(min: number, max: number | undefined, what: string) {
   return z
@@ -50,6 +53,8 @@ function mib(min: number, max: number | undefined, what: string) {
 }
 
 const blankRow = (r: { name: string; value: string }) => !r.name.trim() && !r.value;
+const envRecord = (rows: { name: string; value: string }[]) =>
+  Object.fromEntries(rows.filter((r) => !blankRow(r)).map((r) => [r.name.trim(), r.value]));
 
 /** Checks the settings as plan.Merge does, so most mistakes show before a request. */
 export function settingsSchema(instance?: Instance) {
@@ -75,6 +80,7 @@ export function settingsSchema(instance?: Instance) {
           if (r.value.includes("\0")) bad("value", "A value cannot contain a NUL character.");
           else if (bytes(r.value) > MAX_ENV_VALUE) bad("value", `Keep it under ${MAX_ENV_VALUE} bytes.`);
         });
+        if (envTooBig(envRecord(rows))) ctx.addIssue({ code: "custom", path: [], message: envTooBigMessage });
       }),
   });
 }
@@ -93,8 +99,8 @@ export function settingsBody(v: SettingsValues): SettingsInput | undefined {
   }
   if (v.memory_mib.trim()) out.memory_mib = Number(v.memory_mib.trim());
   if (v.disk_mib.trim()) out.disk_mib = Number(v.disk_mib.trim());
-  const env = v.env.filter((r) => !blankRow(r));
-  if (env.length) out.env = Object.fromEntries(env.map((r) => [r.name.trim(), r.value]));
+  const env = envRecord(v.env);
+  if (Object.keys(env).length) out.env = env;
   return Object.keys(out).length ? out : undefined;
 }
 
@@ -151,6 +157,7 @@ export const settingsInputSchema = z
     env: z
       .record(z.string().regex(ENV_NAME), z.string().max(MAX_ENV_VALUE))
       .refine((e) => Object.keys(e).length <= MAX_ENV)
+      .refine((e) => !envTooBig(e), envTooBigMessage)
       .optional(),
     memory_mib: z.number().int().min(MIN_MEMORY_MIB).max(16777216).optional(),
     disk_mib: z.number().int().min(MIN_DISK_MIB).max(16777216).optional(),

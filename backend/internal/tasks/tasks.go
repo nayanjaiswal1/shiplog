@@ -329,7 +329,9 @@ func (s *Service) Get(ctx context.Context, cur workspaces.Current, userID, id st
 	}
 	if runnerID != nil {
 		d.Runner = &RunnerRef{ID: *runnerID, Name: *runnerName, Online: runnerOnline != nil && *runnerOnline}
-		if sum.State == runnerapi.StateReady && *previewTmpl != "" {
+		// A shared backend has no public link (contract §5.2): the runner
+		// registers no route for it.
+		if sum.State == runnerapi.StateReady && sum.Kind == runnerapi.KindTask && *previewTmpl != "" {
 			d.PreviewURL = previewURL(*previewTmpl, previewHost)
 		}
 	}
@@ -338,7 +340,7 @@ func (s *Service) Get(ctx context.Context, cur workspaces.Current, userID, id st
 	}
 	d.CanDelete = cur.CanManage() || (createdBy != nil && *createdBy == userID)
 	d.CanApprove = cur.CanManage() && d.Config != nil && !d.Config.Approved && sum.Project != nil
-	d.CanMessage = canMessage(cur, userID, createdBy)
+	d.CanMessage = canMessage(cur, userID, sum.Kind, createdBy)
 	if d.Agent, err = s.taskAgent(ctx, id); err != nil {
 		return d, err
 	}
@@ -773,21 +775,21 @@ func (s *Service) Delete(ctx context.Context, cur workspaces.Current, userID, id
 // Open returns a link that signs the caller in to a ready preview for
 // runnerapi.TicketTTL.
 func (s *Service) Open(ctx context.Context, cur workspaces.Current, userID, id string, now time.Time) (string, error) {
-	var state, desired, host, keyEnc string
+	var state, desired, host, keyEnc, kind string
 	var tmpl *string
 	err := s.pool.QueryRow(ctx,
-		`SELECT t.state, t.desired, t.preview_host, t.preview_key_enc, r.preview_url FROM tasks t
+		`SELECT t.state, t.desired, t.preview_host, t.preview_key_enc, r.preview_url, t.kind FROM tasks t
 		 LEFT JOIN projects p ON p.id = t.project_id
 		 LEFT JOIN runners r ON r.id = t.runner_id
 		 WHERE `+visibleTask+` AND t.id = $4`,
-		cur.ID, userID, cur.CanManage(), id).Scan(&state, &desired, &host, &keyEnc, &tmpl)
+		cur.ID, userID, cur.CanManage(), id).Scan(&state, &desired, &host, &keyEnc, &tmpl, &kind)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", ErrNotFound
 	}
 	if err != nil {
 		return "", fmt.Errorf("tasks: load for open: %w", err)
 	}
-	if state != runnerapi.StateReady || desired != runnerapi.DesiredRunning || tmpl == nil || *tmpl == "" {
+	if kind != runnerapi.KindTask || state != runnerapi.StateReady || desired != runnerapi.DesiredRunning || tmpl == nil || *tmpl == "" {
 		return "", ErrNotReady
 	}
 	key, err := s.previewKey(keyEnc)

@@ -619,9 +619,14 @@ const archiveTimeout = 30 * time.Minute
 func (s *Service) Code(ctx context.Context, c caller, taskID string) (io.ReadCloser, error) {
 	var workspaceID, repo, commit string
 	var createdBy *string
+	// A shared backend has no creator; it reads the repo as the creator of
+	// its oldest open user, which also works in user-token mode (no App
+	// installation), where Create read the commit with that user's token.
 	err := s.pool.QueryRow(ctx,
-		`SELECT workspace_id::text, repo, commit_sha, created_by::text FROM tasks
-		 WHERE id = $1 AND runner_id = $2 AND state <> 'closed'`, taskID, c.ID,
+		`SELECT t.workspace_id::text, t.repo, t.commit_sha, COALESCE(t.created_by,
+		   (SELECT u.created_by FROM tasks u WHERE u.backend_task_id = t.id AND u.state <> 'closed'
+		      AND u.desired = 'running' AND u.created_by IS NOT NULL ORDER BY u.created_at LIMIT 1))::text
+		 FROM tasks t WHERE t.id = $1 AND t.runner_id = $2 AND t.state <> 'closed'`, taskID, c.ID,
 	).Scan(&workspaceID, &repo, &commit, &createdBy)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
