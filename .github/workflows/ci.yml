@@ -134,6 +134,8 @@ jobs:
           - { component: backend, context: backend, target: "" }
           - { component: frontend, context: frontend, target: "" }
           - { component: runner, context: backend, target: runner }
+          # Default image of task services and Jobs (SHIPLOG_DEFAULT_IMAGE), runner's ToolImage.
+          - { component: toolchain, context: deploy/toolchain, target: "" }
     steps:
       - uses: actions/checkout@v4
       - id: kit

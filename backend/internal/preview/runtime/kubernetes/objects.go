@@ -41,6 +41,15 @@ const (
 	codeDir = "/code"
 	homeDir = "/home/sl"
 	tmpDir  = "/tmp"
+	// packDir holds the code and home volumes a second time, as "code" and
+	// "home", where the prepared archive is unpacked and the upload packed.
+	packDir = "/pack"
+
+	// labelJob names the Job a pod or Secret belongs to.
+	labelJob = "shiplog.dev/job"
+	// labelDataPart marks the shared data pods (deploy/data) task pods may reach.
+	labelDataPart = "app.kubernetes.io/part-of"
+	dataPartOf    = "shiplog-data"
 
 	userID int64 = 1000
 
@@ -82,10 +91,33 @@ done
 echo "network rules active after $n tries"
 `
 
-// codeScript downloads the task's code and unpacks it into /code. A short
-// or broken download fails gzip, so the pipe needs no pipefail.
+// codeScript unpacks the prepared archive, when there is one, into /code
+// and $HOME (its top folders "code/" and "home/" land on those volumes
+// under /pack), then the task's code over it into /code. A short or broken
+// download fails gzip, so the pipes need no pipefail.
 const codeScript = `set -e
+if [ -n "${PREPARED_URL:-}" ]; then
+  wget -q -O - "$PREPARED_URL" | tar xzf - -C ` + packDir + `
+fi
 wget -q -O - "$CODE_URL" | tar xzf - --strip-components=1 -C ` + codeDir + `
+`
+
+// uploadScript packs what a Job's Run added: every file under /code that
+// the code archive does not hold, as "code/...", and all of $HOME, as
+// "home/...", streamed to UPLOAD_URL as a gzip tar. curl -T - sends it
+// chunked; --data-binary @- would hold the whole archive in memory first.
+// A failed tar (no pipefail in sh) leaves a truncated gzip, which the
+// runner's check refuses. ponytail: a file name with a newline breaks the
+// line-based lists; the runner's check then refuses or misses that file.
+const uploadScript = `set -e
+export LC_ALL=C
+curl -fsS "$CODE_URL" | tar tzf - > /tmp/code-names
+sed -e 's|^[^/]*/||' -e 's|/$||' -e '/^$/d' /tmp/code-names | sort -u > /tmp/code-files
+cd ` + packDir + `/code
+find . ! -type d | sed 's|^\./||' | sort -u > /tmp/all-files
+comm -23 /tmp/all-files /tmp/code-files | sed 's|^|code/|' > /tmp/pack-list
+echo home >> /tmp/pack-list
+tar czf - -C ` + packDir + ` -T /tmp/pack-list | curl -fsS -X POST -T - -H 'Content-Type: application/gzip' "$UPLOAD_URL"
 `
 
 // probeScript is the start-up isolation check: wait-for-rules must finish
@@ -172,6 +204,8 @@ func tcpPort(p int32) *networkingv1ac.NetworkPolicyPortApplyConfiguration {
 	return networkingv1ac.NetworkPolicyPort().WithProtocol(corev1.ProtocolTCP).WithPort(intstr.FromInt32(p))
 }
 
+// networkPolicyAC is the task's "default" rule. With a DataNamespace, task
+// pods may also reach the shared data pods there, on 5432 and 9000 only.
 func networkPolicyAC(ns string, labels map[string]string, set Settings) *networkingv1ac.NetworkPolicyApplyConfiguration {
 	sameNS := networkingv1ac.NetworkPolicyPeer().WithPodSelector(metav1ac.LabelSelector())
 	runner := networkingv1ac.NetworkPolicyPeer().
@@ -183,6 +217,22 @@ func networkPolicyAC(ns string, labels map[string]string, set Settings) *network
 	internet := networkingv1ac.NetworkPolicyPeer().
 		WithIPBlock(networkingv1ac.IPBlock().WithCIDR("0.0.0.0/0").WithExcept(blockedRanges...))
 
+	egress := []*networkingv1ac.NetworkPolicyEgressRuleApplyConfiguration{
+		networkingv1ac.NetworkPolicyEgressRule().WithTo(dns).WithPorts(
+			networkingv1ac.NetworkPolicyPort().WithProtocol(corev1.ProtocolUDP).WithPort(intstr.FromInt32(53)),
+			tcpPort(53),
+		),
+		networkingv1ac.NetworkPolicyEgressRule().WithTo(runner).WithPorts(tcpPort(int32(set.CodePort))),
+		networkingv1ac.NetworkPolicyEgressRule().WithTo(sameNS),
+		networkingv1ac.NetworkPolicyEgressRule().WithTo(internet),
+	}
+	if set.DataNamespace != "" {
+		data := networkingv1ac.NetworkPolicyPeer().
+			WithNamespaceSelector(metav1ac.LabelSelector().WithMatchLabels(map[string]string{labelNSName: set.DataNamespace})).
+			WithPodSelector(metav1ac.LabelSelector().WithMatchLabels(map[string]string{labelDataPart: dataPartOf}))
+		egress = append(egress, networkingv1ac.NetworkPolicyEgressRule().WithTo(data).WithPorts(tcpPort(5432), tcpPort(9000)))
+	}
+
 	return networkingv1ac.NetworkPolicy(policyName, ns).WithLabels(labels).
 		WithSpec(networkingv1ac.NetworkPolicySpec().
 			WithPodSelector(metav1ac.LabelSelector()).
@@ -191,15 +241,7 @@ func networkPolicyAC(ns string, labels map[string]string, set Settings) *network
 				networkingv1ac.NetworkPolicyIngressRule().WithFrom(sameNS),
 				networkingv1ac.NetworkPolicyIngressRule().WithFrom(runner),
 			).
-			WithEgress(
-				networkingv1ac.NetworkPolicyEgressRule().WithTo(dns).WithPorts(
-					networkingv1ac.NetworkPolicyPort().WithProtocol(corev1.ProtocolUDP).WithPort(intstr.FromInt32(53)),
-					tcpPort(53),
-				),
-				networkingv1ac.NetworkPolicyEgressRule().WithTo(runner).WithPorts(tcpPort(int32(set.CodePort))),
-				networkingv1ac.NetworkPolicyEgressRule().WithTo(sameNS),
-				networkingv1ac.NetworkPolicyEgressRule().WithTo(internet),
-			))
+			WithEgress(egress...))
 }
 
 func serviceAC(ns string, labels map[string]string, svc runtime.Service) *corev1ac.ServiceApplyConfiguration {
@@ -225,8 +267,10 @@ func hardenedPod(spec *corev1ac.PodSpecApplyConfiguration) *corev1ac.PodSpecAppl
 			WithSeccompProfile(corev1ac.SeccompProfile().WithType(corev1.SeccompProfileTypeRuntimeDefault)))
 }
 
+// hardenedContainer sets what every container gets: no privilege, no
+// capabilities, and its last log lines as the termination message on error.
 func hardenedContainer(c *corev1ac.ContainerApplyConfiguration) *corev1ac.ContainerApplyConfiguration {
-	return c.WithSecurityContext(corev1ac.SecurityContext().
+	return c.WithTerminationMessagePolicy(corev1.TerminationMessageFallbackToLogsOnError).WithSecurityContext(corev1ac.SecurityContext().
 		WithAllowPrivilegeEscalation(false).
 		WithCapabilities(corev1ac.Capabilities().WithDrop("ALL")))
 }
@@ -259,25 +303,103 @@ func waitForRulesContainer(image string, api hostPort, tries, memMiB, cpuMilli, 
 		WithImage(image).
 		WithCommand("sh", "-c", waitForRulesScript).
 		WithEnv(env("API_HOST", api.Host, "API_PORT", strconv.Itoa(int(api.Port)), "MAX_TRIES", strconv.Itoa(tries))...).
-		WithTerminationMessagePolicy(corev1.TerminationMessageFallbackToLogsOnError).
 		WithResources(resources(memMiB, cpuMilli, min(50, cpuMilli), diskMiB, min(64, diskMiB))))
 }
 
-// share is one service's part of the namespace limits; validate makes
-// sure every part is large enough.
+// share is one pod's part of the namespace limits; validate makes sure
+// every part is large enough.
 type share struct {
 	CPUMilli int
 	DiskMiB  int
 }
 
-func shareOf(lim runtime.Limits, services int) share {
-	return share{CPUMilli: lim.CPUMilli / services, DiskMiB: lim.DiskMiB / services}
+// shareOf splits the limits over the task's pods (services and Jobs).
+func shareOf(lim runtime.Limits, pods int) share {
+	pods = max(pods, 1)
+	return share{CPUMilli: lim.CPUMilli / pods, DiskMiB: lim.DiskMiB / pods}
 }
 
-func deploymentAC(ns string, labels map[string]string, s runtime.Spec, svc runtime.Service, sh share, api hostPort, helperImage string) *appsv1ac.DeploymentApplyConfiguration {
+func mount(volume, at string) *corev1ac.VolumeMountApplyConfiguration {
+	return corev1ac.VolumeMount().WithName(volume).WithMountPath(at)
+}
+
+// workMounts are the volumes of a container that runs the project's
+// commands; code is false for a NoCode service.
+func workMounts(code bool) []*corev1ac.VolumeMountApplyConfiguration {
+	m := []*corev1ac.VolumeMountApplyConfiguration{mount("home", homeDir), mount("tmp", tmpDir)}
+	if code {
+		m = append([]*corev1ac.VolumeMountApplyConfiguration{mount("code", codeDir)}, m...)
+	}
+	return m
+}
+
+// homeEnv is HOME followed by the given variables, sorted; a HOME among them
+// replaces the default.
+func homeEnv(vars map[string]string) []*corev1ac.EnvVarApplyConfiguration {
+	envs := env("HOME", homeDir)
+	for _, k := range slices.Sorted(maps.Keys(vars)) {
+		if k == "HOME" {
+			envs[0].WithValue(vars[k])
+			continue
+		}
+		envs = append(envs, corev1ac.EnvVar().WithName(k).WithValue(vars[k]))
+	}
+	return envs
+}
+
+// podParts are the settings shared by a service's and a Job's pod.
+type podParts struct {
+	spec    runtime.Spec
+	api     hostPort
+	helper  string
+	sh      share
+	memMiB  int  // the pod's main container memory
+	code    bool // has the code volume and code init container
+	prepare bool // the code init container also unpacks Spec.PreparedURL
+}
+
+func (p podParts) initCPU() int { return min(initCPUMilli, p.sh.CPUMilli) }
+func (p podParts) initMem() int { return min(initMemoryMiB, p.memMiB) }
+
+// podSpec is the hardened pod with its volumes and init containers
+// (wait-for-rules, then code when the pod has code); callers add the rest.
+func (p podParts) podSpec() *corev1ac.PodSpecApplyConfiguration {
+	inits := []*corev1ac.ContainerApplyConfiguration{
+		waitForRulesContainer(p.helper, p.api, waitTriesTask, p.initMem(), p.initCPU(), p.sh.DiskMiB),
+	}
+	vols := []*corev1ac.VolumeApplyConfiguration{
+		corev1ac.Volume().WithName("home").WithEmptyDir(corev1ac.EmptyDirVolumeSource().WithSizeLimit(mib(p.sh.DiskMiB / 4))),
+		corev1ac.Volume().WithName("tmp").WithEmptyDir(corev1ac.EmptyDirVolumeSource().WithSizeLimit(mib(p.sh.DiskMiB / 4))),
+	}
+	if p.code {
+		envs := env("CODE_URL", p.spec.CodeURL)
+		mounts := []*corev1ac.VolumeMountApplyConfiguration{mount("code", codeDir)}
+		if p.prepare && p.spec.PreparedURL != "" {
+			envs = append(envs, env("PREPARED_URL", p.spec.PreparedURL)...)
+			mounts = append(mounts, mount("code", packDir+"/code"), mount("home", packDir+"/home"))
+		}
+		inits = append(inits, hardenedContainer(corev1ac.Container().
+			WithName("code").
+			WithImage(p.helper).
+			WithCommand("sh", "-c", codeScript).
+			WithEnv(envs...).
+			WithVolumeMounts(mounts...).
+			WithResources(resources(p.initMem(), p.initCPU(), min(50, p.initCPU()), p.sh.DiskMiB, min(64, p.sh.DiskMiB)))))
+		vols = append([]*corev1ac.VolumeApplyConfiguration{
+			corev1ac.Volume().WithName("code").WithEmptyDir(corev1ac.EmptyDirVolumeSource().WithSizeLimit(mib(p.sh.DiskMiB / 2))),
+		}, vols...)
+	}
+	return hardenedPod(corev1ac.PodSpec()).WithInitContainers(inits...).WithVolumes(vols...)
+}
+
+// mainResources are the limits of a container running the project's
+// commands.
+func (p podParts) mainResources() *corev1ac.ResourceRequirementsApplyConfiguration {
+	return resources(p.memMiB, p.sh.CPUMilli, min(100, p.sh.CPUMilli), p.sh.DiskMiB, min(64, p.sh.DiskMiB))
+}
+
+func deploymentAC(ns string, labels map[string]string, svc runtime.Service, parts podParts) *appsv1ac.DeploymentApplyConfiguration {
 	port := int32(svc.Port)
-	initCPU := min(initCPUMilli, sh.CPUMilli)
-	initMem := min(initMemoryMiB, svc.MemoryMiB)
 
 	var handler func(*corev1ac.ProbeApplyConfiguration) *corev1ac.ProbeApplyConfiguration
 	if svc.ReadyPath != "" {
@@ -292,55 +414,28 @@ func deploymentAC(ns string, labels map[string]string, s runtime.Spec, svc runti
 	const period = 5
 	startupTries := int32((svc.ReadySecs + period - 1) / period)
 
-	envs := env("HOME", homeDir)
-	for _, k := range slices.Sorted(maps.Keys(svc.Env)) {
-		if k == "HOME" {
-			envs[0].WithValue(svc.Env[k])
-			continue
-		}
-		envs = append(envs, corev1ac.EnvVar().WithName(k).WithValue(svc.Env[k]))
+	dir := "/"
+	if !svc.NoCode {
+		dir = path.Join(codeDir, svc.Dir)
 	}
-
 	main := hardenedContainer(corev1ac.Container().
 		WithName("app").
 		WithImage(svc.Image).
 		WithCommand("sh", "-c", svc.Run).
-		WithWorkingDir(path.Join(codeDir, svc.Dir)).
-		WithEnv(envs...).
+		WithWorkingDir(dir).
+		WithEnv(homeEnv(svc.Env)...).
 		WithPorts(corev1ac.ContainerPort().WithName("http").WithContainerPort(port).WithProtocol(corev1.ProtocolTCP)).
-		WithVolumeMounts(
-			corev1ac.VolumeMount().WithName("code").WithMountPath(codeDir),
-			corev1ac.VolumeMount().WithName("home").WithMountPath(homeDir),
-			corev1ac.VolumeMount().WithName("tmp").WithMountPath(tmpDir),
-		).
-		WithResources(resources(svc.MemoryMiB, sh.CPUMilli, min(100, sh.CPUMilli), sh.DiskMiB, min(64, sh.DiskMiB))).
+		WithVolumeMounts(workMounts(!svc.NoCode)...).
+		WithResources(parts.mainResources()).
 		WithReadinessProbe(handler(corev1ac.Probe()).WithPeriodSeconds(period).WithFailureThreshold(3)).
 		WithStartupProbe(handler(corev1ac.Probe()).WithPeriodSeconds(period).WithFailureThreshold(startupTries)))
-
-	code := hardenedContainer(corev1ac.Container().
-		WithName("code").
-		WithImage(helperImage).
-		WithCommand("sh", "-c", codeScript).
-		WithEnv(env("CODE_URL", s.CodeURL)...).
-		WithVolumeMounts(corev1ac.VolumeMount().WithName("code").WithMountPath(codeDir)).
-		WithTerminationMessagePolicy(corev1.TerminationMessageFallbackToLogsOnError).
-		WithResources(resources(initMem, initCPU, min(50, initCPU), sh.DiskMiB, min(64, sh.DiskMiB))))
-
-	pod := hardenedPod(corev1ac.PodSpec()).
-		WithInitContainers(waitForRulesContainer(helperImage, api, waitTriesTask, initMem, initCPU, sh.DiskMiB), code).
-		WithContainers(main).
-		WithVolumes(
-			corev1ac.Volume().WithName("code").WithEmptyDir(corev1ac.EmptyDirVolumeSource().WithSizeLimit(mib(sh.DiskMiB/2))),
-			corev1ac.Volume().WithName("home").WithEmptyDir(corev1ac.EmptyDirVolumeSource().WithSizeLimit(mib(sh.DiskMiB/4))),
-			corev1ac.Volume().WithName("tmp").WithEmptyDir(corev1ac.EmptyDirVolumeSource().WithSizeLimit(mib(sh.DiskMiB/4))),
-		)
 
 	return appsv1ac.Deployment(svc.Name, ns).WithLabels(labels).
 		WithSpec(appsv1ac.DeploymentSpec().
 			WithReplicas(1).
 			WithStrategy(appsv1ac.DeploymentStrategy().WithType(appsv1.RecreateDeploymentStrategyType)).
 			WithSelector(metav1ac.LabelSelector().WithMatchLabels(labels)).
-			WithTemplate(corev1ac.PodTemplateSpec().WithLabels(labels).WithSpec(pod)))
+			WithTemplate(corev1ac.PodTemplateSpec().WithLabels(labels).WithSpec(parts.podSpec().WithContainers(main))))
 }
 
 // probePodAC is the CheckIsolation pod: the wait-for-rules loop, bounded,

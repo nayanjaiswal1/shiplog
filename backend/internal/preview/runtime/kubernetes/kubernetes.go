@@ -1,7 +1,8 @@
 // Package kubernetes runs tasks in Kubernetes: one namespace per task with
 // its quota, limit defaults, network rules and Pod Security level, then a
-// Deployment and a ClusterIP Service for each service. Every object is made
-// with server-side apply, so Ensure repeats safely.
+// Deployment and a ClusterIP Service for each service and a batch Job for
+// each Job. Every object but Jobs and their Secrets (created once, never
+// changed) is made with server-side apply, so Ensure repeats safely.
 package kubernetes
 
 import (
@@ -94,6 +95,14 @@ func New(client k8s.Interface, s Settings) (*Runtime, error) {
 	if s.HelperImage == "" {
 		s.HelperImage = DefaultHelperImage
 	}
+	if strings.ContainsAny(s.HelperImage+s.ToolImage, " \t\r\n") {
+		return nil, errors.New("kubernetes runtime: image names may not contain spaces")
+	}
+	if s.DataNamespace != "" {
+		if errs := validation.IsDNS1123Label(s.DataNamespace); len(errs) > 0 {
+			return nil, fmt.Errorf("kubernetes runtime: data namespace %q: %s", s.DataNamespace, strings.Join(errs, "; "))
+		}
+	}
 	s.Defaults = fill(s.Defaults, runtime.Limits{MemoryMiB: 4096, CPUMilli: 4000, Pods: 20, DiskMiB: 10240})
 	if s.Defaults.MemoryMiB < 0 || s.Defaults.CPUMilli < 0 || s.Defaults.Pods < 0 || s.Defaults.DiskMiB < 0 {
 		return nil, errors.New("kubernetes runtime: negative default limits")
@@ -135,20 +144,20 @@ func (r *Runtime) validate(s runtime.Spec) (runtime.Limits, error) {
 	if errs := validation.IsDNS1123Label(s.Namespace); len(errs) > 0 {
 		return runtime.Limits{}, fmt.Errorf("namespace %q: %s", s.Namespace, strings.Join(errs, "; "))
 	}
-	if u, err := url.Parse(s.CodeURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if !httpURL(s.CodeURL) {
 		return runtime.Limits{}, errors.New("code url must be an http(s) URL")
 	}
-	lim := fill(s.Limits, r.set.Defaults)
-	n := len(s.Services)
-	if n == 0 {
-		return lim, errors.New("no services")
+	if s.PreparedURL != "" && !httpURL(s.PreparedURL) {
+		return runtime.Limits{}, errors.New("prepared url must be an http(s) URL")
 	}
+	lim := fill(s.Limits, r.set.Defaults)
+	n := len(s.Services) + len(s.Jobs)
 	if n > lim.Pods {
-		return lim, fmt.Errorf("%d services, at most %d pods", n, lim.Pods)
+		return lim, fmt.Errorf("%d services and jobs, at most %d pods", n, lim.Pods)
 	}
 	sh := shareOf(lim, n)
-	if sh.CPUMilli < 10 || sh.DiskMiB < 64 {
-		return lim, fmt.Errorf("limits too small for %d services: %d millicores and %d MiB disk each", n, sh.CPUMilli, sh.DiskMiB)
+	if n > 0 && (sh.CPUMilli < 10 || sh.DiskMiB < 64) {
+		return lim, fmt.Errorf("limits too small for %d pods: %d millicores and %d MiB disk each", n, sh.CPUMilli, sh.DiskMiB)
 	}
 	seen := map[string]bool{}
 	mem := 0
@@ -167,6 +176,8 @@ func (r *Runtime) validate(s runtime.Spec) (runtime.Limits, error) {
 			return lim, fmt.Errorf("service %s: empty run", svc.Name)
 		case svc.Port < 1 || svc.Port > 65535:
 			return lim, fmt.Errorf("service %s: port %d out of range", svc.Name, svc.Port)
+		case svc.NoCode && svc.Dir != "":
+			return lim, fmt.Errorf("service %s: dir is set but the service has no code", svc.Name)
 		case svc.Dir != "" && (path.IsAbs(svc.Dir) || path.Clean(svc.Dir) != svc.Dir || svc.Dir == ".." || strings.HasPrefix(svc.Dir, "../")):
 			return lim, fmt.Errorf("service %s: dir %q must be a clean relative path inside the repo", svc.Name, svc.Dir)
 		case svc.ReadyPath != "" && !strings.HasPrefix(svc.ReadyPath, "/"):
@@ -176,17 +187,75 @@ func (r *Runtime) validate(s runtime.Spec) (runtime.Limits, error) {
 		case svc.MemoryMiB < 16:
 			return lim, fmt.Errorf("service %s: memory %d MiB is below 16", svc.Name, svc.MemoryMiB)
 		}
-		for k := range svc.Env {
-			if errs := validation.IsEnvVarName(k); len(errs) > 0 {
-				return lim, fmt.Errorf("service %s: env %q: %s", svc.Name, k, strings.Join(errs, "; "))
-			}
+		if err := envNames(svc.Env); err != nil {
+			return lim, fmt.Errorf("service %s: %w", svc.Name, err)
 		}
 		mem += svc.MemoryMiB
 	}
+	seen = map[string]bool{}
+	for _, j := range s.Jobs {
+		if err := r.validateJob(j, seen); err != nil {
+			return lim, err
+		}
+		mem += j.MemoryMiB
+	}
 	if mem > lim.MemoryMiB {
-		return lim, fmt.Errorf("services need %d MiB, the task limit is %d MiB", mem, lim.MemoryMiB)
+		return lim, fmt.Errorf("services and jobs need %d MiB, the task limit is %d MiB", mem, lim.MemoryMiB)
 	}
 	return lim, nil
+}
+
+// maxJobName keeps Job names, and the pod names made from them, short.
+const maxJobName = 40
+
+func (r *Runtime) validateJob(j runtime.Job, seen map[string]bool) error {
+	if errs := validation.IsDNS1123Label(j.Name); len(errs) > 0 || len(j.Name) > maxJobName {
+		return fmt.Errorf("job %q: must be a DNS label of at most %d characters", j.Name, maxJobName)
+	}
+	if seen[j.Name] {
+		return fmt.Errorf("job %q twice", j.Name)
+	}
+	seen[j.Name] = true
+	switch {
+	case j.Image == "" || strings.ContainsAny(j.Image, " \t\r\n"):
+		return fmt.Errorf("job %s: bad image %q", j.Name, j.Image)
+	case strings.TrimSpace(j.Run) == "":
+		return fmt.Errorf("job %s: empty run", j.Name)
+	case j.MemoryMiB < 16:
+		return fmt.Errorf("job %s: memory %d MiB is below 16", j.Name, j.MemoryMiB)
+	case j.TimeoutSecs < 1:
+		return fmt.Errorf("job %s: timeout must be positive", j.Name)
+	case j.UploadURL != "" && !httpURL(j.UploadURL):
+		return fmt.Errorf("job %s: upload url must be an http(s) URL", j.Name)
+	case j.UploadURL != "" && r.set.ToolImage == "":
+		return fmt.Errorf("job %s: uploads need the runtime's tool image, which is not set", j.Name)
+	}
+	if err := envNames(j.Env); err != nil {
+		return fmt.Errorf("job %s: %w", j.Name, err)
+	}
+	if err := envNames(j.SecretEnv); err != nil {
+		return fmt.Errorf("job %s: secret %w", j.Name, err)
+	}
+	for k := range j.SecretEnv {
+		if _, ok := j.Env[k]; ok || k == "HOME" {
+			return fmt.Errorf("job %s: %s is both a secret and a plain variable", j.Name, k)
+		}
+	}
+	return nil
+}
+
+func envNames(vars map[string]string) error {
+	for k := range vars {
+		if errs := validation.IsEnvVarName(k); len(errs) > 0 {
+			return fmt.Errorf("env %q: %s", k, strings.Join(errs, "; "))
+		}
+	}
+	return nil
+}
+
+func httpURL(s string) bool {
+	u, err := url.Parse(s)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
 }
 
 // serviceAddress finds a Service's ClusterIP and the port named portName
@@ -262,7 +331,10 @@ func (r *Runtime) Ensure(ctx context.Context, s runtime.Spec) error {
 		return fmt.Errorf("ensure %s: apply network policy: %w", s.Namespace, err)
 	}
 
-	sh := shareOf(lim, len(s.Services))
+	sh := shareOf(lim, len(s.Services)+len(s.Jobs))
+	parts := func(memMiB int, code, prepare bool) podParts {
+		return podParts{spec: s, api: api, helper: r.set.HelperImage, sh: sh, memMiB: memMiB, code: code, prepare: prepare}
+	}
 	want := map[string]bool{}
 	for _, svc := range s.Services {
 		want[svc.Name] = true
@@ -270,11 +342,18 @@ func (r *Runtime) Ensure(ctx context.Context, s runtime.Spec) error {
 		if _, err := cv1.Services(s.Namespace).Apply(ctx, serviceAC(s.Namespace, l, svc), applyOpts()); err != nil {
 			return fmt.Errorf("ensure %s: apply service %s: %w", s.Namespace, svc.Name, err)
 		}
-		if _, err := r.c.AppsV1().Deployments(s.Namespace).Apply(ctx, deploymentAC(s.Namespace, l, s, svc, sh, api, r.set.HelperImage), applyOpts()); err != nil {
+		dep := deploymentAC(s.Namespace, l, svc, parts(svc.MemoryMiB, !svc.NoCode, true))
+		if _, err := r.c.AppsV1().Deployments(s.Namespace).Apply(ctx, dep, applyOpts()); err != nil {
 			return fmt.Errorf("ensure %s: apply deployment %s: %w", s.Namespace, svc.Name, err)
 		}
 	}
-	return r.prune(ctx, s, want)
+	if err := r.prune(ctx, s, want); err != nil {
+		return err
+	}
+	if err := r.ensureJobs(ctx, s, func(memMiB int, prepare bool) podParts { return parts(memMiB, true, prepare) }); err != nil {
+		return fmt.Errorf("ensure %s: %w", s.Namespace, err)
+	}
+	return nil
 }
 
 // bind gives the runner its task rights in ns (see taskRole).
@@ -338,7 +417,7 @@ func (r *Runtime) prune(ctx context.Context, s runtime.Spec, want map[string]boo
 
 // Status reports the namespace's services and their problems.
 func (r *Runtime) Status(ctx context.Context, namespace string) (runtime.Status, error) {
-	st := runtime.Status{Ready: map[string]bool{}, Problems: []string{}, Waiting: []string{}}
+	st := runtime.Status{Ready: map[string]bool{}, Problems: []string{}, Waiting: []string{}, Jobs: map[string]runtime.JobStatus{}}
 	ns, err := r.c.CoreV1().Namespaces().Get(ctx, namespace, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return st, nil
@@ -371,6 +450,9 @@ func (r *Runtime) Status(ctx context.Context, namespace string) (runtime.Status,
 	pods, err := r.c.CoreV1().Pods(namespace).List(ctx, opts)
 	if err != nil {
 		return st, fmt.Errorf("status %s: list pods: %w", namespace, err)
+	}
+	if st.Jobs, err = r.jobStatuses(ctx, namespace, opts, pods.Items); err != nil {
+		return st, fmt.Errorf("status %s: %w", namespace, err)
 	}
 	for _, p := range pods.Items {
 		for _, m := range podProblems(&p) {
@@ -423,14 +505,23 @@ func pullProblem(prefix string, w *corev1.ContainerStateWaiting, image string) (
 
 // podProblems turns container states into short messages, such as
 // "web: CrashLoopBackOff: exit 1" or "web: init wait-for-rules: exit 1: ...".
+// A Job's pod ("job <name>: ...") reports only what keeps it from starting:
+// how it ended is its JobStatus.
 func podProblems(p *corev1.Pod) []problem {
 	svc := p.Labels[runtime.LabelService]
+	job := p.Labels[labelJob]
+	if job != "" {
+		svc = "job " + job
+	}
 	var out []problem
 	add := func(s string) { out = append(out, problem{text: s}) }
 	for _, c := range p.Status.InitContainerStatuses {
 		prefix := svc + ": init " + c.Name
 		if pp, ok := pullProblem(prefix+": ", c.State.Waiting, c.Image); ok {
 			out = append(out, pp)
+			continue
+		}
+		if job != "" {
 			continue
 		}
 		t := c.State.Terminated
@@ -445,6 +536,9 @@ func podProblems(p *corev1.Pod) []problem {
 		prefix := svc + ": "
 		if pp, ok := pullProblem(prefix, c.State.Waiting, c.Image); ok {
 			out = append(out, pp)
+			continue
+		}
+		if job != "" {
 			continue
 		}
 		switch w := c.State.Waiting; {

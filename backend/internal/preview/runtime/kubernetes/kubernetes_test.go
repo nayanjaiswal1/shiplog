@@ -43,8 +43,13 @@ func clusterServices() []k8sruntime.Object {
 
 func newTest(t *testing.T, objs ...k8sruntime.Object) (*Runtime, *fake.Clientset) {
 	t.Helper()
+	return newTestWith(t, Settings{Instance: testInstance, RunnerNamespace: "shiplog-runner", CodePort: 8081}, objs...)
+}
+
+func newTestWith(t *testing.T, set Settings, objs ...k8sruntime.Object) (*Runtime, *fake.Clientset) {
+	t.Helper()
 	c := fake.NewClientset(append(clusterServices(), objs...)...)
-	r, err := New(c, Settings{Instance: testInstance, RunnerNamespace: "shiplog-runner", CodePort: 8081})
+	r, err := New(c, set)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -335,16 +340,35 @@ func TestEnsureRejects(t *testing.T) {
 	for name, change := range map[string]func(*runtime.Spec){
 		"other instance":  func(s *runtime.Spec) { s.Instance = "zz99zz99" },
 		"wrong namespace": func(s *runtime.Spec) { s.Namespace = "default" },
-		"no services":     func(s *runtime.Spec) { s.Services = nil },
-		"dir escapes":     func(s *runtime.Spec) { s.Services[0].Dir = "../etc" },
-		"absolute dir":    func(s *runtime.Spec) { s.Services[0].Dir = "/etc" },
-		"same name":       func(s *runtime.Spec) { s.Services[1].Name = "web" },
-		"bad name":        func(s *runtime.Spec) { s.Services[0].Name = "Web_1" },
-		"memory over":     func(s *runtime.Spec) { s.Services[0].MemoryMiB = 4096 },
-		"bad env":         func(s *runtime.Spec) { s.Services[0].Env = map[string]string{"A=B": "x"} },
-		"code url":        func(s *runtime.Spec) { s.CodeURL = "file:///etc/passwd" },
-		"port":            func(s *runtime.Spec) { s.Services[0].Port = 70000 },
-		"ready path":      func(s *runtime.Spec) { s.Services[0].ReadyPath = "health" },
+		"prepared url":    func(s *runtime.Spec) { s.PreparedURL = "ftp://x/y" },
+		"nocode with dir": func(s *runtime.Spec) { s.Services[1].NoCode = true; s.Services[1].Dir = "x" },
+		"job name long":   func(s *runtime.Spec) { s.Jobs = []runtime.Job{okJob(strings.Repeat("a", 41))} },
+		"job twice":       func(s *runtime.Spec) { s.Jobs = []runtime.Job{okJob("a"), okJob("a")} },
+		"job no run":      func(s *runtime.Spec) { j := okJob("a"); j.Run = " "; s.Jobs = []runtime.Job{j} },
+		"job timeout":     func(s *runtime.Spec) { j := okJob("a"); j.TimeoutSecs = 0; s.Jobs = []runtime.Job{j} },
+		"job memory over": func(s *runtime.Spec) { j := okJob("a"); j.MemoryMiB = 600; s.Jobs = []runtime.Job{j} },
+		"job secret env": func(s *runtime.Spec) {
+			j := okJob("a")
+			j.SecretEnv = map[string]string{"A=B": "x"}
+			s.Jobs = []runtime.Job{j}
+		},
+		"job secret twice": func(s *runtime.Spec) {
+			j := okJob("a")
+			j.Env, j.SecretEnv = map[string]string{"T": "1"}, map[string]string{"T": "2"}
+			s.Jobs = []runtime.Job{j}
+		},
+		"job upload url": func(s *runtime.Spec) { j := okJob("a"); j.UploadURL = "file:///x"; s.Jobs = []runtime.Job{j} },
+		// The test runtime has no tool image.
+		"upload without tool image": func(s *runtime.Spec) { j := okJob("a"); j.UploadURL = "http://r/up"; s.Jobs = []runtime.Job{j} },
+		"dir escapes":               func(s *runtime.Spec) { s.Services[0].Dir = "../etc" },
+		"absolute dir":              func(s *runtime.Spec) { s.Services[0].Dir = "/etc" },
+		"same name":                 func(s *runtime.Spec) { s.Services[1].Name = "web" },
+		"bad name":                  func(s *runtime.Spec) { s.Services[0].Name = "Web_1" },
+		"memory over":               func(s *runtime.Spec) { s.Services[0].MemoryMiB = 4096 },
+		"bad env":                   func(s *runtime.Spec) { s.Services[0].Env = map[string]string{"A=B": "x"} },
+		"code url":                  func(s *runtime.Spec) { s.CodeURL = "file:///etc/passwd" },
+		"port":                      func(s *runtime.Spec) { s.Services[0].Port = 70000 },
+		"ready path":                func(s *runtime.Spec) { s.Services[0].ReadyPath = "health" },
 	} {
 		s := twoServices()
 		change(&s)
@@ -360,6 +384,8 @@ func TestNewRejects(t *testing.T) {
 		"instance":  {Instance: "ABC", RunnerNamespace: "r", CodePort: 8081},
 		"namespace": {Instance: testInstance, RunnerNamespace: "Bad_NS", CodePort: 8081},
 		"port":      {Instance: testInstance, RunnerNamespace: "r", CodePort: 0},
+		"data ns":   {Instance: testInstance, RunnerNamespace: "r", CodePort: 8081, DataNamespace: "Bad_NS"},
+		"tool":      {Instance: testInstance, RunnerNamespace: "r", CodePort: 8081, ToolImage: "a b"},
 	} {
 		if _, err := New(c, s); err == nil {
 			t.Errorf("%s: accepted", name)
