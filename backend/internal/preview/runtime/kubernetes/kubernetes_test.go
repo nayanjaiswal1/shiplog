@@ -119,8 +119,9 @@ func TestEnsureObjects(t *testing.T) {
 	}
 	hasLabels("quota", rq.Labels)
 	for name, want := range map[corev1.ResourceName]string{
-		"limits.memory": "2Gi", "requests.memory": "2Gi", "limits.cpu": "2", "requests.cpu": "2",
-		"limits.ephemeral-storage": "2Gi", "requests.ephemeral-storage": "2Gi", "requests.storage": "2Gi",
+		// The task's limits plus one NoCode Job's headroom (256 MiB, 500m, 4 GiB).
+		"limits.memory": "2304Mi", "requests.memory": "2304Mi", "limits.cpu": "2500m", "requests.cpu": "2500m",
+		"limits.ephemeral-storage": "6Gi", "requests.ephemeral-storage": "6Gi", "requests.storage": "2Gi",
 		"pods": "20", "services.loadbalancers": "0", "services.nodeports": "0", "persistentvolumeclaims": "1",
 	} {
 		if got := rq.Spec.Hard[name]; got.Cmp(q(want)) != 0 {

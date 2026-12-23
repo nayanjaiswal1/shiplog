@@ -28,7 +28,9 @@ func ephemeralMiB(lim runtime.Limits) int { return lim.DiskMiB - claimMiB(lim) }
 // volumeScript fills the code volume once per task (contracts.md M2 §7) and
 // replaces codeScript in service pods: the first pod takes the lock and
 // unpacks the prepared archive's code/ and then the code; the others wait
-// for .code-ready. Each pod then fills its home (on the volume for a
+// for .code-ready. With a CODE_VERSION (a PR preview, milestone 5)
+// .code-ready holds it, and a volume holding another version is emptied
+// and filled again the same way. Each pod then fills its home (on the volume for a
 // PersistentHome service, else the home emptyDir under /pack) from the
 // prepared archive's home/ once. ponytail: a pod killed while holding the
 // lock leaves it; delete the task to recover. Upgrade: lock with a timestamp.
@@ -36,9 +38,13 @@ const volumeScript = `set -eu
 prep() { # unpack the 1b prepared archive (top folders code/ and home/) into $1
   rm -rf "$1" && mkdir -p "$1" && wget -q -O - "$PREPARED_URL" | tar xzf - -C "$1"
 }
+ready() {
+  [ -f /vol/.code-ready ] && { [ -z "${CODE_VERSION:-}" ] || [ "$(cat /vol/.code-ready)" = "$CODE_VERSION" ]; }
+}
 mkdir -p /vol/home
-if [ ! -f /vol/.code-ready ]; then
+if ! ready; then
   if mkdir /vol/.code-lock 2>/dev/null; then
+    rm -f /vol/.code-ready
     rm -rf /vol/code && mkdir /vol/code
     if [ -n "${PREPARED_URL:-}" ]; then
       prep /vol/.prep-code
@@ -46,9 +52,9 @@ if [ ! -f /vol/.code-ready ]; then
       rm -rf /vol/.prep-code
     fi
     wget -q -O - "$CODE_URL" | tar xzf - --strip-components=1 -C /vol/code
-    touch /vol/.code-ready && rmdir /vol/.code-lock
+    printf '%s' "${CODE_VERSION:-}" > /vol/.code-ready && rmdir /vol/.code-lock
   else
-    i=0; while [ ! -f /vol/.code-ready ]; do i=$((i+1)); if [ $i -gt 600 ]; then echo "code: another pod holds the lock for 10 minutes" >&2; exit 1; fi; sleep 1; done
+    i=0; while ! ready; do i=$((i+1)); if [ $i -gt 600 ]; then echo "code: another pod holds the lock for 10 minutes" >&2; exit 1; fi; sleep 1; done
   fi
 fi
 if [ "${PERSISTENT_HOME:-}" = 1 ]; then h="/vol/home/$SERVICE"; else h=/pack/home; fi
@@ -92,6 +98,9 @@ func (r *Runtime) ensureClaim(ctx context.Context, ns string, labels map[string]
 // volumeContainer is the "code" init container of a service pod with code.
 func (p podParts) volumeContainer() *corev1ac.ContainerApplyConfiguration {
 	envs := env("CODE_URL", p.spec.CodeURL, "PREPARED_URL", p.spec.PreparedURL, "SERVICE", p.svc.Name)
+	if p.spec.CodeVersion != "" {
+		envs = append(envs, env("CODE_VERSION", p.spec.CodeVersion)...)
+	}
 	if p.svc.PersistentHome {
 		envs = append(envs, env("PERSISTENT_HOME", "1")...)
 	}

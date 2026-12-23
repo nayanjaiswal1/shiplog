@@ -123,6 +123,12 @@ type taskState struct {
 	hidden   map[string]string // secret value → name, replaced in every report
 	dataGone bool              // the task's database and bucket are deleted
 
+	// Milestone 5, the worker's.
+	commit    string     // commit of the code in the cache and in ts.body
+	push      *pushState // the push in progress
+	pushEnded int64      // last push this runner ended; ids only grow
+	forkNoted bool       // the fork's no-secrets event was sent
+
 	// Milestone 3. plan is the worker's; the rest is under Runner.mu, read
 	// by the backend route, the turns and other tasks' workers.
 	plan   *taskPlan
@@ -228,7 +234,8 @@ type Runner struct {
 	uploads   map[string]*upload // task id → its running prepare's upload
 	prepared  map[string]string  // task id → its prepared archive
 	agents    map[string]*agentState
-	gwKeys    map[string]bool // key ids given to the gateway
+	gwKeys    map[string]bool       // key ids given to the gateway
+	bundles   map[string]*bundleRef // task id → its push's bundle
 }
 
 // New prepares a runner; Run starts it.
@@ -262,7 +269,7 @@ func New(opt Options) (*Runner, error) {
 		latest: map[string]task{}, states: map[string]*taskState{},
 		running: map[string]bool{}, dirty: map[string]bool{},
 		locks: map[string]string{}, uploads: map[string]*upload{}, prepared: map[string]string{},
-		agents: map[string]*agentState{}, gwKeys: map[string]bool{},
+		agents: map[string]*agentState{}, gwKeys: map[string]bool{}, bundles: map[string]*bundleRef{},
 	}, nil
 }
 
@@ -506,10 +513,10 @@ func check(t runnerapi.Task) (task, error) {
 		return task{}, fmt.Errorf("bad preview host %q", t.PreviewHost)
 	case !commitRe.MatchString(t.Commit):
 		return task{}, errors.New("bad commit")
-	case t.Kind != runnerapi.KindTask && t.Kind != runnerapi.KindBackend:
+	case t.Kind != runnerapi.KindTask && t.Kind != runnerapi.KindBackend && t.Kind != runnerapi.KindPR:
 		return task{}, fmt.Errorf("bad kind %q", t.Kind)
 	case t.Settings.Type != runnerapi.TypeFull && t.Settings.Type != runnerapi.TypeUI,
-		t.Kind == runnerapi.KindBackend && t.Settings.Type != runnerapi.TypeFull:
+		t.Kind != runnerapi.KindTask && t.Settings.Type != runnerapi.TypeFull:
 		return task{}, fmt.Errorf("bad type %q", t.Settings.Type)
 	case t.Settings.MemoryMiB < plan.MinMemoryMiB || t.Settings.DiskMiB < plan.MinDiskMiB:
 		return task{}, fmt.Errorf("bad memory %d or disk %d", t.Settings.MemoryMiB, t.Settings.DiskMiB)
@@ -517,8 +524,12 @@ func check(t runnerapi.Task) (task, error) {
 		return task{}, fmt.Errorf("bad backend id %q", t.BackendID)
 	}
 	t.Settings.Normalize() // an API of M3 sends no rules or labels
-	if t.Kind == runnerapi.KindBackend {
-		t.Agent = nil // a shared backend never runs an agent
+	if t.Kind != runnerapi.KindTask {
+		t.Agent, t.Push = nil, nil // a shared backend or PR preview runs no agent
+	}
+	if t.Push != nil && (t.Push.ID <= 0 || !runnerapi.ValidBranch(t.Push.Branch) || !commitRe.MatchString(t.Push.BaseCommit) ||
+		(t.Push.Status != runnerapi.PushQueued && t.Push.Status != runnerapi.PushRunning)) {
+		return task{}, fmt.Errorf("bad push %d", t.Push.ID)
 	}
 	key, err := base64.StdEncoding.DecodeString(t.PreviewKey)
 	if err != nil || len(key) != 32 {
@@ -677,7 +688,25 @@ func (r *Runner) reconcile(ctx context.Context, t task, ts *taskState) {
 		return // waits for a change: approval or delete
 	}
 
-	// 1. Code and preview.yml.
+	// 1. Code and preview.yml. A PR preview's new commit replaces the
+	// code in place (milestone 5): namespace, link and data stay.
+	if ts.commit != t.Commit {
+		if ts.commit != "" || t.Kind == runnerapi.KindPR {
+			// The cache may hold another commit's code (a restart lost
+			// which): only a PR preview's commit ever changes.
+			if err := r.cache.removeCode(t.ID); err != nil {
+				r.passing(ctx, t, ts, err)
+				return
+			}
+		}
+		if ts.commit != "" {
+			if !r.setState(ctx, t, ts, runnerapi.StatePreparing, "", "Fetching the code at "+t.Commit[:12], nil) {
+				r.after(ctx, r.retryAfter, t.ID, ts)
+				return
+			}
+		}
+		ts.body, ts.commit = nil, t.Commit
+	}
 	if ts.state == runnerapi.StateQueued {
 		if !r.setState(ctx, t, ts, runnerapi.StatePreparing, "", "Fetching the code at "+t.Commit[:12], nil) {
 			r.after(ctx, r.retryAfter, t.ID, ts)
@@ -769,6 +798,8 @@ func (r *Runner) reconcile(ctx context.Context, t task, ts *taskState) {
 		r.fail(ctx, t, ts, err.Error())
 		return
 	}
+	// A push Job outlives generations: it runs beside the services.
+	spec.Jobs = slices.DeleteFunc(slices.Clone(ts.jobs), func(j runtime.Job) bool { return ts.push == nil || j.Name != pushJobName(ts.push.id) })
 	if ts.ensuredGen != t.Generation {
 		if r.stale(t) {
 			return // deleted or changed meanwhile: create nothing for it
@@ -806,6 +837,7 @@ func (r *Runner) reconcile(ctx context.Context, t task, ts *taskState) {
 		return
 	}
 	ts.failures = 0
+	r.push(ctx, rt, t, ts, st, spec, st.Ready[agentService])
 	if t.Agent != nil {
 		// The agent does not hold back ready; turns wait for it.
 		r.setAgent(ctx, t.ID, st.Ready[agentService], r.agentNote(t, spec.Services))
@@ -1037,6 +1069,9 @@ func (r *Runner) baseSpec(t task, cfg *config.Config, inst, ns string) runtime.S
 		Namespace: ns,
 		CodeURL:   r.opt.CodeBase + "/code/" + t.ID + "/" + runnerapi.Derive(t.key, "code"),
 		Limits:    runtime.Limits{MemoryMiB: t.Settings.MemoryMiB, CPUMilli: r.opt.TaskCPUMilli, Pods: taskPods, DiskMiB: t.Settings.DiskMiB},
+	}
+	if t.Kind == runnerapi.KindPR {
+		s.CodeVersion = t.Commit // a new head refills /code in place
 	}
 	if cfg.Prepare != nil {
 		// Fixed per task, so pods do not change when the archive is
@@ -1281,6 +1316,11 @@ func (r *Runner) CodeHandler() http.Handler {
 			r.mu.Lock()
 			defer r.mu.Unlock()
 			return r.uploads[id]
+		},
+		bundle: func(id string) *bundleRef {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			return r.bundles[id]
 		},
 	}
 	mux := http.NewServeMux()

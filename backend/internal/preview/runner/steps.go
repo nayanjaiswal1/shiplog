@@ -74,7 +74,22 @@ func (r *Runner) steps(ctx context.Context, rt runtime.Runtime, t task, ts *task
 		return g.values, true
 	}
 
-	// 1. Project secrets.
+	// 1. Project secrets; a fork PR preview gets none (milestone 5).
+	if names := cfg.SecretNames(); len(names) > 0 && g.secrets == nil && t.Fork {
+		g.secrets = make(map[string]string, len(names))
+		for _, n := range names {
+			g.secrets[n] = ""
+		}
+		if !ts.forkNoted {
+			if err := r.opt.API.Report(ctx, t.ID, runnerapi.StateReport{State: ts.state, Detail: ts.detail,
+				Events: []runnerapi.Event{{At: time.Now().UTC(), Level: "info", Message: "Fork PR: project secrets are not given to it."}}}); err != nil {
+				g.secrets = nil
+				r.passing(ctx, t, ts, err)
+				return config.Values{}, false
+			}
+			ts.forkNoted = true
+		}
+	}
 	if names := cfg.SecretNames(); len(names) > 0 && g.secrets == nil {
 		res, err := r.opt.API.Secrets(ctx, t.ID, runnerapi.SecretsRequest{ConfigSHA256: hash, Names: names})
 		if err != nil {
@@ -774,6 +789,7 @@ func (r *Runner) forget(id string) {
 	}
 	delete(r.uploads, id)
 	delete(r.prepared, id)
+	delete(r.bundles, id)
 }
 
 // assign gives the task the prepared archive at path and marks it used

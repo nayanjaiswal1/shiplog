@@ -166,15 +166,35 @@ func roleBindingAC(ns string, labels map[string]string, runnerNS string) *rbacv1
 		WithSubjects(rbacv1ac.Subject().WithKind(rbacv1.ServiceAccountKind).WithName(runnerAccount).WithNamespace(runnerNS))
 }
 
+// noCodeShare is the CPU and disk of a NoCode Job's pod (the push Job): a
+// bundle of up to 500 MiB and the repo made from it fit its home and tmp
+// (a quarter each).
+var noCodeShare = share{CPUMilli: 500, DiskMiB: 4096}
+
+// sharing is how many pods split the task's limits: all but NoCode Jobs,
+// which run in the quota's headroom.
+func sharing(s runtime.Spec) int {
+	n := len(s.Services)
+	for _, j := range s.Jobs {
+		if !j.NoCode {
+			n++
+		}
+	}
+	return n
+}
+
+// quotaAC is the namespace's quota: the task's limits plus the headroom of
+// one NoCode Job (runtime.NoCodeMemoryMiB and noCodeShare).
 func quotaAC(ns string, labels map[string]string, lim runtime.Limits) *corev1ac.ResourceQuotaApplyConfiguration {
+	mem, cpu, disk := lim.MemoryMiB+runtime.NoCodeMemoryMiB, lim.CPUMilli+noCodeShare.CPUMilli, ephemeralMiB(lim)+noCodeShare.DiskMiB
 	return corev1ac.ResourceQuota(quotaName, ns).WithLabels(labels).
 		WithSpec(corev1ac.ResourceQuotaSpec().WithHard(corev1.ResourceList{
-			corev1.ResourceLimitsMemory:             mib(lim.MemoryMiB),
-			corev1.ResourceRequestsMemory:           mib(lim.MemoryMiB),
-			corev1.ResourceLimitsCPU:                milli(lim.CPUMilli),
-			corev1.ResourceRequestsCPU:              milli(lim.CPUMilli),
-			corev1.ResourceLimitsEphemeralStorage:   mib(ephemeralMiB(lim)),
-			corev1.ResourceRequestsEphemeralStorage: mib(ephemeralMiB(lim)),
+			corev1.ResourceLimitsMemory:             mib(mem),
+			corev1.ResourceRequestsMemory:           mib(mem),
+			corev1.ResourceLimitsCPU:                milli(cpu),
+			corev1.ResourceRequestsCPU:              milli(cpu),
+			corev1.ResourceLimitsEphemeralStorage:   mib(disk),
+			corev1.ResourceRequestsEphemeralStorage: mib(disk),
 			corev1.ResourceRequestsStorage:          mib(claimMiB(lim)),
 			corev1.ResourcePods:                     count(lim.Pods),
 			corev1.ResourceServicesLoadBalancers:    count(0),

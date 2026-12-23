@@ -23,11 +23,11 @@ Built against [contracts.md](contracts.md). A box is ticked only after its check
 - [ ] 2.6 DB tests of contracts §9
 
 ## 3. Runner (`internal/preview/runner`, `internal/preview/runtime`, `cmd/shiplog-runner`, `deploy/runner`, `deploy/agent`)
-- [ ] 3.1 Workspace git init, leftover commit and work report after each turn; agent note
-- [ ] 3.2 Bundle, bundle route, push token, push Job (`runtime.Job.NoCode`, result from the Job), reports, cleanup, re-run after restart
-- [ ] 3.3 Push script tests against local repos (contracts §9)
-- [ ] 3.4 KindPR: commit change updates code in place; `Fork` gets no secrets
-- [ ] 3.5 Cluster tests compile (`go vet -tags=cluster ./...`)
+- [x] 3.1 Workspace git init, leftover commit and work report after each turn; agent note
+- [x] 3.2 Bundle, bundle route, push token, push Job (`runtime.Job.NoCode`, result from the Job), reports, cleanup, re-run after restart
+- [x] 3.3 Push script tests against local repos (contracts §9)
+- [x] 3.4 KindPR: commit change updates code in place; `Fork` gets no secrets
+- [x] 3.5 Cluster tests compile (`go vet -tags=cluster ./...`)
 
 ## 4. Dashboard (`frontend`)
 - [ ] 4.1 Types and API calls; Create PR dialog; push status line; PR chip; Push changes

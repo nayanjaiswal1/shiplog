@@ -167,6 +167,8 @@ type cli struct {
 	// kills record whether the turn's pass still worked when the kill ran.
 	kills []int
 	do    func(ctx context.Context, pass string, out io.Writer) int
+	gits  [][]string // gitScript arguments, in order (milestone 5)
+	work  string     // what the commit mode prints after HEAD
 }
 
 func (c *cli) exec(ctx context.Context, ns, svc string, e runtime.Exec) (int, error) {
@@ -184,6 +186,22 @@ func (c *cli) exec(ctx context.Context, ns, svc string, e runtime.Exec) (int, er
 		c.mu.Lock()
 		c.kills = append(c.kills, code)
 		c.mu.Unlock()
+		return 0, nil
+	}
+	if len(e.Command) > 5 && e.Command[2] == gitScript {
+		if e.Stdin != nil {
+			return -1, io.ErrUnexpectedEOF // git never gets input
+		}
+		c.mu.Lock()
+		c.gits = append(c.gits, e.Command[4:])
+		work := c.work
+		c.mu.Unlock()
+		switch e.Command[5] {
+		case "commit":
+			_, _ = io.WriteString(e.Stdout, workHead+"\n"+work)
+		case "bundle":
+			_, _ = io.WriteString(e.Stdout, bundleBody)
+		}
 		return 0, nil
 	}
 	in, _ := io.ReadAll(e.Stdin)

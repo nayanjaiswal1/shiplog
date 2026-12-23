@@ -32,6 +32,12 @@ type Spec struct {
 	// "home/" (the kept result of prepare). Every pod except a Job with
 	// UploadURL unpacks it into /code and $HOME before the code itself.
 	PreparedURL string
+	// CodeVersion, when set, names the code CodeURL serves now (a PR
+	// preview's commit). A code volume that holds another version is
+	// emptied and filled again in place, by the next pods to start; a
+	// change restarts the pods. "" keeps what the volume holds for ever
+	// (an agent's work lives there).
+	CodeVersion string
 	Services    []Service
 	// Jobs run once each, before or beside the services. A Job is created
 	// once by name and never changed; Ensure deletes this task's Jobs (and
@@ -78,13 +84,27 @@ type Job struct {
 	UploadURL   string
 	MemoryMiB   int
 	TimeoutSecs int // the Job fails after this long
+	// NoCode: no code or prepared download and no code volume; Run starts
+	// in /tmp. Such a Job (the push Job, milestone 5) runs in the runtime's
+	// fixed headroom beside the task's limits, at most NoCodeMemoryMiB, so
+	// adding it never changes the services' share or restarts them.
+	NoCode bool
 }
+
+// NoCodeMemoryMiB is the memory all NoCode Jobs of a task may use together.
+const NoCodeMemoryMiB = 256
 
 // JobStatus is one Job's outcome.
 type JobStatus struct {
-	Done    bool   // finished successfully
-	Failed  bool   // finished with an error or ran past TimeoutSecs
-	Message string // on failure: the last lines of its output (not redacted)
+	Done   bool // finished successfully
+	Failed bool // finished with an error or ran past TimeoutSecs
+	// Message is, on failure, the last lines of its output; when Done, the
+	// termination message its Run wrote (/dev/termination-log), which the
+	// push script fills with its last line. Not redacted.
+	Message string
+	// ExitCode is the failed container's exit code; 0 when Done, running,
+	// or ended without one (past TimeoutSecs).
+	ExitCode int
 }
 
 // Limits of the whole namespace.

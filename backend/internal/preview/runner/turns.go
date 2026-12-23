@@ -94,6 +94,7 @@ type agentState struct {
 	ended   map[int64]bool // messages this runner finished (the poll lags)
 	retryAt time.Time      // after a passing error, no turn before this
 	run     *turn
+	pushing bool // a push commits and bundles the work: no turn starts
 }
 
 func (r *Runner) agent(id string) *agentState {
@@ -127,7 +128,9 @@ func (r *Runner) agentNote(t task, svcs []runtime.Service) string {
 	}
 	note := fmt.Sprintf("You are working in /code, a checkout of %s at %s for shiplog task #%d. "+
 		"The app's services run in other containers and reload when files change: %s. The preview is at %s. "+
-		"You cannot push or open pull requests; shiplog does that. Do not print secrets or environment values.",
+		"/code is a git repository: you may commit on the current branch, but never push, change remotes, "+
+		"or rewrite or move the tag shiplog-base and the history under it; shiplog commits what you leave and pushes for the user. "+
+		"Do not print secrets or environment values.",
 		t.Repo, t.Ref, t.Number, strings.Join(parts, ", "), strings.ReplaceAll(r.opt.PreviewURL, "{host}", t.PreviewHost))
 	if len(t.Settings.Rules) > 0 {
 		// The base note comes first, so a cut only ever shortens the rules.
@@ -261,7 +264,7 @@ func (r *Runner) maybeTurn(ctx context.Context, id string) {
 	defer r.mu.Unlock()
 	t, ok := r.latest[id]
 	a := r.agents[id]
-	if !ok || a == nil || !a.ready || a.run != nil || ctx.Err() != nil || r.opt.Gateway == nil ||
+	if !ok || a == nil || !a.ready || a.run != nil || a.pushing || ctx.Err() != nil || r.opt.Gateway == nil ||
 		t.Desired != runnerapi.DesiredRunning || t.Agent == nil || t.Agent.Key == nil || time.Now().Before(a.retryAt) {
 		return
 	}
@@ -368,6 +371,13 @@ func (r *Runner) runTurn(ctx, tctx context.Context, t task, ts *taskState, a *ag
 		r.mu.Unlock()
 	}
 
+	// The workspace's git history starts before the first turn
+	// (milestone 5); it is kept when it exists. A failure does not hold
+	// the turn back: the work report and the push say why.
+	if _, err := r.gitExec(ctx, t, gitTimeout, io.Discard, &tail{ts: ts}, "init", t.Commit); err != nil && ctx.Err() == nil {
+		log.Warn("start the workspace's git history", "error", err)
+	}
+
 	// 2. Running, the pass and the command.
 	if err := r.opt.API.Message(ctx, t.ID, m.ID, runnerapi.MessageReport{Status: runnerapi.MessageRunning}); err != nil {
 		var se *StatusError
@@ -420,6 +430,12 @@ func (r *Runner) runTurn(ctx, tctx context.Context, t task, ts *taskState, a *ag
 		a.session = rep.session
 	}
 	r.mu.Unlock()
+	if why != stopGone {
+		// What the turn left becomes a commit; the work is reported.
+		if _, err := r.saveWork(ctx, t, ts, fmt.Sprintf("shiplog: work after message %d", m.ID)); err != nil && ctx.Err() == nil {
+			log.Warn("save the work of a turn", "error", err)
+		}
+	}
 
 	// 3. The outcome.
 	switch {

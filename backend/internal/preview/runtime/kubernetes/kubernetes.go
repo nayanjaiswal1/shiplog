@@ -162,11 +162,14 @@ func (r *Runtime) validate(s runtime.Spec) (runtime.Limits, error) {
 	if s.PreparedURL != "" && !httpURL(s.PreparedURL) {
 		return runtime.Limits{}, errors.New("prepared url must be an http(s) URL")
 	}
+	if len(s.CodeVersion) > 100 || strings.ContainsAny(s.CodeVersion, " \t\r\n") {
+		return runtime.Limits{}, errors.New("code version must be at most 100 characters without spaces")
+	}
 	lim := fill(s.Limits, r.set.Defaults)
-	n := len(s.Services) + len(s.Jobs)
-	if n > lim.Pods {
+	if n := len(s.Services) + len(s.Jobs); n > lim.Pods {
 		return lim, fmt.Errorf("%d services and jobs, at most %d pods", n, lim.Pods)
 	}
+	n := sharing(s)
 	sh := shareOf(lim, n)
 	if n > 0 && (sh.CPUMilli < 10 || sh.DiskMiB < 64) {
 		return lim, fmt.Errorf("limits too small for %d pods: %d millicores and %d MiB disk each", n, sh.CPUMilli, sh.DiskMiB)
@@ -209,11 +212,19 @@ func (r *Runtime) validate(s runtime.Spec) (runtime.Limits, error) {
 		mem += svc.MemoryMiB
 	}
 	seen = map[string]bool{}
+	noCode := 0
 	for _, j := range s.Jobs {
 		if err := r.validateJob(j, seen); err != nil {
 			return lim, err
 		}
-		mem += j.MemoryMiB
+		if j.NoCode {
+			noCode += j.MemoryMiB
+		} else {
+			mem += j.MemoryMiB
+		}
+	}
+	if noCode > runtime.NoCodeMemoryMiB {
+		return lim, fmt.Errorf("jobs without code need %d MiB, at most %d MiB", noCode, runtime.NoCodeMemoryMiB)
 	}
 	if mem > lim.MemoryMiB {
 		return lim, fmt.Errorf("services and jobs need %d MiB, the task limit is %d MiB", mem, lim.MemoryMiB)
@@ -245,6 +256,8 @@ func (r *Runtime) validateJob(j runtime.Job, seen map[string]bool) error {
 		return fmt.Errorf("job %s: upload url must be an http(s) URL", j.Name)
 	case j.UploadURL != "" && r.set.ToolImage == "":
 		return fmt.Errorf("job %s: uploads need the runtime's tool image, which is not set", j.Name)
+	case j.UploadURL != "" && j.NoCode:
+		return fmt.Errorf("job %s: an upload needs the code", j.Name)
 	}
 	if err := envNames(j.Env); err != nil {
 		return fmt.Errorf("job %s: %w", j.Name, err)
@@ -350,7 +363,7 @@ func (r *Runtime) Ensure(ctx context.Context, s runtime.Spec) error {
 		return fmt.Errorf("ensure %s: %w", s.Namespace, err)
 	}
 
-	sh := shareOf(lim, len(s.Services)+len(s.Jobs))
+	sh := shareOf(lim, sharing(s))
 	parts := func(memMiB int, code, prepare bool) podParts {
 		return podParts{spec: s, api: api, helper: r.set.HelperImage, sh: sh, memMiB: memMiB, code: code, prepare: prepare}
 	}
@@ -374,7 +387,13 @@ func (r *Runtime) Ensure(ctx context.Context, s runtime.Spec) error {
 	if err := r.prune(ctx, s, want, wantSvc); err != nil {
 		return err
 	}
-	if err := r.ensureJobs(ctx, s, func(memMiB int, prepare bool) podParts { return parts(memMiB, true, prepare) }); err != nil {
+	if err := r.ensureJobs(ctx, s, func(j runtime.Job) podParts {
+		if j.NoCode {
+			// Outside the task's share: adding it changes no service's pod.
+			return podParts{spec: s, api: api, helper: r.set.HelperImage, sh: noCodeShare, memMiB: j.MemoryMiB}
+		}
+		return parts(j.MemoryMiB, true, j.UploadURL == "")
+	}); err != nil {
 		return fmt.Errorf("ensure %s: %w", s.Namespace, err)
 	}
 	return nil

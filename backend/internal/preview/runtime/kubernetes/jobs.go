@@ -38,20 +38,25 @@ func jobSecret(ns string, labels map[string]string, j runtime.Job) *corev1.Secre
 
 // jobAC is a Job's object. The container that runs Run (the main one, or
 // with an UploadURL the init container "run") alone gets the Secret; the
-// upload container runs in the tool image with only the two URLs.
+// upload container runs in the tool image with only the two URLs. A NoCode
+// Job's pod (parts without code) has no code volume and starts in /tmp.
 func jobAC(ns string, labels map[string]string, j runtime.Job, parts podParts, toolImage string) *batchv1ac.JobApplyConfiguration {
 	envs := homeEnv(j.Env)
 	for _, k := range slices.Sorted(maps.Keys(j.SecretEnv)) {
 		envs = append(envs, corev1ac.EnvVar().WithName(k).WithValueFrom(corev1ac.EnvVarSource().
 			WithSecretKeyRef(corev1ac.SecretKeySelector().WithName(j.Name).WithKey(k))))
 	}
+	dir := codeDir
+	if j.NoCode {
+		dir = tmpDir
+	}
 	run := hardenedContainer(corev1ac.Container().
 		WithName("run").
 		WithImage(j.Image).
 		WithCommand("sh", "-ec", j.Run).
-		WithWorkingDir(codeDir).
+		WithWorkingDir(dir).
 		WithEnv(envs...).
-		WithVolumeMounts(workMounts(true)...).
+		WithVolumeMounts(workMounts(!j.NoCode)...).
 		WithResources(parts.mainResources()))
 
 	pod := parts.podSpec().WithRestartPolicy(corev1.RestartPolicyNever)
@@ -79,7 +84,7 @@ func jobAC(ns string, labels map[string]string, j runtime.Job, parts podParts, t
 // ensureJobs creates the Spec's Jobs that do not exist yet (Jobs are
 // immutable: create, never apply) and deletes this task's Jobs, and their
 // Secrets, that are no longer in the Spec.
-func (r *Runtime) ensureJobs(ctx context.Context, s runtime.Spec, parts func(memMiB int, prepare bool) podParts) error {
+func (r *Runtime) ensureJobs(ctx context.Context, s runtime.Spec, parts func(runtime.Job) podParts) error {
 	jobs := r.c.BatchV1().Jobs(s.Namespace)
 	// ponytail: unpaged list; a task has a handful of Jobs at a time.
 	have, err := jobs.List(ctx, metav1.ListOptions{LabelSelector: labels.SelectorFromSet(labelsFor(s.Instance, s.TaskID)).String()})
@@ -102,7 +107,7 @@ func (r *Runtime) ensureJobs(ctx context.Context, s runtime.Spec, parts func(mem
 				return fmt.Errorf("job %s: %w", j.Name, err)
 			}
 		}
-		obj, err := fromAC[batchv1.Job](jobAC(s.Namespace, l, j, parts(j.MemoryMiB, j.UploadURL == ""), r.set.ToolImage))
+		obj, err := fromAC[batchv1.Job](jobAC(s.Namespace, l, j, parts(j), r.set.ToolImage))
 		if err != nil {
 			return fmt.Errorf("job %s: %w", j.Name, err)
 		}
@@ -155,7 +160,7 @@ func (r *Runtime) jobStatuses(ctx context.Context, namespace string, opts metav1
 	if err != nil {
 		return out, fmt.Errorf("list jobs: %w", err)
 	}
-	msgs := jobMessages(pods)
+	ends := jobEnds(pods)
 	for _, j := range jobs.Items {
 		name := j.Labels[labelJob]
 		if name == "" {
@@ -169,9 +174,10 @@ func (r *Runtime) jobStatuses(ctx context.Context, namespace string, opts metav1
 			switch c.Type {
 			case batchv1.JobComplete:
 				st.Done = true
+				st.Message = strings.TrimSpace(ends[name].done)
 			case batchv1.JobFailed:
 				st.Failed = true
-				st.Message = msgs[name]
+				st.Message, st.ExitCode = ends[name].failed, ends[name].exit
 				if st.Message == "" {
 					st.Message = strings.TrimSpace(c.Reason + ": " + c.Message)
 				}
@@ -183,27 +189,38 @@ func (r *Runtime) jobStatuses(ctx context.Context, namespace string, opts metav1
 	return out, nil
 }
 
-// jobMessages is, by Job name, the termination message of a container
-// that failed in one of its pods (init containers first, as they run first).
-func jobMessages(pods []corev1.Pod) map[string]string {
-	out := map[string]string{}
+// jobEnd is how a Job's pods ended: the message and exit code of a
+// container that failed (init containers first, as they run first), and
+// the termination message of its last container that succeeded.
+type jobEnd struct {
+	failed string
+	exit   int
+	done   string
+}
+
+func jobEnds(pods []corev1.Pod) map[string]jobEnd {
+	out := map[string]jobEnd{}
 	for _, p := range pods {
 		name := p.Labels[labelJob]
-		if name == "" || out[name] != "" {
+		if name == "" {
 			continue
 		}
+		e := out[name]
 		for _, c := range append(slices.Clone(p.Status.InitContainerStatuses), p.Status.ContainerStatuses...) {
 			t := c.State.Terminated
-			if t == nil || t.ExitCode == 0 {
-				continue
+			switch {
+			case t == nil:
+			case t.ExitCode == 0:
+				e.done = t.Message
+			case e.failed == "":
+				msg := strings.TrimSpace(t.Message)
+				if msg == "" || t.Reason == "OOMKilled" {
+					msg = c.Name + ": " + terminated(t)
+				}
+				e.failed, e.exit = msg, int(t.ExitCode)
 			}
-			msg := strings.TrimSpace(t.Message)
-			if msg == "" || t.Reason == "OOMKilled" {
-				msg = c.Name + ": " + terminated(t)
-			}
-			out[name] = msg
-			break
 		}
+		out[name] = e
 	}
 	return out
 }
