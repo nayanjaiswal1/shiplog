@@ -251,18 +251,23 @@ Slow parts and the answer to each:
 | Migrating and seeding | Copy a ready template database |
 | Building after each edit | Dev servers with live reload; no image build |
 
-- "Project image" below means the toolchain image plus the kept result of `prepare`. Milestone 1 uses ready-made images only. Building a project's own Dockerfile inside the cluster needs a separate build tool (BuildKit) and comes in milestone 6.
-- The project image is rebuilt when a file in `prepare.watch` changes on the base branch, or after 7 days. The old one is used until the new one works.
-- Waiting workspaces: 1 for each project used in the last day, by default. They count toward memory limits and are the first thing removed when memory is short.
-- A waiting workspace holds **no** secrets, credentials or task data. Those are added when it is assigned.
+- "Project image" means the toolchain image (or the project's `image:`) plus the kept result of `prepare`, keyed by `prepare.watch` (or, without `watch`, the commit). Only base-branch tasks share one. Building a project's own Dockerfile inside the cluster needs a separate build tool (BuildKit) and is **not** in milestone 6; a project that needs other tools names its `image:`.
+- The project image is rebuilt when a file in `prepare.watch` changes on the base branch, or when it is older than `SHIPLOG_IMAGE_MAX_AGE` (default 7 days). An old one is still given to the task that needs it at once, and a refresh Job builds the new one beside it. The new one replaces it only when its upload check passes; on failure the old one stays and is tried again after an hour. One refresh per project image at a time.
+- **Cloning:** one bare repo for each project and repo on the runner (`SHIPLOG_REPO_CACHE_MIB`, least recently used removed). A task fetches only its commit with a clone token that lives in memory for that fetch and reaches git only through its environment, then `git archive` gives the same code archive as before. Without the GitHub App, on a fetch failure and for fork PRs, the code comes from GitHub's archive as before.
+- **Waiting workspaces:** `SHIPLOG_POOL_SIZE` (default 1) for each project of which this runner ran a task in the last day, at most `SHIPLOG_POOL_MAX` in all. Made only when the repo cache works, the config at the base head is approved and the project image exists. A waiting workspace is a namespace with the agent pod and the code at the base head; it is taken by a new task of that project on the base branch with the same disk size (never a fork PR), which then adds its data, secrets and services and refills the code at its own commit. They count toward memory limits and are the first thing removed when memory is short. One that falls behind the base head, or whose project is no longer used, is deleted and made again.
+- A waiting workspace holds **no** secrets, credentials, passes or task data, and its agent pod runs `sleep infinity` with only the gateway addresses. Those are added when it is assigned.
+- **Migrating and seeding:** the task's database is a copy of a template database, keyed by the hash of the migration and seed files (milestones 1b and 3). A waiting workspace makes no database; the copy is made when a task takes it, while the agent starts.
+- The ready event names the path ("waiting workspace" or "new workspace"; "project image reused" or "built"), so the start times of spec §15 can be measured from the timeline.
 - Caches are never shared between projects, or with fork PRs.
 
 ### 7.6 Sleep and wake
 
-- No request for the idle time (default 30 minutes) and no working agent: scale the pods to zero. Volume and data stay.
-- An open live-reload connection does not count as a visit, or a forgotten tab would keep a preview awake.
-- A visit shows a "waking up" page that reloads itself, and starts the pods.
-- After 14 days asleep, the task's owner is asked whether to delete it. Nothing is deleted automatically except when a PR closes or a user deletes the task.
+- A `ready` task with no visit for its idle time (setting `idle_minutes`, 5 to 1440, default `SHIPLOG_TASK_IDLE_MINUTES` = 30), no queued or running message, no push and no running Job goes to sleep: the pods of code services scale to zero. Volume, routes and data containers (the task's own Postgres, Redis and MinIO keep running, as their data lives in the pod) stay. The task's state is `asleep`. Waiting workspaces never sleep.
+- Every proxied request counts as a visit when it starts, except WebSocket upgrades and live-reload streams (`Accept: text/event-stream`, `text/x-vite-ping`), or a forgotten tab would keep a preview awake. Requests to a shared backend through the backend proxy count for that backend.
+- While asleep the proxy forwards nothing. A page load (a `GET`/`HEAD` navigation, not a WebSocket) gets a "Waking up" page that reloads itself every 3 seconds, without script, and starts the pods. Other requests get "This preview is asleep" and do not wake it, so a background tab's reconnect loop cannot keep it up. A queued message or a push also wakes the task.
+- A runner restart keeps an asleep task asleep until a wake.
+- Asleep tasks still count toward memory limits; a wake never waits for room.
+- After 14 days asleep, the task's owner is asked whether to delete it or keep it (**Keep** restarts the 14 days). Nothing is deleted automatically except when a PR closes or a user deletes the task.
 
 ### 7.7 The shared backend
 
@@ -336,11 +341,15 @@ One process for each message, inside the `agent` container, printing one JSON ev
 
 | | Claude Code (2.1.353 checked) | Codex (0.147.0 checked) |
 |---|---|---|
-| Run | `claude -p --output-format stream-json --verbose` | `codex exec --json` |
+| Run | `claude -p --output-format stream-json --verbose` | `codex exec --json --skip-git-repo-check`, prompt on stdin (`-`) |
 | Continue | `--resume <session>` | `codex exec resume <session>` |
 | Model | `--model`, `--effort` | `-m`, `-c` |
-| Extra rules | `--append-system-prompt` | written into the first message |
+| Extra rules | `--append-system-prompt` | written into the first message, inside `<shiplog-instructions>` |
 | Permissions | `--permission-mode bypassPermissions` | `--dangerously-bypass-approvals-and-sandbox` |
+| Gateway address, pass | `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY` (`x-api-key`) | `OPENAI_BASE_URL` (gateway + `/v1`), `CODEX_API_KEY` (`Authorization: Bearer`) |
+| Sessions | `$HOME/.claude` | `$HOME/.codex` |
+
+- Both CLIs are in one agent image, and the agent pod's environment holds every agent's gateway address, so switching agent never restarts the pod. Each adapter (`internal/coding/claude`, `internal/coding/codex`) passes the same contract test (`codingtest`); `coding/agents` lists them.
 
 - The flags were read from each tool's help text. The runs themselves are a **check** for milestones 2 and 6.
 - Turning off the CLI's own prompts is acceptable only because the container is the boundary. It must never be done on the host.
@@ -355,7 +364,7 @@ Large tool output is cut to 16 KB for each event; the full text stays on the run
 
 ### 10.3 Switching agent
 
-Sessions cannot move between CLIs. The new agent gets the code as it is, plus a handover: the original prompt, later messages, the last summary and the list of changed files. The chat shows where the switch happened.
+Sessions cannot move between CLIs. The new agent gets the code as it is, plus a handover (at most 8 KiB) appended to its first turn's rules: the original prompt, the 10 latest later messages, the previous agent's last reply and the list of changed files. Switching is refused while a message is queued or running, and needs a key for the new provider. The chat shows where the switch happened ("Switched to Codex").
 
 ### 10.4 Messages while it works
 
@@ -418,7 +427,7 @@ Leftovers are the most likely bug, so this is designed first.
 | yes, being deleted | missing | close the record |
 | **no** | exists with our mark | **show to the user; do not delete** |
 
-6. It deletes only what has **both** a record and a matching mark.
+6. It deletes only what has **both** a record and a matching mark. **One exception:** a waiting workspace's namespace (label `shiplog.pool` and this instance's labels) that the runner does not hold in memory, after a restart, is deleted at once without a record. It holds no data, secret or work, and a task records it (`created`) before it touches it.
 7. A step that fails 5 times is shown in the dashboard with the exact name of what is left.
 
 The runner keeps its records in a local file until it can report to the API, so cleanup works while the API is down.

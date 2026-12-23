@@ -64,11 +64,11 @@ type Gateway struct {
 	log    *slog.Logger
 	now    func() time.Time
 
-	mu      sync.Mutex
-	keys    map[string]*key
-	passes  map[[32]byte]*pass
-	headers []string // KeyHeader of every upstream a pass was issued for
-	usage   map[usageID]*runnerapi.UsageItem
+	mu     sync.Mutex
+	keys   map[string]*key
+	passes map[[32]byte]*pass
+	auth   []authHeader // where the passes issued so far are carried
+	usage  map[usageID]*runnerapi.UsageItem
 }
 
 type key struct {
@@ -90,6 +90,9 @@ type pass struct {
 	cancel  context.CancelFunc
 	result  Result
 }
+
+// authHeader is an upstream's KeyHeader with its KeyPrefix.
+type authHeader struct{ name, prefix string }
 
 type usageID struct {
 	task, key, model string
@@ -173,8 +176,8 @@ func (g *Gateway) Issue(taskID string, messageID int64, k Key, up coding.Upstrea
 		cur.tasks[taskID] = &taskUse{base: k.UsedByTask}
 	}
 	g.passes[hashPass(p)] = &pass{task: taskID, message: messageID, keyID: k.ID, up: up, ctx: ctx, cancel: cancel}
-	if !slices.Contains(g.headers, up.KeyHeader) {
-		g.headers = append(g.headers, up.KeyHeader)
+	if a := (authHeader{up.KeyHeader, up.KeyPrefix}); !slices.Contains(g.auth, a) {
+		g.auth = append(g.auth, a)
 	}
 	return p
 }
@@ -285,17 +288,18 @@ func apiError(w http.ResponseWriter, code int, typ, msg string) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"type": "error", "error": map[string]string{"type": typ, "message": msg}})
 }
 
-// lookup finds the live pass a request carries.
+// lookup finds the live pass a request carries, in the header and after
+// the prefix of the upstream it was issued for.
 func (g *Gateway) lookup(r *http.Request) (*pass, *key) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	for _, h := range g.headers {
-		v := r.Header.Get(h)
-		if !strings.HasPrefix(v, passPrefix) {
+	for _, a := range g.auth {
+		v, ok := strings.CutPrefix(r.Header.Get(a.name), a.prefix)
+		if !ok || !strings.HasPrefix(v, passPrefix) {
 			continue
 		}
 		// A map lookup by hash: the time taken says nothing about the pass.
-		if p := g.passes[hashPass(v)]; p != nil && p.up.KeyHeader == h {
+		if p := g.passes[hashPass(v)]; p != nil && p.up.KeyHeader == a.name && p.up.KeyPrefix == a.prefix {
 			if k := g.keys[p.keyID]; k != nil {
 				return p, k
 			}
@@ -363,9 +367,6 @@ func (g *Gateway) markRefused(p *pass) {
 	g.mu.Unlock()
 }
 
-// forwarded request headers; every other one is dropped.
-var copyHeaders = []string{"Content-Type", "Anthropic-Version", "Anthropic-Beta", "Accept"}
-
 // dropped response headers: cookies and hop-by-hop.
 var dropHeaders = map[string]bool{"Set-Cookie": true, "Connection": true, "Keep-Alive": true, "Transfer-Encoding": true,
 	"Content-Length": true, "Proxy-Authenticate": true, "Trailer": true, "Upgrade": true}
@@ -421,12 +422,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusBadGateway, "api_error", "shiplog: could not build the request")
 		return
 	}
-	for _, h := range copyHeaders {
+	// Only these request headers go on; every other one is dropped.
+	for _, h := range append([]string{"Content-Type", "Accept"}, p.up.Headers...) {
 		if v := r.Header.Values(h); len(v) > 0 {
 			out.Header[h] = v
 		}
 	}
-	out.Header.Set(p.up.KeyHeader, value)
+	out.Header.Set(p.up.KeyHeader, p.up.KeyPrefix+value)
 	res, err := g.client.Do(out)
 	if err != nil {
 		if ctx.Err() == nil {
@@ -477,8 +479,11 @@ type apiUsage struct {
 }
 
 // usageReader reads the usage from an answer as it streams past: from a
-// JSON body's "usage", or from the events message_start (message.usage)
-// and message_delta (usage, cumulative) of a stream.
+// JSON body's "usage" (Anthropic Messages and OpenAI Responses), or from
+// the stream events message_start (message.usage) and message_delta (usage,
+// cumulative) of Anthropic, and response.completed (response.usage) of
+// OpenAI. OpenAI's input_tokens already includes its cached tokens, which
+// come in fields not read here, so they are counted once.
 type usageReader struct {
 	sse  bool
 	buf  []byte // JSON body, or the current partial SSE line
@@ -530,6 +535,9 @@ func (r *usageReader) line(l []byte) {
 		Message *struct {
 			Usage *apiUsage `json:"usage"`
 		} `json:"message"`
+		Response *struct {
+			Usage *apiUsage `json:"usage"`
+		} `json:"response"`
 	}
 	if json.Unmarshal(bytes.TrimSpace(data), &ev) != nil {
 		return
@@ -539,11 +547,13 @@ func (r *usageReader) line(l []byte) {
 		r.merge(*ev.Message.Usage)
 	case ev.Type == "message_delta" && ev.Usage != nil:
 		r.merge(*ev.Usage)
+	case ev.Type == "response.completed" && ev.Response != nil && ev.Response.Usage != nil:
+		r.merge(*ev.Response.Usage)
 	}
 }
 
 // merge keeps the largest of each count: message_delta repeats or grows
-// what message_start said.
+// what message_start said; response.completed comes once.
 func (r *usageReader) merge(u apiUsage) {
 	r.u.InputTokens = max(r.u.InputTokens, u.InputTokens)
 	r.u.OutputTokens = max(r.u.OutputTokens, u.OutputTokens)

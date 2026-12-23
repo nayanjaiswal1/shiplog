@@ -6,7 +6,7 @@ Status: draft. This is the format milestone 1 will build. It lives in the projec
 
 - Unknown keys, unknown `${...}` names and cycles are errors with a line number.
 - Secret values are never written here. The file names them; an admin enters them in shiplog.
-- The file and the image or Dockerfile it names must be approved before anything runs. A change needs approval again.
+- The file and the image it names must be approved before anything runs. A change needs approval again.
 - Paths are inside the repo. `..`, absolute paths and links that lead outside are refused.
 
 ## Reference
@@ -14,9 +14,9 @@ Status: draft. This is the format milestone 1 will build. It lives in the projec
 | Key | Required | Meaning |
 |---|---|---|
 | `version` | yes | `1` |
-| `image` | no | Name of an image, or a Dockerfile in the repo, with the project's tools only. Without it, a default image with Go, Node, Bun and Python is used. Dockerfiles work from milestone 6. |
-| `prepare.run` | no | Install commands. Run once, saved in the project image. |
-| `prepare.watch` | no | Files that cause a new project image when they change |
+| `image` | no | Name of an image with the project's tools only. Without it, a default image with Go, Node, Bun and Python is used. Building a Dockerfile from the repo is not supported yet (not in milestone 6). |
+| `prepare.run` | no | Install commands. Run once, saved in the project image, which is also rebuilt in the background when it is older than the runner's `SHIPLOG_IMAGE_MAX_AGE` (7 days). |
+| `prepare.watch` | no | Files that cause a new project image when they change on the base branch. Without it, every new commit does. |
 | `prepare.secrets` | no | Secrets available only during `prepare` |
 | `services.<name>.dir` | no | Folder to run in; default is the repo root |
 | `services.<name>.run` | yes | Command that keeps running, with live reload |

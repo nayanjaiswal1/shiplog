@@ -86,9 +86,21 @@ Leave out the four `SHIPLOG_GITHUB_APP_*` keys to run without the App (they are 
 | `SHIPLOG_SYNC_WORKERS`, `SHIPLOG_AGENT_WORKER` | Deployment | `0`/`0` on the API, `4`/`1` on the worker |
 | `SHIPLOG_BROWSER_URL` | API | `ws://chrome:9222` for AI test runs |
 | `SHIPLOG_PR_CHECK_INTERVAL` | API | How often to check open PRs for PR previews; default `1m`, at least `30s`, `0` turns it off |
+| `SHIPLOG_TASK_IDLE_MINUTES` | API | Built-in idle time before a task's preview sleeps; default `30`, 5 to 1440 |
 | `BACKEND_URL` | web | `http://backend:8080` (also baked into the image's rewrites) |
 
 The rest (agent model, limits, reconcile interval) are in [`.env.example`](../.env.example). The server checks the whole environment at start and exits listing every problem.
+
+The runner's environment is in [deploy/runner/README.md](../deploy/runner/README.md). Fast start (milestone 6) adds, all optional:
+
+| Variable | Default | Value |
+|---|---|---|
+| `SHIPLOG_POOL_SIZE` | `1` | Waiting workspaces for each recently used project; `0` turns them off; at most 3 |
+| `SHIPLOG_POOL_MAX` | `4` | Waiting workspaces in all; 0 to 20 |
+| `SHIPLOG_IMAGE_MAX_AGE` | `168h` | Age after which a project image is rebuilt in the background; at least `1h` |
+| `SHIPLOG_REPO_CACHE_MIB` | `4096` | Budget of the bare repo cache on the data volume; at least 256 |
+
+The repo cache fetches with a read-only clone token from the GitHub App; without the App, tasks download GitHub's archive as before. Codex needs an OpenAI API key (`sk-…`) added in Settings → Coding agents; the agent image holds both CLIs.
 
 ## 5. Deploy
 

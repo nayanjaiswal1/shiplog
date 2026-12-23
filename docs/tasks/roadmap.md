@@ -127,6 +127,26 @@ No dates: milestone 1 is there to find out how hard the rest is.
 - The one-minute check keeps ETags in memory (one full fetch per repo after an API restart) and lists at most 300 open PRs per repo (ponytail).
 - Still open from earlier milestones: installing `deploy/data` on the real cluster, registries and publishing for the toolchain and agent images, and all real-cluster checks (m5 tasks.md §6: open/push/close/fork on a test repo, a hostile git hook cannot get the token) need the owner or CI.
 
+### Status of milestone 6, fast start, sleep and Codex (2026-12-24)
+
+**Built** (branch `feat/tasks-m6`, [contract](../../openspec/changes/m6/contracts.md)), agents piece: the Codex adapter `internal/coding/codex` (`codex exec --json`, prompt on stdin, shiplog's rules in `<shiplog-instructions>` at the start of a new session's first message, `resume <session>`, the JSONL events mapped to the common events, key check with `GET /v1/models`), Codex in `agents.All()`; the gateway reads a pass after the provider's prefix (`Authorization: Bearer slp_…`), accepts it only for the provider it was issued for, forwards `Bearer <key>`, forwards only `Content-Type`, `Accept` and the provider's own headers, and counts OpenAI Responses usage from JSON answers and the `response.completed` stream event; the agent image installs `@openai/codex@0.147.0` beside Claude Code. The API, runner, cluster and web pieces of the milestone (switching agent with a handover, sleep and wake, project image refresh, bare repo cache, waiting workspaces, the screens) are reported by their own pieces.
+
+**Checked here:** `gofmt`, `go vet ./...` (also `-tags=cluster`), `go test ./internal/coding/...`: the shared contract test passes for Codex and still for Claude; Codex's command (note only without a session, resume arguments, no prompt in argv) and its event mapping; the gateway's Bearer pass, refusal of a Claude pass on `/v1/responses` and of a Codex pass in the wrong header, per-provider headers, Responses usage from JSON and SSE.
+
+**Unverified:**
+
+- `codex/testdata/turn.jsonl` is hand-made from the documented `codex exec --json` shapes, not recorded from the pinned CLI. Record a real turn (one edit, one command) and replace it.
+- The headers Codex 0.147.0 sends and the API needs (`OpenAI-Beta`, `originator`, `session_id` are forwarded) and that `file_change` and `web_search` items come only as `item.completed` are from the CLI's documentation, not a captured request. A request Codex makes that the gateway does not forward (another path, such as `GET /v1/models`) answers 404; check that Codex works with it.
+- That `codex exec` sends nothing anywhere but `OPENAI_BASE_URL` with an empty `Env` (no update check in `exec`, no telemetry without a config file): check with the egress logs of a real turn.
+- The agent image has not been built (`codex --version` runs in its build); nothing has run on a cluster or against OpenAI.
+
+**Open decisions (owner):**
+
+- Record a real Codex turn with an OpenAI key and replace the hand-made recording.
+- Codex is offered with API keys only; Codex and Claude subscription logins (security §5.3) stay out of milestone 6.
+- Building a project's own Dockerfile (BuildKit) is moved out of milestone 6; projects name an `image:`. Confirm, or schedule it.
+- Still open from earlier milestones: registries and publishing of the toolchain and agent images, installing `deploy/data`, and all real-cluster checks.
+
 ## Order
 
 **The dashboard comes first.** From milestone 1 on, everything is started and seen in the dashboard. Each milestone adds to the same screens, so there is always something real to use.
@@ -176,7 +196,7 @@ Full detail: [run-project-preview](../../openspec/changes/run-project-preview/pr
 
 ## 6. Fast start and Codex
 
-- **Builds:** project images, building a project's own Dockerfile, waiting workspaces, sleep and wake, Codex adapter, switching agents
+- **Builds:** project images (kept `prepare` result, rebuilt by content and age), a bare repo cache, waiting workspaces, sleep and wake, Codex adapter, switching agents. Building a project's own Dockerfile moved out (contract §10).
 - **Proves:** speed goals in [spec.md](spec.md#15-version-1-is-done-when) met, or corrected with a reason; Codex passes the same contract test as Claude
 - **Note:** if milestone 1 shows slow starts, project images move earlier
 

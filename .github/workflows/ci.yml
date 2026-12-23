@@ -177,7 +177,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Agent container of coding tasks (SHIPLOG_AGENT_IMAGE): toolchain plus pinned Claude Code.
+          # Agent container of coding tasks (SHIPLOG_AGENT_IMAGE): toolchain plus pinned Claude Code and Codex.
           - { component: agent, context: deploy/agent }
     steps:
       - uses: actions/checkout@v4
