@@ -227,6 +227,20 @@ func TestChecks(t *testing.T) {
 		t.Fatalf("runner %+v", c)
 	}
 
+	// The install link goes to owners and admins only, as on the workspace page.
+	h.AppSlug = "shiplog-abc123"
+	for _, tc := range []struct {
+		role, action string
+	}{{workspaces.RoleOwner, "https://github.com/apps/shiplog-abc123/installations/new?state=" + team}, {workspaces.RoleMember, ""}} {
+		c, err := h.Checks(ctx, workspaces.Current{ID: team, Role: tc.role}, alice)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if it := c.Items[1]; it.ID != "app_installed" || it.Action != tc.action {
+			t.Fatalf("%s: app_installed %+v", tc.role, it)
+		}
+	}
+
 	// All ok: a better runner (isolation ok, no memory limit) is chosen.
 	h.AppEnabled, h.AppSlug = true, "shiplog-abc123"
 	dbtest.Exec(t, pool, `UPDATE workspaces SET github_installation_id = 9 WHERE id = $1`, team)

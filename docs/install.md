@@ -11,6 +11,8 @@ listens on `127.0.0.1` only. To run shiplog on a server or your own cluster inst
   later (`docker compose version`).
 - At least 6 GiB of memory for Docker (Docker Desktop: Settings, Resources). The installer
   refuses less. Previews get 60 % of it minus 3 GiB for shiplog itself, and at least 2 GiB.
+  One task gets 4 GiB by default, or all of that when it is less (2 GiB on a 6 GiB Docker,
+  so one task at a time; each task beyond the first needs about 7 GiB more for Docker).
 - `bash` and `curl`.
 - Free ports on `127.0.0.1`: 3000 (dashboard), 8090 (preview links), 6443 (the cluster's API).
 - The images. By default the installer pulls `ghcr.io/nayanjaiswal1/shiplog-*:main`; this needs

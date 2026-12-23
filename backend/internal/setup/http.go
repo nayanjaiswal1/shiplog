@@ -260,9 +260,11 @@ func (h *Handler) Checks(ctx context.Context, cur workspaces.Current, userID str
 	if err != nil {
 		return Checks{}, err
 	}
-	installLink := ""
-	if h.AppSlug != "" {
-		installLink = h.GitHubWebURL + "/apps/" + h.AppSlug + "/installations/new?state=" + url.QueryEscape(cur.ID)
+	// Only owners and admins can install the App, as on the workspace page.
+	installDetail, installLink := "Ask an owner or admin of this workspace to install the GitHub App.", ""
+	if cur.CanManage() {
+		installDetail = "Install the GitHub App on the repositories you want previews of."
+		installLink = workspaces.AppInfo{WebURL: h.GitHubWebURL, Slug: h.AppSlug}.InstallURL(cur.ID)
 	}
 	runner, found, err := h.Tasks.BestRunner(ctx, cur.ID)
 	if err != nil {
@@ -278,7 +280,7 @@ func (h *Handler) Checks(ctx context.Context, cur workspaces.Current, userID str
 	items := []CheckItem{
 		item("github_app", "GitHub App created", h.AppEnabled, "Create the GitHub App on the setup page.", "/setup"),
 		item("app_installed", "GitHub App installed", installation != 0,
-			"Install the GitHub App on the repositories you want previews of.", installLink),
+			installDetail, installLink),
 		item("runner", "A runner is online", found && runner.Online && runner.Accepting,
 			"No runner is online. Run deploy/local/install.sh, or add one.", "/settings/runners"),
 	}

@@ -129,6 +129,13 @@ env_default SHIPLOG_KUBE_PORT 6443
 env_default SHIPLOG_SUBNET 172.30.77.0/24
 env_default SHIPLOG_API_IP 172.30.77.10
 [ -z "$version" ] || env_set SHIPLOG_VERSION "$version"
+# 60 % of Docker's memory for tasks, less 3 GiB for shiplog and k3s themselves. A task's
+# default memory (API) and the most one task may hold (runner) are capped by it, else on a
+# small Docker no task would ever fit the runner.
+max_memory=$((mem_mib * 60 / 100 - 3072))
+[ "$max_memory" -ge 2048 ] || max_memory=2048
+task_memory=$((max_memory < 4096 ? max_memory : 4096))
+env_set SHIPLOG_TASK_DEFAULT_MEMORY_MIB "$task_memory"
 for key in SHIPLOG_PORT SHIPLOG_PREVIEW_PORT SHIPLOG_KUBE_PORT; do
   value=${!key:-}
   [ -z "$value" ] || env_set "$key" "$value"
@@ -233,9 +240,6 @@ if [ "$reset_runner" = 1 ] || ! kc -n shiplog-runner get secret shiplog-runner >
   unset token out
 fi
 
-# 60 % of Docker's memory for tasks, less 3 GiB for shiplog and k3s themselves.
-max_memory=$((mem_mib * 60 / 100 - 3072))
-[ "$max_memory" -ge 2048 ] || max_memory=2048
 kc -n shiplog-runner create configmap shiplog-runner \
   --from-literal=SHIPLOG_URL="http://$api_ip:8080" \
   --from-literal=SHIPLOG_PREVIEW_URL="http://{host}.preview.localhost:$preview_port" \
@@ -244,6 +248,7 @@ kc -n shiplog-runner create configmap shiplog-runner \
   --from-literal=SHIPLOG_DATA_NAMESPACE= \
   --from-literal=SHIPLOG_MAX_TASKS=3 \
   --from-literal=SHIPLOG_MAX_MEMORY_MIB="$max_memory" \
+  --from-literal=SHIPLOG_TASK_MEMORY_MIB="$task_memory" \
   --dry-run=client -o yaml |
   kc apply -f - | applied
 
