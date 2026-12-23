@@ -70,6 +70,9 @@ type Config struct {
 	// may create, edit and delete install runners. Ids, not logins: a login
 	// can be renamed and then registered by someone else.
 	InstallAdmins []int64
+	// PRCheckInterval (milestone 5) is how often open PRs are listed for PR
+	// previews, for installs without webhooks; 0 turns the check off.
+	PRCheckInterval time.Duration
 }
 
 // Load reads and validates the environment, reporting every problem at once.
@@ -117,8 +120,9 @@ func Load() (*Config, error) {
 			DiskMiB:      r.Int("SHIPLOG_TASK_DEFAULT_DISK_MIB", 10240),
 			MaxDiskMiB:   r.Int("SHIPLOG_TASK_MAX_DISK_MIB", 20480),
 		},
-		TaskMaxQueued: r.Int("SHIPLOG_TASK_MAX_QUEUED", 20),
-		InstallAdmins: installAdmins(&r, r.String("SHIPLOG_INSTALL_ADMINS", "")),
+		TaskMaxQueued:   r.Int("SHIPLOG_TASK_MAX_QUEUED", 20),
+		InstallAdmins:   installAdmins(&r, r.String("SHIPLOG_INSTALL_ADMINS", "")),
+		PRCheckInterval: prCheckInterval(&r, r.String("SHIPLOG_PR_CHECK_INTERVAL", "1m")),
 	}
 	c.validateTasks(&r)
 	switch c.AgentProvider {
@@ -177,6 +181,20 @@ func Load() (*Config, error) {
 		r.Fail("SHIPLOG_GITHUB_CLIENT_ID/SECRET are required unless SHIPLOG_DEV=1 (local dev login via gh)")
 	}
 	return c, r.Err()
+}
+
+// prCheckInterval reads SHIPLOG_PR_CHECK_INTERVAL: "0" turns the check off,
+// anything else is a duration of at least 30 seconds.
+func prCheckInterval(r *envconf.Reader, v string) time.Duration {
+	if v = strings.TrimSpace(v); v == "0" {
+		return 0
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d < 30*time.Second {
+		r.Fail("SHIPLOG_PR_CHECK_INTERVAL must be 0 (off) or a duration of at least 30s, such as 1m")
+		return 0
+	}
+	return d
 }
 
 // validatePublicURL checks the one origin every external URL derives from:

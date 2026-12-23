@@ -188,20 +188,20 @@ func TestSharedBackend(t *testing.T) {
 	if d := e.detail(t, backend); d.UITasks != 2 || d.Kind != "backend" {
 		t.Fatalf("backend users: %+v", d)
 	}
-	err := e.s.Delete(e.ctx, e.owner, e.alice, backend)
+	err := e.s.Delete(e.ctx, e.owner, e.alice, backend, false)
 	rec := httptest.NewRecorder()
 	writeErr(rec, err)
 	if !errors.Is(err, ErrBackendInUse) || rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"backend_in_use"`) {
 		t.Fatalf("delete in use: %v %s", err, rec.Body)
 	}
 	// Released with its last user, closed at once as no runner claimed it.
-	if err := e.s.Delete(e.ctx, e.owner, e.alice, ui1); err != nil {
+	if err := e.s.Delete(e.ctx, e.owner, e.alice, ui1, false); err != nil {
 		t.Fatal(err)
 	}
 	if d := e.detail(t, backend); d.Desired != "running" {
 		t.Fatalf("backend left with a user: %+v", d.Summary)
 	}
-	if err := e.s.Delete(e.ctx, e.owner, e.alice, ui2); err != nil {
+	if err := e.s.Delete(e.ctx, e.owner, e.alice, ui2, false); err != nil {
 		t.Fatal(err)
 	}
 	if d := e.detail(t, backend); d.Desired != "deleted" || d.State != "closed" {
@@ -485,7 +485,7 @@ func TestResources(t *testing.T) {
 		}
 	}
 	// A closed task of the caller still takes its last entries.
-	if err := e.s.Delete(e.ctx, e.owner, e.alice, id); err != nil {
+	if err := e.s.Delete(e.ctx, e.owner, e.alice, id, false); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.s.Report(e.ctx, a, id, runnerapi.StateReport{State: "closed"}); err != nil {
@@ -534,7 +534,7 @@ func TestListFilters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.s.Delete(e.ctx, e.owner, e.alice, full); err != nil {
+	if err := e.s.Delete(e.ctx, e.owner, e.alice, full, false); err != nil {
 		t.Fatal(err)
 	}
 	all := pagination.Params{Limit: 50}

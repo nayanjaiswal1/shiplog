@@ -177,7 +177,7 @@ func TestMessagesAndStop(t *testing.T) {
 	}
 
 	// A task being deleted takes no messages.
-	if err := e.s.Delete(e.ctx, e.owner, e.alice, id); err != nil {
+	if err := e.s.Delete(e.ctx, e.owner, e.alice, id, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.s.SendMessage(e.ctx, e.owner, e.alice, id, MessageInput{Body: "x"}); !errors.Is(err, errTaskDeleting) {

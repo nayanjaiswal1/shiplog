@@ -55,6 +55,29 @@ func EnqueueRepo(ctx context.Context, tx pgx.Tx, installation int64, repo string
 		repoJob{Installation: installation, Repo: repo, Resource: res}, repoAttempts)
 }
 
+// KindPRPreview is the job that brings a PR's preview, or the task that
+// opened the PR, in line with GitHub (package tasks handles it; contracts
+// m5 §3.3). Its key is "<repo>#<number>", so events of one PR coalesce.
+const (
+	KindPRPreview     = "pr-preview-sync"
+	prPreviewAttempts = 5
+)
+
+// PRPreviewJob is the payload of KindPRPreview.
+type PRPreviewJob struct {
+	Installation int64  `json:"installation_id"`
+	Repo         string `json:"repo"` // owner/name, lower case
+	Number       int    `json:"number"`
+}
+
+// EnqueuePRPreview queues a sync of one PR's preview, as seen by the App
+// installation; one already waiting covers it.
+func EnqueuePRPreview(ctx context.Context, q jobs.Execer, installation int64, repo string, number int) error {
+	repo = strings.ToLower(repo)
+	return jobs.Enqueue(ctx, q, KindPRPreview, fmt.Sprintf("%s#%d", repo, number),
+		PRPreviewJob{Installation: installation, Repo: repo, Number: number}, prPreviewAttempts)
+}
+
 func (s *Syncer) repoJob(ctx context.Context, j jobs.Job) error {
 	var in repoJob
 	if err := json.Unmarshal(j.Payload, &in); err != nil {

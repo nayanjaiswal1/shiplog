@@ -15,12 +15,12 @@ Built against [contracts.md](contracts.md). A box is ticked only after its check
 - [x] 1.3 `gitprovidertest.Run`, passing on `Fake` and on `ghprovider` against an httptest GitHub
 
 ## 2. API (`internal/tasks`, `internal/ghsync`, `cmd/shiplog`, `internal/config`, `internal/workspaces`)
-- [ ] 2.1 Push and PR routes, draft, changes, delete guard, Detail and Summary fields
-- [ ] 2.2 Runner routes: push token, push report (opens the PR), work report; poll carries `Push` and `Fork`; claim takes kind `pr` and waits for fork approval; secrets 409 for forks
-- [ ] 2.3 Comment job
-- [ ] 2.4 Webhook queues `pr-preview-sync`; the sync job; fork approval; PR previews switch
-- [ ] 2.5 One-minute check, `SHIPLOG_PR_CHECK_INTERVAL`; wiring of the factory, jobs and check in `cmd/shiplog`
-- [ ] 2.6 DB tests of contracts §9
+- [x] 2.1 Push and PR routes, draft, changes, delete guard, Detail and Summary fields
+- [x] 2.2 Runner routes: push token, push report (opens the PR), work report; poll carries `Push` and `Fork`; claim takes kind `pr` and waits for fork approval; secrets 409 for forks
+- [x] 2.3 Comment job
+- [x] 2.4 Webhook queues `pr-preview-sync`; the sync job; fork approval; PR previews switch
+- [x] 2.5 One-minute check, `SHIPLOG_PR_CHECK_INTERVAL`; wiring of the factory, jobs and check in `cmd/shiplog`
+- [x] 2.6 DB tests of contracts §9
 
 ## 3. Runner (`internal/preview/runner`, `internal/preview/runtime`, `cmd/shiplog-runner`, `deploy/runner`, `deploy/agent`)
 - [ ] 3.1 Workspace git init, leftover commit and work report after each turn; agent note

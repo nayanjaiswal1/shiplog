@@ -10,6 +10,7 @@ import (
 
 	"github.com/nayanjaiswal1/kit/httputil"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/coding"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/runnerapi"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/users"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/workspaces"
 )
@@ -17,7 +18,9 @@ import (
 // maxCompareFiles bounds the changed files of one side.
 const maxCompareFiles = 500
 
-// ChangedFile is a file the agent changed and how many times.
+// ChangedFile is a file the agent changed: with the runner's work report
+// (milestone 5) Changes is its added plus removed lines, for older tasks how
+// many times the agent changed it.
 type ChangedFile struct {
 	Path    string `json:"path"`
 	Changes int    `json:"changes"`
@@ -32,11 +35,9 @@ type CompareSide struct {
 	Turns        int           `json:"turns"`
 }
 
-// Compare returns two visible tasks side by side (contracts m4 §4).
-//
-// ponytail: changed files come from the agent's file_changed events, not a
-// git diff; a file changed by a shell command is not listed. Upgrade: the
-// runner's changes answer (design §15, milestone 5).
+// Compare returns two visible tasks side by side (contracts m4 §4), with
+// the files of the runner's last work report (contracts m5 §6), or for a
+// task without one the agent's file_changed events.
 func (s *Service) Compare(ctx context.Context, cur workspaces.Current, userID, a, b string) (CompareSide, CompareSide, error) {
 	sa, err := s.compareSide(ctx, cur, userID, a)
 	if err != nil {
@@ -51,6 +52,23 @@ func (s *Service) compareSide(ctx context.Context, cur workspaces.Current, userI
 	var err error
 	if side.Task, err = s.Get(ctx, cur, userID, id); err != nil {
 		return side, err
+	}
+	var reported, truncated bool
+	var changes []runnerapi.FileChange
+	if err := s.pool.QueryRow(ctx, `SELECT work_head <> '', changes, changes_truncated FROM tasks WHERE id = $1`, id).
+		Scan(&reported, &changes, &truncated); err != nil {
+		return side, fmt.Errorf("tasks: work report: %w", err)
+	}
+	if reported {
+		side.Files, side.FilesMore = make([]ChangedFile, 0, min(len(changes), maxCompareFiles)), truncated
+		for i, c := range changes {
+			if i == maxCompareFiles {
+				side.FilesMore = true
+				break
+			}
+			side.Files = append(side.Files, ChangedFile{Path: c.Path, Changes: c.Added + c.Removed})
+		}
+		return side, s.agentTime(ctx, id, &side)
 	}
 	rows, err := s.pool.Query(ctx,
 		`SELECT body->>'path', count(*) FROM task_agent_events
@@ -72,13 +90,18 @@ func (s *Service) compareSide(ctx context.Context, cur workspaces.Current, userI
 	if side.Files == nil {
 		side.Files = []ChangedFile{}
 	}
+	return side, s.agentTime(ctx, id, &side)
+}
+
+// agentTime fills the side's agent seconds and turns.
+func (s *Service) agentTime(ctx context.Context, id string, side *CompareSide) error {
 	if err := s.pool.QueryRow(ctx,
 		`SELECT COALESCE(sum(floor(extract(epoch FROM finished_at - started_at))), 0)::bigint, count(*)
 		 FROM task_messages WHERE task_id = $1 AND started_at IS NOT NULL AND finished_at IS NOT NULL`, id,
 	).Scan(&side.AgentSeconds, &side.Turns); err != nil {
-		return side, fmt.Errorf("tasks: agent time: %w", err)
+		return fmt.Errorf("tasks: agent time: %w", err)
 	}
-	return side, nil
+	return nil
 }
 
 func (s *Service) handleCompare(w http.ResponseWriter, r *http.Request) {

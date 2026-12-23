@@ -191,7 +191,7 @@ func TestRunnerSecrets(t *testing.T) {
 	}
 
 	// A deleted task gets nothing.
-	if err := e.s.Delete(e.ctx, e.owner, e.alice, id); err != nil {
+	if err := e.s.Delete(e.ctx, e.owner, e.alice, id, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := ask(a, sha, "API_KEY"); !errors.As(err, &conflict) {

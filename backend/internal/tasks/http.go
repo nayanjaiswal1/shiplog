@@ -20,6 +20,7 @@ import (
 	"github.com/nayanjaiswal1/kit/auth"
 	"github.com/nayanjaiswal1/kit/httputil"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/github"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/gitprovider"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/manifest"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/plan"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/runnerapi"
@@ -42,6 +43,17 @@ var errSpecs = map[error]httputil.ErrSpec{
 	ErrTemplateExists:      {Status: http.StatusConflict, Code: "template_exists", Message: "A template with this name already exists here."},
 	github.ErrUnauthorized: {Status: http.StatusUnauthorized, Message: "GitHub rejected your token. Sign in again."},
 	github.ErrForbidden:    {Status: http.StatusForbidden, Message: "shiplog cannot read this repo on GitHub."},
+	// Milestone 5 (contracts m5 §6).
+	errPRExists:               {Status: http.StatusConflict, Code: "pr_exists", Message: "This task already has a pull request. Push changes to update it."},
+	errPushActive:             {Status: http.StatusConflict, Code: "push_active", Message: "A push of this task is already under way."},
+	errNothingToPush:          {Status: http.StatusConflict, Code: "nothing_to_push", Message: "There is nothing new to push."},
+	errTaskClosed:             {Status: http.StatusConflict, Code: "task_closed", Message: "The task is closed or being deleted."},
+	errNoAgentWork:            {Status: http.StatusConflict, Code: "no_agent", Message: "Only a task with a coding agent has work to push."},
+	errUnpushed:               {Status: http.StatusConflict, Code: "unpushed", Message: "This task has work that was never pushed. Push it, or delete it anyway."},
+	errNotFork:                {Status: http.StatusConflict, Code: "not_fork", Message: "Only the preview of a fork PR waits for commit approval."},
+	errStale:                  {Status: http.StatusConflict, Code: "stale", Message: "This is no longer the PR's latest commit. Reload and approve the new one."},
+	gitprovider.ErrNoApp:      {Status: http.StatusConflict, Code: "no_app", Message: noAppMessage},
+	gitprovider.ErrPermission: {Status: http.StatusConflict, Code: "app_permissions", Message: permissionMessage},
 }
 
 var writeErr = httputil.DomainErrorWriter(errSpecs, "Something went wrong. Try again.", writeAPIError, writeSettingsError)
@@ -102,6 +114,11 @@ func (s *Service) Routes(r chi.Router) {
 		r.Post("/{id}/messages", s.handleSendMessage)
 		r.Post("/{id}/stop", s.handleStop)
 		r.Get("/{id}/events", s.handleEvents)
+		r.Get("/{id}/pull-request/draft", s.handleDraft)
+		r.Post("/{id}/pull-request", s.handlePullRequest)
+		r.Post("/{id}/push", s.handlePush)
+		r.Get("/{id}/changes", s.handleChanges)
+		r.Post("/{id}/approve-commit", s.handleApproveCommit)
 	})
 	r.Route("/agent-keys", s.agentKeyRoutes)
 	r.Route("/task-limits", s.limitRoutes)
@@ -122,6 +139,8 @@ func (s *Service) ProjectRoutes(r chi.Router) {
 	r.Get("/{slug}/secrets", s.handleListSecrets)
 	r.Put("/{slug}/secrets/{name}", s.handlePutSecret)
 	r.Delete("/{slug}/secrets/{name}", s.handleDeleteSecret)
+	r.Get("/{slug}/pr-previews", s.handleGetPRPreviews)
+	r.Put("/{slug}/pr-previews", s.handlePutPRPreviews)
 }
 
 func uid(r *http.Request) string { id, _ := auth.UserID(r.Context()); return id }
@@ -303,7 +322,7 @@ func (s *Service) handleDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	cur := workspaces.FromContext(r.Context())
 	s.ws.RefreshAccess(r.Context(), cur.ID, uid(r))
-	if err := s.Delete(r.Context(), cur, uid(r), id); err != nil {
+	if err := s.Delete(r.Context(), cur, uid(r), id, r.URL.Query().Get("discard") == "true"); err != nil {
 		writeErr(w, err)
 		return
 	}
@@ -447,6 +466,9 @@ func (s *Service) RunnerRoutes(r chi.Router) {
 	r.Post(runnerapi.PathUsage, s.handleRunnerUsage)
 	r.Post(runnerapi.PathResources, s.handleRunnerResources)
 	r.Post(runnerapi.PathGrow, s.handleRunnerGrow)
+	r.Post(runnerapi.PathPushToken, s.handleRunnerPushToken)
+	r.Post(runnerapi.PathPush, s.handleRunnerPush)
+	r.Post(runnerapi.PathWork, s.handleRunnerWork)
 }
 
 // requireRunner authenticates "Authorization: Bearer slr_..." (401) and
@@ -504,6 +526,10 @@ func writeRunnerErr(w http.ResponseWriter, err error) {
 		httputil.WriteError(w, http.StatusConflict, conflict.msg)
 	case errors.Is(err, ErrNotFound):
 		httputil.WriteError(w, http.StatusNotFound, "Not found.")
+	case errors.Is(err, gitprovider.ErrNoApp):
+		httputil.WriteErrorCode(w, http.StatusConflict, "no_app", noAppMessage)
+	case errors.Is(err, gitprovider.ErrPermission):
+		httputil.WriteErrorCode(w, http.StatusConflict, "app_permissions", permissionMessage)
 	case errors.Is(err, ErrBadClose):
 		httputil.WriteError(w, http.StatusConflict, "closed is accepted only when desired is deleted")
 	case errors.Is(err, github.ErrNotFound), errors.Is(err, github.ErrForbidden), errors.Is(err, github.ErrUnauthorized),
