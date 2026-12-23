@@ -72,7 +72,7 @@ var (
 
 // Keys planned for later milestones.
 var (
-	notYetTop     = map[string]bool{"checks": true, "types": true}
+	notYetTop     = map[string]bool{"checks": true}
 	notYetService = map[string]bool{"image": true}
 )
 
@@ -239,6 +239,8 @@ func Parse(body []byte) (*Config, error) {
 			c.Prepare = p.prepare(f)
 		case f.name == "data":
 			c.Data = p.data(f)
+		case f.name == "types":
+			c.Types = p.types(f)
 		case notYetTop[f.name]:
 			p.fail(f.key.Line, "", "%q is not supported yet", f.name)
 		default:
@@ -417,6 +419,19 @@ func repoPath(v string) error {
 	}
 	_, err := cleanDir(v)
 	return err
+}
+
+func (p *parser) types(f field) Types {
+	var out Types
+	for _, e := range p.fields(f.val, "types") {
+		switch e.name {
+		case "ui":
+			out.UI = p.paths(e, "types.ui", maxWatch)
+		default:
+			p.fail(e.key.Line, "", "unknown key %q", "types."+e.name)
+		}
+	}
+	return out
 }
 
 func (p *parser) prepare(f field) *Prepare {
@@ -771,6 +786,9 @@ func resolve(ref string, ports map[string]int, v Values) (string, error) {
 			port, found := ports[name]
 			if !found {
 				return "", fmt.Errorf("${%s}: no service named %q", ref, name)
+			}
+			if u, ok := v.ServiceURLs[name]; ok {
+				return u, nil
 			}
 			return fmt.Sprintf("http://%s:%d", name, port), nil
 		}

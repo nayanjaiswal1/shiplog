@@ -78,6 +78,14 @@ type PollRequest struct {
 	// once when any of the runner's tasks has a larger one, else waits up to
 	// PollWait. 0 answers at once.
 	Since int64 `json:"since"`
+	// Milestone 3. MaxMemoryMiB is the memory all its tasks may use
+	// together and TaskMemoryMiB the most one task may use; 0 = no limit.
+	MaxMemoryMiB  int     `json:"max_memory_mib"`
+	TaskMemoryMiB int     `json:"task_memory_mib"`
+	Servers       Servers `json:"servers"`
+	// Leftovers is the last repair pass's list, at most MaxLeftovers; it
+	// replaces the stored one. Never nil.
+	Leftovers []Leftover `json:"leftovers"`
 }
 
 // PollResponse lists every task assigned to the runner that is not closed,
@@ -118,6 +126,12 @@ type Task struct {
 	// Agent is the task's coding agent (milestone 2); nil when the task is a
 	// preview without one.
 	Agent *AgentTask `json:"agent"`
+	// Milestone 3. Kind is KindTask or KindBackend; Settings are final.
+	Kind     string   `json:"kind"`
+	Settings Settings `json:"settings"`
+	// BackendID is, for a UI-only task, its project's shared backend: a
+	// KindBackend task in the same poll answer. "" otherwise.
+	BackendID string `json:"backend_id"`
 }
 
 // StateReport is sent by the runner whenever a task's state changes or it
@@ -129,6 +143,11 @@ type StateReport struct {
 	// preview.yml found at the commit, so an admin can read and approve it.
 	Config *Config `json:"config,omitempty"`
 	Events []Event `json:"events"`
+	// Milestone 3. Choices is the task's data plan once made (nil =
+	// unchanged, at most MaxChoices); DiskUsedMiB the last measured size of
+	// its code volume (nil = unchanged).
+	Choices     []Choice `json:"choices,omitempty"`
+	DiskUsedMiB *int     `json:"disk_used_mib,omitempty"`
 }
 
 // Config is a preview.yml body and its sha256 (hex).

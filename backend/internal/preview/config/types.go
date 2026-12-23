@@ -19,6 +19,15 @@ type Config struct {
 	Prepare  *Prepare  // nil = nothing to install
 	Services []Service // sorted by Name
 	Data     Data
+	Types    Types // milestone 3
+}
+
+// Types are the task types the config allows beyond full stack.
+type Types struct {
+	// UI are clean repo paths a UI-only task may change; nil = UI-only
+	// tasks are not possible. A service whose dir is inside one of them is
+	// a UI service; every other service is backend (plan.Split).
+	UI []string
 }
 
 // Service is one long-running process.
@@ -80,6 +89,10 @@ type Values struct {
 	MinIO                   *MinIOValues
 	// Secrets holds the project secrets the config names, by name.
 	Secrets map[string]string
+	// ServiceURLs replace ${services.<name>.url} by service name: a UI-only
+	// task reaches the shared backend's services through the runner
+	// (milestone 3). Nil = every service is in the task's own namespace.
+	ServiceURLs map[string]string
 }
 
 // PostgresValues are ${postgres.*}.
@@ -155,6 +168,25 @@ func (c *Config) SecretNames() []string {
 	out := make([]string, 0, len(set))
 	for n := range set {
 		out = append(out, n)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// Refs lists the ${...} references in the service's env, sorted and
+// unique, never nil.
+func (s Service) Refs() []string {
+	set := map[string]bool{}
+	for _, raw := range s.Env {
+		// Only an unterminated "${" fails, and Parse refuses those files.
+		_, _ = expand(raw, func(ref string) (string, error) {
+			set[ref] = true
+			return "", nil
+		})
+	}
+	out := make([]string, 0, len(set))
+	for r := range set {
+		out = append(out, r)
 	}
 	sort.Strings(out)
 	return out

@@ -126,7 +126,9 @@ func TestParseErrors(t *testing.T) {
 		{"unknown top", svc("") + "extra: 1\n", `preview.yml:8: unknown key "extra"`},
 		{"unknown service key", svc("    command: x\n"), `preview.yml:8: unknown key "services.web.command"`},
 		{"checks", svc("") + "checks: {}\n", `"checks" is not supported yet`},
-		{"types", svc("") + "types: {}\n", `"types" is not supported yet`},
+		{"types unknown", svc("") + "types: {api: [x]}\n", `unknown key "types.api"`},
+		{"types ui root", svc("") + "types: {ui: [.]}\n", `types.ui: "." must name a file or folder`},
+		{"types ui outside", svc("") + "types: {ui: [../x]}\n", `types.ui: "../x"`},
 		{"service image", svc("    image: go:1\n"), `preview.yml:8: "services.web.image" is not supported yet`},
 
 		{"version missing", "image: node\nservices: {web: {run: x, port: 1, public: true}}\n", "version: is required"},
@@ -254,6 +256,8 @@ func TestEnv(t *testing.T) {
 		{name: "escape then ref", raw: "$${x}${preview.host}", want: "${x}h", v: full},
 		{name: "several", raw: "${preview.url}/${preview.host}", want: "https://h.example.com/h", v: full},
 		{name: "self url", raw: "${services.web.url}", want: "http://web:3000", v: full},
+		{name: "url through the runner", raw: "${services.web.url}/api", want: "http://runner:8081/backend/x/web/api",
+			v: Values{Key: key, ServiceURLs: map[string]string{"web": "http://runner:8081/backend/x/web"}}},
 		{name: "unknown service", raw: "${services.db.url}", err: `service web: env X: ${services.db.url}: no service named "db"`, v: full},
 		{name: "unknown", raw: "${foo}", err: "service web: env X: unknown value ${foo}", v: full},
 		{name: "unterminated", raw: "${preview.url", err: "service web: env X: unterminated", v: full},
@@ -277,6 +281,21 @@ func TestEnv(t *testing.T) {
 				t.Errorf("got %q, want %q", env["web"]["X"], tc.want)
 			}
 		})
+	}
+}
+
+func TestTypesAndRefs(t *testing.T) {
+	c, err := Parse([]byte("version: 1\nimage: node\nservices:\n  web:\n    dir: web\n    run: x\n    port: 3000\n    public: true\n" +
+		"    env: {A: '${services.api.url}', B: '${services.api.url}/x', C: '${preview.url}'}\n" +
+		"  api: {run: y, port: 8080}\ntypes:\n  ui: [web, shared/ui]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(c.Types.UI, ","); got != "web,shared/ui" {
+		t.Errorf("types.ui = %q", got)
+	}
+	if got := strings.Join(c.Services[1].Refs(), ","); got != "preview.url,services.api.url" {
+		t.Errorf("refs = %q", got)
 	}
 }
 
