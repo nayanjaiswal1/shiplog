@@ -66,9 +66,13 @@ An AI agent runs commands that nobody checked first, on code that may contain hi
 ```
 you ──► dashboard ──► API: key stored encrypted ──► runner's gateway: key in memory only
                                                          ▲
-agent container: ANTHROPIC_BASE_URL = gateway ───────────┘
+agent container: ANTHROPIC_BASE_URL = gateway ───────────┤
                  ANTHROPIC_API_KEY  = task pass, not the key
+                 OPENAI_BASE_URL    = gateway/v1 ────────┘
+                 CODEX_API_KEY      = task pass, not the key
 ```
+
+Claude Code sends the pass in `x-api-key`; Codex sends it as `Authorization: Bearer <pass>`. The gateway reads the pass only in the header and after the prefix of the provider it was issued for, and forwards the real key the same way (`Bearer <key>` for OpenAI). A Claude pass is refused on OpenAI's path `/v1/responses`, and a Codex pass on Anthropic's paths. Of the agent's request headers only `Content-Type`, `Accept` and the provider's own list go on (Anthropic: `Anthropic-Version`, `Anthropic-Beta`; OpenAI: `OpenAI-Beta`, `originator`, `session_id`); cookies, other authorization headers and `ChatGPT-Account-Id` are dropped. Tokens are counted from Anthropic's and OpenAI's answers, streamed or not.
 
 1. You paste the key once, in Settings → Coding agents, for yourself or for the whole workspace. It is stored encrypted and never shown again; the screen shows only its last 4 characters.
 2. When a task starts, the runner creates a **task pass**: random, valid only for that task, only for that agent's provider, only while the task runs.
@@ -113,13 +117,13 @@ Rules for the CLI login:
 
 | Secret | Created | Removed |
 |---|---|---|
-| Clone token | for each fetch | expires within an hour |
+| Clone token | by the API for each fetch into the runner's bare repo cache: one repo, Contents read; in the runner's memory only, given to git through its environment (never argv, a file, a log or a task container) | expires within an hour; dropped after the fetch |
 | Push token | by the API for each push: one repo, Contents write, at most one hour; only in the push Job's Secret | revoked when the push ends; the Job and its Secret are deleted |
 | PR token | by the API for PR calls: one repo, Pull requests only; kept in the API's memory | unused 5 minutes before it expires |
 | Workspace bundle | for each push, in the runner's cache (no token in it) | deleted when the push ends |
 | Private package token | entered by an admin | used only during `prepare`, never in an image layer |
 | Project secrets | entered by an admin | until removed; given only to services that name them |
-| Task database, bucket and random values | with the task | with the task |
+| Task database, bucket and random values | with the task (never in a waiting workspace: added when a task takes it) | with the task |
 | Runner token | when a runner is added | when it is removed; only a hash is stored |
 
 ## 7. Installs

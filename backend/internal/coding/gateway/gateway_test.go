@@ -112,7 +112,7 @@ func setup(t *testing.T, limits runnerapi.AgentLimits) (*Gateway, *reports, *ups
 
 func upstreamOf(base string) coding.Upstream {
 	return coding.Upstream{BaseURL: base, KeyHeader: "x-api-key", Paths: []string{"/v1/messages"},
-		BaseURLEnv: "ANTHROPIC_BASE_URL", KeyEnv: "ANTHROPIC_API_KEY"}
+		Headers: []string{"Anthropic-Version", "Anthropic-Beta"}, BaseURLEnv: "ANTHROPIC_BASE_URL", KeyEnv: "ANTHROPIC_API_KEY"}
 }
 
 func call(t *testing.T, base, pass, path, body string) (int, string) {
@@ -332,5 +332,99 @@ func TestForgetKey(t *testing.T) {
 	defer g.mu.Unlock()
 	if len(g.keys) != 0 {
 		t.Fatal("key value kept")
+	}
+}
+
+const openAIKey = "sk-openai-real-0123456789"
+
+// responsesSSE is an OpenAI Responses stream: usage only in response.completed.
+const responsesSSE = "event: response.created\n" +
+	`data: {"type":"response.created","response":{"usage":null}}` + "\n\n" +
+	"event: response.output_text.delta\n" +
+	`data: {"type":"response.output_text.delta","delta":"hi"}` + "\n\n" +
+	"event: response.completed\n" +
+	`data: {"type":"response.completed","response":{"usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":80},"output_tokens":12,"output_tokens_details":{"reasoning_tokens":4},"total_tokens":112}}}` + "\n\n"
+
+func codexUpstream(base string) coding.Upstream {
+	return coding.Upstream{BaseURL: base, KeyHeader: "Authorization", KeyPrefix: "Bearer ", Paths: []string{"/v1/responses"},
+		Headers: []string{"Openai-Beta", "Originator", "Session_id"}, BaseURLEnv: "OPENAI_BASE_URL", BaseURLPath: "/v1", KeyEnv: "CODEX_API_KEY"}
+}
+
+// TestBearerPass: a Codex pass in Authorization is swapped for "Bearer
+// <key>", only its upstream's headers go on, a Claude pass cannot use the
+// OpenAI path and a Codex pass cannot use Anthropic's header.
+func TestBearerPass(t *testing.T) {
+	var got []http.Header
+	var mu sync.Mutex
+	us := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		got = append(got, r.Header.Clone())
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, responsesSSE)
+	}))
+	t.Cleanup(us.Close)
+	rep := &reports{}
+	g := New(rep.report, nil)
+	gs := httptest.NewServer(g)
+	t.Cleanup(gs.Close)
+	codexPass := g.Issue("task1", 3, Key{ID: "key2", Value: openAIKey, Task: "task1"}, codexUpstream(us.URL))
+	claudePass := g.Issue("task1", 3, Key{ID: "key1", Value: realKey, Task: "task1"}, upstreamOf(us.URL))
+
+	send := func(header, value string) int {
+		req, _ := http.NewRequest(http.MethodPost, gs.URL+"/v1/responses", strings.NewReader(`{"model":"gpt-5-codex","stream":true}`))
+		req.Header.Set(header, value)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("OpenAI-Beta", "responses=experimental")
+		req.Header.Set("session_id", "s1")
+		req.Header.Set("Anthropic-Version", "2023-06-01")
+		req.Header.Set("Chatgpt-Account-Id", "acct")
+		req.Header.Set("Cookie", "a=b")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, res.Body)
+		res.Body.Close()
+		return res.StatusCode
+	}
+	for name, tc := range map[string]struct {
+		header, value string
+		code          int
+	}{
+		"claude pass as bearer":     {"Authorization", "Bearer " + claudePass, 401},
+		"claude pass in its header": {"x-api-key", claudePass, 404},
+		"codex pass without bearer": {"Authorization", codexPass, 401},
+		"codex pass in x-api-key":   {"x-api-key", codexPass, 401},
+		"real key":                  {"Authorization", "Bearer " + openAIKey, 401},
+	} {
+		if code := send(tc.header, tc.value); code != tc.code {
+			t.Errorf("%s: %d, want %d", name, code, tc.code)
+		}
+	}
+	if len(got) != 0 {
+		t.Fatal("a refused request reached upstream")
+	}
+	if code := send("Authorization", "Bearer "+codexPass); code != 200 {
+		t.Fatalf("codex pass: %d", code)
+	}
+	h := got[0]
+	if h.Get("Authorization") != "Bearer "+openAIKey || h.Get("Openai-Beta") != "responses=experimental" || h.Get("Session_id") != "s1" ||
+		h.Get("Anthropic-Version") != "" || h.Get("Chatgpt-Account-Id") != "" || h.Get("Cookie") != "" || h.Get("x-api-key") != "" {
+		t.Fatalf("forwarded %v", h)
+	}
+	g.Flush(context.Background(), "task1")
+	want := runnerapi.UsageItem{KeyID: "key2", MessageID: 3, Model: "gpt-5-codex", Requests: 1, InputTokens: 100, OutputTokens: 12}
+	if items := rep.all("task1"); len(items) != 1 || items[0] != want {
+		t.Fatalf("usage %+v", items)
+	}
+}
+
+func TestResponsesJSONUsage(t *testing.T) {
+	u := newUsageReader(false)
+	u.write([]byte(`{"id":"resp_1","object":"response","usage":{"input_tokens":50,"input_tokens_details":{"cached_tokens":40},`))
+	u.write([]byte(`"output_tokens":7,"total_tokens":57}}`))
+	if got := u.tokens(); got != (tokens{input: 50, output: 7}) {
+		t.Fatalf("%+v", got)
 	}
 }

@@ -6,9 +6,10 @@ package agents
 import (
 	"github.com/nayanjaiswal1/shiplog/backend/internal/coding"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/coding/claude"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/coding/codex"
 )
 
 // All returns every coding agent with its provider's real API address.
 func All() map[string]coding.Agent {
-	return map[string]coding.Agent{claude.Name: claude.New("")}
+	return map[string]coding.Agent{claude.Name: claude.New(""), codex.Name: codex.New("")}
 }
