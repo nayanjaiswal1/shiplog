@@ -33,7 +33,10 @@ import (
 // container without services, once the runner offers one.
 
 //go:embed draft_prompt.md
-var draftPrompt string
+var draftPromptFile string
+
+// draftPrompt is the system prompt, with LF line ends whatever the checkout.
+var draftPrompt = strings.ReplaceAll(draftPromptFile, "\r\n", "\n")
 
 // Draft bounds besides those of m7.go.
 const (
