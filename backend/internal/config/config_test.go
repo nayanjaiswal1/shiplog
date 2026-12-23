@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/nayanjaiswal1/kit/envconf"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/plan"
 )
 
 func TestDevLoginOnlyOnLoopbackWithoutOAuth(t *testing.T) {
@@ -54,6 +55,30 @@ func TestPublicURLHostedNeedsHTTPS(t *testing.T) {
 			t.Errorf("%s %q: err %v, want ok=%v", c.addr, c.url, err, c.ok)
 		} else if c.ok && cfg.PublicURL != c.want {
 			t.Errorf("%s %q: PublicURL %q, want %q", c.addr, c.url, cfg.PublicURL, c.want)
+		}
+	}
+}
+
+func TestTaskSettings(t *testing.T) {
+	ok := plan.Instance{MemoryMiB: 4096, MaxMemoryMiB: 8192, DiskMiB: 10240, MaxDiskMiB: 20480}
+	cases := []struct {
+		name   string
+		inst   plan.Instance
+		queued int
+		ok     bool
+	}{
+		{"defaults", ok, 20, true},
+		{"default above ceiling", plan.Instance{MemoryMiB: 9000, MaxMemoryMiB: 8192, DiskMiB: 10240, MaxDiskMiB: 20480}, 20, false},
+		{"tiny disk", plan.Instance{MemoryMiB: 4096, MaxMemoryMiB: 8192, DiskMiB: 100, MaxDiskMiB: 20480}, 20, false},
+		{"memory over the table's check", plan.Instance{MemoryMiB: 4096, MaxMemoryMiB: taskMemoryCeiling + 1, DiskMiB: 10240, MaxDiskMiB: 20480}, 20, false},
+		{"negative queue", ok, -1, false},
+	}
+	for _, c := range cases {
+		var r envconf.Reader
+		cfg := Config{TaskInstance: c.inst, TaskMaxQueued: c.queued}
+		cfg.validateTasks(&r)
+		if err := r.Err(); (err == nil) != c.ok {
+			t.Errorf("%s: err %v, want ok=%v", c.name, err, c.ok)
 		}
 	}
 }

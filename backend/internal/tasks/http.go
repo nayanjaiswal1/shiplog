@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -20,6 +21,7 @@ import (
 	"github.com/nayanjaiswal1/kit/httputil"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/github"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/manifest"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/plan"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/runnerapi"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/users"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/workspaces"
@@ -35,11 +37,24 @@ var errSpecs = map[error]httputil.ErrSpec{
 	ErrRepoNotInProject:    {Status: http.StatusUnprocessableEntity, Fields: map[string]string{"repo": "This repo is not part of the project."}},
 	ErrNoRef:               {Status: http.StatusUnprocessableEntity, Fields: map[string]string{"ref": "No such branch or tag on GitHub."}},
 	ErrTooManySecrets:      {Status: http.StatusConflict, Message: "A project holds at most 100 secrets."},
+	ErrQueueFull:           {Status: http.StatusConflict, Code: "queue_full"}, // the message is the error's own (queueFull)
+	ErrBackendInUse:        {Status: http.StatusConflict, Code: "backend_in_use", Message: "UI-only tasks still use this backend. Delete them first."},
 	github.ErrUnauthorized: {Status: http.StatusUnauthorized, Message: "GitHub rejected your token. Sign in again."},
 	github.ErrForbidden:    {Status: http.StatusForbidden, Message: "shiplog cannot read this repo on GitHub."},
 }
 
-var writeErr = httputil.DomainErrorWriter(errSpecs, "Something went wrong. Try again.", writeAPIError)
+var writeErr = httputil.DomainErrorWriter(errSpecs, "Something went wrong. Try again.", writeAPIError, writeSettingsError)
+
+// writeSettingsError answers a setting plan.Merge or plan.ParseLayer
+// refused with 422 and the setting's path as the field.
+func writeSettingsError(w http.ResponseWriter, err error) bool {
+	var fe *plan.FieldError
+	if !errors.As(err, &fe) {
+		return false
+	}
+	httputil.WriteFieldErrors(w, http.StatusUnprocessableEntity, map[string]string{fe.Field: fe.Message})
+	return true
+}
 
 // Routes mounts /tasks, /agent-keys and /runners; the caller wraps them in
 // auth, CSRF and workspaces.Middleware.
@@ -47,6 +62,7 @@ func (s *Service) Routes(r chi.Router) {
 	r.Route("/tasks", func(r chi.Router) {
 		r.Get("/", s.handleList)
 		r.Post("/", s.handleCreate)
+		r.Post("/resolve", s.handleResolve)
 		r.Get("/{id}", s.handleGet)
 		r.Delete("/{id}", s.handleDelete)
 		r.Post("/{id}/open", s.handleOpen)
@@ -56,6 +72,7 @@ func (s *Service) Routes(r chi.Router) {
 		r.Get("/{id}/events", s.handleEvents)
 	})
 	r.Route("/agent-keys", s.agentKeyRoutes)
+	r.Route("/task-limits", s.limitRoutes)
 	r.Route("/runners", func(r chi.Router) {
 		r.Get("/", s.handleListRunners)
 		r.Post("/", s.handleCreateRunner)
@@ -90,14 +107,46 @@ func (s *Service) handleList(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	f, fields := parseListFilter(r.URL.Query())
+	if len(fields) > 0 {
+		httputil.WriteFieldErrors(w, http.StatusUnprocessableEntity, fields)
+		return
+	}
 	cur := workspaces.FromContext(r.Context())
 	s.ws.RefreshAccess(r.Context(), cur.ID, uid(r))
-	page, err := s.List(r.Context(), cur, uid(r), p)
+	page, err := s.List(r.Context(), cur, uid(r), f, p)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{"items": page.Items, "next_cursor": page.NextCursor})
+}
+
+// parseListFilter reads GET /api/tasks filters; unknown values are field
+// errors.
+func parseListFilter(q url.Values) (ListFilter, map[string]string) {
+	f := ListFilter{Project: q.Get("project"), State: q.Get("state"), Type: q.Get("type"), Agent: q.Get("agent")}
+	fields := map[string]string{}
+	if f.Project != "" && !manifest.ValidSlug(f.Project) {
+		fields["project"] = "Choose a project."
+	}
+	switch f.State {
+	case "", "open", runnerapi.StateQueued, runnerapi.StatePreparing, runnerapi.StateNeedsApproval, runnerapi.StateStarting,
+		runnerapi.StateReady, runnerapi.StateFailed, runnerapi.StateDeleting, runnerapi.StateClosed:
+	default:
+		fields["state"] = "Choose a task state, or open."
+	}
+	switch f.Type {
+	case "", runnerapi.TypeFull, runnerapi.TypeUI, runnerapi.KindBackend:
+	default:
+		fields["type"] = "Choose full, ui or backend."
+	}
+	switch f.Agent {
+	case "", agentProvider, "none":
+	default:
+		fields["agent"] = "Choose claude or none."
+	}
+	return f, fields
 }
 
 type createRequest struct {
@@ -109,6 +158,8 @@ type createRequest struct {
 	Prompt string `json:"prompt"`
 	Model  string `json:"model"`
 	Key    string `json:"key"`
+	// The task's own settings layer (milestone 3); absent or null = none.
+	Settings json.RawMessage `json:"settings"`
 }
 
 // validRef is a git branch or tag name: no spaces, control characters or
@@ -127,15 +178,15 @@ func validRef(s string) bool {
 	return true
 }
 
-func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) {
+// decodeCreate reads and checks a POST /api/tasks body, or with
+// forCreate false a resolve body (project, repo, ref and settings), writing
+// the answer on failure.
+func (s *Service) decodeCreate(w http.ResponseWriter, r *http.Request, forCreate bool) (CreateInput, bool) {
 	var req createRequest
 	if !httputil.DecodeJSON(w, r, &req) {
-		return
+		return CreateInput{}, false
 	}
-	in := CreateInput{
-		Project: strings.TrimSpace(req.Project), Repo: strings.TrimSpace(req.Repo), Ref: strings.TrimSpace(req.Ref),
-		Title: strings.TrimSpace(req.Title), IdempotencyKey: r.Header.Get("Idempotency-Key"),
-	}
+	in := CreateInput{Project: strings.TrimSpace(req.Project), Repo: strings.TrimSpace(req.Repo), Ref: strings.TrimSpace(req.Ref)}
 	fields := map[string]string{}
 	if !manifest.ValidSlug(in.Project) {
 		fields["project"] = "Choose a project."
@@ -146,19 +197,36 @@ func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) {
 	if !validRef(in.Ref) {
 		fields["ref"] = "Enter a branch or tag."
 	}
-	if utf8.RuneCountInString(in.Title) > 200 || !utf8.ValidString(in.Title) {
-		fields["title"] = "Use at most 200 characters."
+	settings, err := plan.ParseLayer(req.Settings)
+	var fe *plan.FieldError
+	if errors.As(err, &fe) {
+		fields[fe.Field] = fe.Message
 	}
-	if req.Prompt != "" {
-		in.Message = &MessageInput{Body: req.Prompt, Model: req.Model, Key: req.Key}
-		messageProblems(*in.Message, "prompt", fields)
+	in.Settings = settings
+	if forCreate {
+		in.Title, in.IdempotencyKey = strings.TrimSpace(req.Title), r.Header.Get("Idempotency-Key")
+		if utf8.RuneCountInString(in.Title) > 200 || !utf8.ValidString(in.Title) {
+			fields["title"] = "Use at most 200 characters."
+		}
+		if req.Prompt != "" {
+			in.Message = &MessageInput{Body: req.Prompt, Model: req.Model, Key: req.Key}
+			messageProblems(*in.Message, "prompt", fields)
+		}
 	}
 	if len(fields) > 0 {
 		httputil.WriteFieldErrors(w, http.StatusUnprocessableEntity, fields)
-		return
+		return in, false
 	}
 	if len(in.IdempotencyKey) > 100 {
 		httputil.WriteError(w, http.StatusBadRequest, "Idempotency-Key is longer than 100 characters.")
+		return in, false
+	}
+	return in, true
+}
+
+func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) {
+	in, ok := s.decodeCreate(w, r, true)
+	if !ok {
 		return
 	}
 	cur := workspaces.FromContext(r.Context())
@@ -298,6 +366,8 @@ func (s *Service) RunnerRoutes(r chi.Router) {
 	r.Post(runnerapi.PathAgentKey, s.handleRunnerAgentKey)
 	r.Post(runnerapi.PathMessage, s.handleRunnerMessage)
 	r.Post(runnerapi.PathUsage, s.handleRunnerUsage)
+	r.Post(runnerapi.PathResources, s.handleRunnerResources)
+	r.Post(runnerapi.PathGrow, s.handleRunnerGrow)
 }
 
 // requireRunner authenticates "Authorization: Bearer slr_..." (401) and

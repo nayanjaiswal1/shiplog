@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -19,6 +21,7 @@ import (
 	"github.com/nayanjaiswal1/kit/db"
 	"github.com/nayanjaiswal1/kit/pagination"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/runnerapi"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/users"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/workspaces"
 )
 
@@ -33,6 +36,23 @@ type Runner struct {
 	MaxTasks   int        `json:"max_tasks"`
 	OpenTasks  int        `json:"open_tasks"`
 	CreatedAt  time.Time  `json:"created_at"`
+	// Milestone 3: what the runner reported on its last poll, and the
+	// memory of its open tasks.
+	MaxMemoryMiB   int                  `json:"max_memory_mib"`
+	TaskMemoryMiB  int                  `json:"task_memory_mib"`
+	MemoryInUseMiB int                  `json:"memory_in_use_mib"`
+	Servers        runnerapi.Servers    `json:"servers"`
+	Leftovers      []runnerapi.Leftover `json:"leftovers"`
+}
+
+// normalise makes the runner's lists [] instead of null.
+func (r *Runner) normalise() {
+	if r.Servers.PostgresExtensions == nil {
+		r.Servers.PostgresExtensions = []string{}
+	}
+	if r.Leftovers == nil {
+		r.Leftovers = []runnerapi.Leftover{}
+	}
 }
 
 // ListRunners returns one page of the workspace's runners, newest first.
@@ -40,14 +60,20 @@ func (s *Service) ListRunners(ctx context.Context, workspaceID string, p paginat
 	p.Limit = min(p.Limit, PageSize)
 	page, err := pagination.Query(ctx, s.pool, p, pagination.Keyset[Runner]{
 		Select: `SELECT r.id::text, r.name, r.instance, COALESCE(r.last_seen_at > now() - $2::interval, false),
-		                r.version, r.last_seen_at, r.max_tasks,
-		                (SELECT count(*) FROM tasks t WHERE t.runner_id = r.id AND t.state <> 'closed'), r.created_at
-		         FROM runners r WHERE r.workspace_id = $1`,
+		                r.version, r.last_seen_at, r.max_tasks, u.n, r.created_at,
+		                r.max_memory_mib, r.task_memory_mib, u.mem, r.servers, r.leftovers
+		         FROM runners r
+		         CROSS JOIN LATERAL (SELECT count(*) AS n, COALESCE(sum(t.memory_mib), 0) AS mem
+		                             FROM tasks t WHERE t.runner_id = r.id AND t.state <> 'closed') u
+		         WHERE r.workspace_id = $1`,
 		Args:    []any{workspaceID, onlineWindow.String()},
 		TimeCol: "r.created_at", IDCol: "r.id",
 		Scan: func(rows pgx.Rows) (Runner, error) {
 			var r Runner
-			return r, rows.Scan(&r.ID, &r.Name, &r.Instance, &r.Online, &r.Version, &r.LastSeenAt, &r.MaxTasks, &r.OpenTasks, &r.CreatedAt)
+			err := rows.Scan(&r.ID, &r.Name, &r.Instance, &r.Online, &r.Version, &r.LastSeenAt, &r.MaxTasks, &r.OpenTasks, &r.CreatedAt,
+				&r.MaxMemoryMiB, &r.TaskMemoryMiB, &r.MemoryInUseMiB, &r.Servers, &r.Leftovers)
+			r.normalise()
+			return r, err
 		},
 		Key: func(r Runner) (time.Time, string) { return r.CreatedAt, r.ID },
 	})
@@ -68,6 +94,7 @@ func (s *Service) CreateRunner(ctx context.Context, cur workspaces.Current, user
 	// collision of 40 random bits, draw again.
 	for attempt := 0; ; attempt++ {
 		r := Runner{Name: name, Instance: strings.ToLower(rand.Text()[:8])}
+		r.normalise()
 		err := s.pool.QueryRow(ctx,
 			`INSERT INTO runners (workspace_id, name, instance, token_hash, created_by)
 			 VALUES ($1, $2, $3, $4, $5) RETURNING id::text, created_at`,
@@ -168,7 +195,57 @@ func validatePoll(req runnerapi.PollRequest) error {
 	if err := runnerapi.CheckPreviewURL(req.PreviewURL); err != nil {
 		return badReport("%s", err.Error())
 	}
+	if req.MaxMemoryMiB < 0 || req.MaxMemoryMiB > maxMemoryMiB || req.TaskMemoryMiB < 0 || req.TaskMemoryMiB > maxMemoryMiB {
+		return badReport("max_memory_mib and task_memory_mib must be between 0 and %d", maxMemoryMiB)
+	}
+	if m := req.Servers.PostgresMajor; m != 0 && (m < 9 || m > 99) {
+		return badReport("servers.postgres_major must be 0 or between 9 and 99")
+	}
+	if len(req.Servers.PostgresExtensions) > maxExtensions {
+		return badReport("at most %d servers.postgres_extensions", maxExtensions)
+	}
+	for _, e := range req.Servers.PostgresExtensions {
+		if !extensionRE.MatchString(e) {
+			return badReport("servers.postgres_extensions: %q is not an extension name", e)
+		}
+	}
+	if len(req.Leftovers) > runnerapi.MaxLeftovers {
+		return badReport("at most %d leftovers", runnerapi.MaxLeftovers)
+	}
+	for _, l := range req.Leftovers {
+		if !validResourceKind(l.Kind) {
+			return badReport("leftover kind %q is not known", l.Kind)
+		}
+		if !validResourceName(l.Name) {
+			return badReport("a leftover name must be 1 to %d characters of valid UTF-8", maxResourceName)
+		}
+		if l.TaskID != "" && !users.ValidUUID(l.TaskID) {
+			return badReport("leftover task_id must be empty or a task id")
+		}
+	}
 	return nil
+}
+
+// Bounds of what a runner reports in milestone 3.
+const (
+	maxMemoryMiB    = 16777216 // the tasks table's memory_mib check
+	maxExtensions   = 200
+	maxResourceName = 200
+	maxReason       = 300
+)
+
+var extensionRE = regexp.MustCompile(`^[a-z0-9_]{1,63}$`)
+
+func validResourceKind(k string) bool {
+	switch k {
+	case runnerapi.ResourceNamespace, runnerapi.ResourceDatabase, runnerapi.ResourceBucket, runnerapi.ResourceLogin:
+		return true
+	}
+	return false
+}
+
+func validResourceName(n string) bool {
+	return n != "" && utf8.ValidString(n) && utf8.RuneCountInString(n) <= maxResourceName
 }
 
 // Long-poll timing; variables so tests need not wait 25 seconds.
@@ -233,32 +310,61 @@ func (s *Service) claimQueued(ctx context.Context, c caller, req runnerapi.PollR
 	return s.claim(ctx, c, req)
 }
 
-// claim updates the runner's row and assigns it queued tasks, in one
-// transaction. It returns how many tasks it claimed.
+// claim updates the runner's row and assigns it queued tasks in fair turns
+// (contracts m3 §5.5), in one transaction. It returns how many tasks it
+// claimed, shared backends included.
 func (s *Service) claim(ctx context.Context, c caller, req runnerapi.PollRequest) (int, error) {
+	exts := slices.Clone(req.Servers.PostgresExtensions)
+	if exts == nil {
+		exts = []string{}
+	}
+	slices.Sort(exts) // plan.Data searches them
+	servers := runnerapi.Servers{PostgresMajor: req.Servers.PostgresMajor, PostgresExtensions: exts, MinIO: req.Servers.MinIO}
+	leftovers := req.Leftovers
+	if leftovers == nil {
+		leftovers = []runnerapi.Leftover{}
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("tasks: begin poll: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
-	// The row lock serialises polls of one runner, so two of them cannot
-	// both fill the same free capacity.
+	// The row lock serialises polls of one runner.
 	if _, err := tx.Exec(ctx,
-		`UPDATE runners SET last_seen_at = now(), version = $2, preview_url = $3, max_tasks = $4 WHERE id = $1`,
-		c.ID, req.RunnerVersion, req.PreviewURL, req.MaxTasks); err != nil {
+		`UPDATE runners SET last_seen_at = now(), version = $2, preview_url = $3, max_tasks = $4,
+		        max_memory_mib = $5, task_memory_mib = $6, servers = $7, leftovers = $8
+		 WHERE id = $1`,
+		c.ID, req.RunnerVersion, req.PreviewURL, req.MaxTasks, req.MaxMemoryMiB, req.TaskMemoryMiB, servers, leftovers); err != nil {
 		return 0, fmt.Errorf("tasks: runner seen: %w", err)
 	}
-	tag, err := tx.Exec(ctx,
-		`WITH pick AS (
-		   SELECT id FROM tasks
-		   WHERE workspace_id = $2 AND runner_id IS NULL AND state = 'queued' AND desired = 'running'
-		   ORDER BY created_at, id
-		   LIMIT GREATEST($3 - (SELECT count(*) FROM tasks WHERE runner_id = $1 AND state <> 'closed'), 0)
-		   FOR UPDATE SKIP LOCKED)
-		 UPDATE tasks t SET runner_id = $1, updated_at = now() FROM pick WHERE t.id = pick.id`,
-		c.ID, c.WorkspaceID, req.MaxTasks)
-	if err != nil {
-		return 0, fmt.Errorf("tasks: claim: %w", err)
+	// Two runners of one workspace cannot both pass a workspace or person
+	// limit: their claims take turns.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('shiplog.claim:' || $1, 0))`, c.WorkspaceID); err != nil {
+		return 0, fmt.Errorf("tasks: lock claims: %w", err)
+	}
+	claimed := 0
+	for range runnerapi.MaxRunnerTasks {
+		var taskID string
+		var backendID *string
+		err := tx.QueryRow(ctx, claimPick,
+			c.ID, c.WorkspaceID, req.MaxTasks, req.MaxMemoryMiB, req.TaskMemoryMiB).Scan(&taskID, &backendID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			break
+		}
+		if err != nil {
+			return 0, fmt.Errorf("tasks: pick task: %w", err)
+		}
+		if backendID != nil {
+			if _, err := tx.Exec(ctx,
+				`UPDATE tasks SET runner_id = $1, updated_at = now() WHERE id = $2 AND runner_id IS NULL`, c.ID, *backendID); err != nil {
+				return 0, fmt.Errorf("tasks: claim backend: %w", err)
+			}
+			claimed++
+		}
+		if _, err := tx.Exec(ctx, `UPDATE tasks SET runner_id = $1, updated_at = now() WHERE id = $2`, c.ID, taskID); err != nil {
+			return 0, fmt.Errorf("tasks: claim: %w", err)
+		}
+		claimed++
 	}
 	if _, err := tx.Exec(ctx,
 		`UPDATE tasks SET state = 'closed', closed_at = now(), updated_at = now()
@@ -269,8 +375,44 @@ func (s *Service) claim(ctx context.Context, c caller, req runnerapi.PollRequest
 	if err := tx.Commit(ctx); err != nil {
 		return 0, fmt.Errorf("tasks: commit poll: %w", err)
 	}
-	return int(tag.RowsAffected()), nil
+	return claimed, nil
 }
+
+// claimPick is one round of the fair claim: the queued task that fits the
+// runner ($1: id, $3: max_tasks, $4: max_memory_mib, $5: task_memory_mib;
+// 0 = no memory limit) and the workspace's ($2) and its person's limits,
+// of the person with the least memory in use, oldest first; with the id of
+// its shared backend when that is not claimed yet and comes along. A UI-only
+// task whose backend another runner holds is never picked. A runner serves
+// one workspace, so the workspace's memory in use (first in the order of
+// design §16.1) is the same for every candidate and left out.
+const claimPick = `
+WITH rn AS (SELECT count(*) AS n, COALESCE(sum(memory_mib), 0) AS mem FROM tasks WHERE runner_id = $1 AND state <> 'closed'),
+     ws AS (SELECT count(*) AS n, COALESCE(sum(memory_mib), 0) AS mem FROM tasks
+            WHERE workspace_id = $2 AND runner_id IS NOT NULL AND state <> 'closed'),
+     wl AS (SELECT max_running, max_memory_mib FROM task_limits WHERE workspace_id = $2 AND user_id IS NULL)
+SELECT t.id::text, CASE WHEN b.runner_id IS NULL THEN b.id::text END
+FROM tasks t
+LEFT JOIN tasks b ON b.id = t.backend_task_id
+LEFT JOIN task_limits pl ON pl.workspace_id = $2 AND pl.user_id = t.created_by
+CROSS JOIN LATERAL (SELECT count(*) AS n, COALESCE(sum(memory_mib), 0) AS mem FROM tasks p
+                    WHERE p.workspace_id = $2 AND p.created_by = t.created_by AND p.runner_id IS NOT NULL AND p.state <> 'closed') pu
+CROSS JOIN LATERAL (SELECT CASE WHEN b.id IS NOT NULL AND b.runner_id IS NULL THEN 1 ELSE 0 END AS n,
+                           CASE WHEN b.id IS NOT NULL AND b.runner_id IS NULL THEN b.memory_mib ELSE 0 END AS mem) nb
+CROSS JOIN rn CROSS JOIN ws
+LEFT JOIN wl ON true
+WHERE t.workspace_id = $2 AND t.kind = 'task' AND t.runner_id IS NULL AND t.state = 'queued' AND t.desired = 'running'
+  AND ($5 = 0 OR (t.memory_mib <= $5 AND nb.mem <= $5))
+  AND (t.backend_task_id IS NULL OR (b.runner_id IS NULL AND b.state <> 'closed') OR b.runner_id = $1)
+  AND rn.n + 1 + nb.n <= $3
+  AND ($4 = 0 OR rn.mem + t.memory_mib + nb.mem <= $4)
+  AND (wl.max_running IS NULL OR ws.n + 1 + nb.n <= wl.max_running)
+  AND (wl.max_memory_mib IS NULL OR ws.mem + t.memory_mib + nb.mem <= wl.max_memory_mib)
+  AND (pl.max_running IS NULL OR pu.n + 1 <= pl.max_running)
+  AND (pl.max_memory_mib IS NULL OR pu.mem + t.memory_mib <= pl.max_memory_mib)
+ORDER BY pu.mem, t.created_at, t.id
+LIMIT 1
+FOR UPDATE OF t SKIP LOCKED`
 
 // runnerTasks returns the runner's open tasks and their largest generation.
 //
@@ -284,7 +426,8 @@ func (s *Service) runnerTasks(ctx context.Context, runnerID string) ([]runnerapi
 		                  WHERE r.project_id = t.project_id AND lower(r.full_name) = t.repo LIMIT 1), ''),
 		        t.preview_host, t.preview_key_enc,
 		        COALESCE((SELECT array_agg(c.sha256 ORDER BY c.sha256) FROM preview_configs c
-		                  WHERE c.project_id = t.project_id AND c.approved_at IS NOT NULL), '{}')
+		                  WHERE c.project_id = t.project_id AND c.approved_at IS NOT NULL), '{}'),
+		        t.kind, t.settings, COALESCE(t.backend_task_id::text, '')
 		 FROM tasks t WHERE t.runner_id = $1 AND t.state <> 'closed' ORDER BY t.created_at, t.id`, runnerID)
 	if err != nil {
 		return nil, 0, fmt.Errorf("tasks: runner tasks: %w", err)
@@ -298,7 +441,8 @@ func (s *Service) runnerTasks(ctx context.Context, runnerID string) ([]runnerapi
 	list, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (row, error) {
 		var x row
 		return x, r.Scan(&x.t.ID, &x.t.Number, &x.t.Generation, &x.t.Desired, &x.t.State, &x.t.Repo, &x.t.Ref, &x.t.Commit,
-			&x.t.Project, &x.t.BaseBranch, &x.t.PreviewHost, &x.enc, &x.t.ApprovedConfigs)
+			&x.t.Project, &x.t.BaseBranch, &x.t.PreviewHost, &x.enc, &x.t.ApprovedConfigs,
+			&x.t.Kind, &x.t.Settings, &x.t.BackendID)
 	})
 	if err != nil {
 		return nil, 0, fmt.Errorf("tasks: scan runner tasks: %w", err)
@@ -346,6 +490,27 @@ func validateReport(rep *runnerapi.StateReport) error {
 		rep.Events[i].Message = cutBytes(strings.ToValidUTF8(rep.Events[i].Message, "?"), maxMessage)
 	}
 	rep.Detail = cutBytes(strings.ToValidUTF8(rep.Detail, "?"), maxDetail)
+	if len(rep.Choices) > runnerapi.MaxChoices {
+		return badReport("at most %d choices", runnerapi.MaxChoices)
+	}
+	for _, ch := range rep.Choices {
+		switch ch.Service {
+		case runnerapi.ChoicePostgres, runnerapi.ChoiceRedis, runnerapi.ChoiceMinIO, runnerapi.ChoiceBackend:
+		default:
+			return badReport("choice service %q is not known", ch.Service)
+		}
+		switch ch.Mode {
+		case runnerapi.ModeShared, runnerapi.ModeContainer, runnerapi.ModeOwn, runnerapi.ModeBackend:
+		default:
+			return badReport("choice mode %q is not known", ch.Mode)
+		}
+		if ch.Reason == "" || !utf8.ValidString(ch.Reason) || strings.ContainsRune(ch.Reason, 0) || utf8.RuneCountInString(ch.Reason) > maxReason {
+			return badReport("a choice reason must be 1 to %d characters of text", maxReason)
+		}
+	}
+	if rep.DiskUsedMiB != nil && *rep.DiskUsedMiB < 0 {
+		return badReport("disk_used_mib must not be negative")
+	}
 	if cfg := rep.Config; cfg != nil {
 		if len(cfg.Body) > maxConfigBody {
 			return badReport("config body is larger than %d bytes", maxConfigBody)
@@ -402,11 +567,20 @@ func (s *Service) Report(ctx context.Context, c caller, taskID string, rep runne
 			return fmt.Errorf("tasks: save config: %w", err)
 		}
 	}
+	// nil choices or disk: unchanged.
+	var choices, disk any
+	if rep.Choices != nil {
+		choices = rep.Choices
+	}
+	if rep.DiskUsedMiB != nil {
+		disk = *rep.DiskUsedMiB
+	}
 	if _, err := tx.Exec(ctx,
 		`UPDATE tasks SET state = $2, detail = $3, updated_at = now(),
 		        config_sha256 = CASE WHEN $4 = '' THEN config_sha256 ELSE $4 END,
-		        closed_at = CASE WHEN $2 = 'closed' THEN now() ELSE closed_at END
-		 WHERE id = $1`, taskID, rep.State, rep.Detail, cfgSHA); err != nil {
+		        closed_at = CASE WHEN $2 = 'closed' THEN now() ELSE closed_at END,
+		        choices = COALESCE($5::jsonb, choices), disk_used_mib = COALESCE($6::int, disk_used_mib)
+		 WHERE id = $1`, taskID, rep.State, rep.Detail, cfgSHA, choices, disk); err != nil {
 		return fmt.Errorf("tasks: update state: %w", err)
 	}
 	if len(rep.Events) > 0 {
