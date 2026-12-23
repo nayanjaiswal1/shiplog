@@ -132,17 +132,18 @@ func (c *Client) do(ctx context.Context, method, path string, body any) (*http.R
 		return res, nil
 	}
 	defer res.Body.Close()
-	msg := apiMessage(res.Body)
+	msg, code := apiMessage(res.Body)
 	if res.StatusCode == http.StatusUpgradeRequired {
 		return nil, fmt.Errorf("%w: %s", ErrProtocol, msg)
 	}
-	return nil, &StatusError{Code: res.StatusCode, Msg: msg}
+	return nil, &StatusError{Code: res.StatusCode, Msg: msg, Reason: code}
 }
 
 // StatusError is a non-2xx answer from the API.
 type StatusError struct {
-	Code int
-	Msg  string
+	Code   int
+	Msg    string
+	Reason string // the envelope's "code", such as "app_permissions"; "" when none
 }
 
 func (e *StatusError) Error() string { return fmt.Sprintf("api answered %d: %s", e.Code, e.Msg) }
@@ -153,17 +154,18 @@ func (e *StatusError) Permanent() bool {
 	return e.Code >= 400 && e.Code < 500 && e.Code != http.StatusRequestTimeout && e.Code != http.StatusTooManyRequests
 }
 
-// apiMessage reads the "error" field of the API's JSON envelope, or the
-// start of the body when it is not JSON.
-func apiMessage(r io.Reader) string {
+// apiMessage reads the "error" and "code" fields of the API's JSON
+// envelope, or the start of the body when it is not JSON.
+func apiMessage(r io.Reader) (msg, code string) {
 	b, _ := io.ReadAll(io.LimitReader(r, 4096))
 	var env struct {
 		Error string `json:"error"`
+		Code  string `json:"code"`
 	}
 	if json.Unmarshal(b, &env) == nil && env.Error != "" {
-		return env.Error
+		return env.Error, env.Code
 	}
-	return strings.TrimSpace(string(b))
+	return strings.TrimSpace(string(b)), ""
 }
 
 // AgentKey fetches the task's model key; the value stays in memory.
@@ -232,4 +234,50 @@ func (c *Client) Grow(ctx context.Context, taskID string, req runnerapi.GrowRequ
 	}
 	res.Body.Close()
 	return nil
+}
+
+// pushPath is a milestone 5 push path of the task's push.
+func pushPath(p, taskID string, pushID int64) string {
+	return strings.Replace(taskPath(p, taskID), "{push}", strconv.FormatInt(pushID, 10), 1)
+}
+
+// Work reports the agent workspace after a turn (milestone 5).
+func (c *Client) Work(ctx context.Context, taskID string, rep runnerapi.WorkReport) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	res, err := c.do(ctx, http.MethodPost, taskPath(runnerapi.PathWork, taskID), rep)
+	if err != nil {
+		return fmt.Errorf("report work: %w", err)
+	}
+	res.Body.Close()
+	return nil
+}
+
+// Push moves the task's push on (milestone 5).
+func (c *Client) Push(ctx context.Context, taskID string, pushID int64, rep runnerapi.PushReport) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	res, err := c.do(ctx, http.MethodPost, pushPath(runnerapi.PathPush, taskID, pushID), rep)
+	if err != nil {
+		return fmt.Errorf("report push %d %s: %w", pushID, rep.Status, err)
+	}
+	res.Body.Close()
+	return nil
+}
+
+// PushToken fetches the running push's token; it goes only into the push
+// Job's Secret (milestone 5).
+func (c *Client) PushToken(ctx context.Context, taskID string, pushID int64) (runnerapi.PushToken, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	var out runnerapi.PushToken
+	res, err := c.do(ctx, http.MethodPost, pushPath(runnerapi.PathPushToken, taskID, pushID), nil)
+	if err != nil {
+		return out, fmt.Errorf("push token: %w", err)
+	}
+	defer res.Body.Close()
+	if err := json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&out); err != nil {
+		return out, fmt.Errorf("push token: decode answer: %w", err)
+	}
+	return out, nil
 }

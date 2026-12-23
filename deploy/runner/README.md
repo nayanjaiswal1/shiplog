@@ -142,6 +142,25 @@ requests in flight at once, then ends the CLI.
 The CLI's telemetry, error reports and auto-update are turned off, so its only model traffic
 goes through the gateway.
 
+### Pushes and pull requests
+
+Before a task's first turn the runner makes `/code` a git repository (branch `shiplog`, tag
+`shiplog-base` on the code as fetched) and commits what each turn leaves. The agent may commit
+too, but never holds a GitHub token. When someone asks to push, the runner commits what is
+left, bundles the history (at most 500 MiB, kept in the code cache) and runs a **push Job**,
+`push-<id>`, in the task's namespace: the default image (it needs `sh`, `git` and `curl`), no
+code volume, 256 MiB within fixed headroom of the task's quota (the services keep running), at
+most 10 minutes. The Job downloads the bundle from the runner's code server with a per-push
+secret, replays the work onto the base commit, and pushes to the task's branch, never forced.
+Its token, scoped to the one repository for one hour, is fetched from shiplog for that push
+only, lives only in the Job's Secret, and is revoked when the Job ends; the Job, its Secret and
+the bundle are then deleted. Shiplog then opens the pull request.
+
+The project's GitHub App needs **Contents: write** and **Pull requests: write** on the repository
+(a missing permission fails the push with "permission"). GitHub refuses changes under
+`.github/workflows/` from an App without **Workflows: write**; such a push fails with the file
+names. A fork PR's preview never gets project secrets.
+
 ## 3. Install
 
 ```sh

@@ -2,6 +2,7 @@ package kubernetes
 
 import (
 	"context"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -382,5 +383,133 @@ func TestTail(t *testing.T) {
 	// "é" is two bytes; a cut through it drops the broken half.
 	if got := tail("aé"+"bc", 3); got != "bc" {
 		t.Errorf("cut = %q", got)
+	}
+}
+
+// A NoCode Job (the push Job, milestone 5) runs without code in /tmp, in
+// the quota's headroom: adding it changes no service's pod.
+func TestEnsureNoCodeJob(t *testing.T) {
+	r, c := jobsTest(t)
+	ctx := context.Background()
+	s := twoServices()
+	if err := r.Ensure(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	before, err := c.AppsV1().Deployments(s.Namespace).Get(ctx, "web", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	push := runtime.Job{Name: "push-7", Image: testToolImage, Run: "git --version", NoCode: true, MemoryMiB: runtime.NoCodeMemoryMiB, TimeoutSecs: 600,
+		Env: map[string]string{"BRANCH": "task/1-x"}, SecretEnv: map[string]string{"PUSH_TOKEN": "ghs_secret"}}
+	s.Jobs = []runtime.Job{push}
+	if err := r.Ensure(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	after, err := c.AppsV1().Deployments(s.Namespace).Get(ctx, "web", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(before.Spec.Template, after.Spec.Template) {
+		t.Error("adding a NoCode Job changed the services' pods")
+	}
+	j := getJob(t, c, s, "push-7")
+	checkJob(t, j, push)
+	p := j.Spec.Template.Spec
+	if len(p.InitContainers) != 1 || p.InitContainers[0].Name != "wait-for-rules" || len(p.Containers) != 1 {
+		t.Fatalf("push containers = %+v / %+v", p.InitContainers, p.Containers)
+	}
+	vols := []string{}
+	for _, v := range p.Volumes {
+		vols = append(vols, v.Name)
+	}
+	if !slices.Equal(vols, []string{"home", "tmp"}) {
+		t.Errorf("push volumes = %v", vols)
+	}
+	run := p.Containers[0]
+	if run.WorkingDir != "/tmp" || envOf(run)["BRANCH"] != "task/1-x" || envOf(run)["PUSH_TOKEN"] != "" {
+		t.Errorf("push run = %+v", run)
+	}
+	if got := secretRefs(run); !slices.Equal(got, []string{"PUSH_TOKEN"}) {
+		t.Errorf("push secret refs = %v", got)
+	}
+	for _, m := range run.VolumeMounts {
+		if m.Name == "code" {
+			t.Error("push Job mounts code")
+		}
+	}
+	if cpu := run.Resources.Limits.Cpu(); cpu.MilliValue() != 500 {
+		t.Errorf("push cpu = %s", cpu)
+	}
+
+	// More than the headroom, or an upload without code, is refused.
+	big := push
+	big.MemoryMiB = runtime.NoCodeMemoryMiB + 1
+	s.Jobs = []runtime.Job{big}
+	if err := r.Ensure(ctx, s); err == nil || !strings.Contains(err.Error(), "without code") {
+		t.Errorf("too big: %v", err)
+	}
+	up := push
+	up.UploadURL = uploadURL
+	s.Jobs = []runtime.Job{up}
+	if err := r.Ensure(ctx, s); err == nil || !strings.Contains(err.Error(), "needs the code") {
+		t.Errorf("upload without code: %v", err)
+	}
+}
+
+// A done Job carries its termination message; a failed one its exit code.
+func TestStatusJobEnds(t *testing.T) {
+	ns := runtime.Namespace(testInstance, testTask)
+	end := func(name string, code int32, msg string) corev1.ContainerStatus {
+		return corev1.ContainerStatus{Name: name, State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: code, Message: msg}}}
+	}
+	failed := batchv1.JobCondition{Type: batchv1.JobFailed, Status: corev1.ConditionTrue, Reason: "BackoffLimitExceeded"}
+	r, _ := jobsTest(t,
+		managedNS(ns, testInstance, testTask),
+		testJob("push-1", batchv1.JobCondition{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}),
+		testJob("push-2", failed),
+		jobPod("push-1-a", "push-1", []corev1.ContainerStatus{end("wait-for-rules", 0, "")}, []corev1.ContainerStatus{end("run", 0, "shiplog-pushed a b\n")}),
+		jobPod("push-2-a", "push-2", []corev1.ContainerStatus{end("wait-for-rules", 0, "")}, []corev1.ContainerStatus{end("run", 10, "rejected\n")}),
+	)
+	st, err := r.Status(context.Background(), ns)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := st.Jobs["push-1"]; !d.Done || d.Message != "shiplog-pushed a b" || d.ExitCode != 0 {
+		t.Errorf("done = %+v", d)
+	}
+	if f := st.Jobs["push-2"]; !f.Failed || f.Message != "rejected" || f.ExitCode != 10 {
+		t.Errorf("failed = %+v", f)
+	}
+}
+
+// A PR preview's code version reaches the code container; a new one
+// changes the pod, so the services restart and refill the volume.
+func TestEnsureCodeVersion(t *testing.T) {
+	r, c := jobsTest(t)
+	ctx := context.Background()
+	s := twoServices()
+	version := func() string {
+		d, err := c.AppsV1().Deployments(s.Namespace).Get(ctx, "web", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return envOf(d.Spec.Template.Spec.InitContainers[1])["CODE_VERSION"]
+	}
+	if err := r.Ensure(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	if v := version(); v != "" {
+		t.Errorf("version without one = %q", v)
+	}
+	s.CodeVersion = "0123456789abcdef0123456789abcdef01234567"
+	if err := r.Ensure(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	if v := version(); v != s.CodeVersion {
+		t.Errorf("version = %q", v)
+	}
+	s.CodeVersion = "a b"
+	if err := r.Ensure(ctx, s); err == nil {
+		t.Error("a code version with a space was taken")
 	}
 }

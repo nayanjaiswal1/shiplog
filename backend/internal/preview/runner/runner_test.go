@@ -99,6 +99,9 @@ type fakeAPI struct {
 	gate    chan struct{} // when set, a code download waits for it
 	agent                 // milestone 2 endpoints
 	m3                    // milestone 3 endpoints
+	m5                    // milestone 5 endpoints
+
+	secretCalls, codeGets int
 }
 
 func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -142,6 +145,7 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		res := runnerapi.SecretsResponse{Values: map[string]string{}, Missing: []string{}}
 		f.mu.Lock()
+		f.secretCalls++
 		for _, n := range req.Names {
 			if v, ok := f.secrets[n]; ok {
 				res.Values[n] = v
@@ -154,6 +158,8 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.Replace(runnerapi.PathCode, "{id}", r.PathValue("id"), 1):
 		f.mu.Lock()
 		gate, codeErr := f.gate, f.codeErr
+		f.codeGets++
+		code := f.code
 		f.mu.Unlock()
 		if gate != nil {
 			select {
@@ -167,7 +173,7 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/gzip")
-		_, _ = w.Write(f.code)
+		_, _ = w.Write(code)
 	case strings.Replace(runnerapi.PathResources, "{id}", r.PathValue("id"), 1),
 		strings.Replace(runnerapi.PathGrow, "{id}", r.PathValue("id"), 1):
 		f.serveM3(w, r)
@@ -175,6 +181,10 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		strings.Replace(strings.Replace(runnerapi.PathMessage, "{id}", r.PathValue("id"), 1), "{message}", r.PathValue("message"), 1),
 		strings.Replace(runnerapi.PathUsage, "{id}", r.PathValue("id"), 1):
 		f.serveAgent(w, r)
+	case strings.Replace(runnerapi.PathWork, "{id}", r.PathValue("id"), 1),
+		pushPath(runnerapi.PathPush, r.PathValue("id"), pushIDOf(r)),
+		pushPath(runnerapi.PathPushToken, r.PathValue("id"), pushIDOf(r)):
+		f.serveM5(w, r)
 	default:
 		http.NotFound(w, r)
 	}
@@ -308,6 +318,8 @@ func setup(t *testing.T, code []byte) (*Runner, *fakeAPI, *fakeRuntime) {
 	mux.Handle("/api/runner/poll", api)
 	mux.Handle("/api/runner/tasks/{id}/{what}", api)
 	mux.Handle("/api/runner/tasks/{id}/messages/{message}", api)
+	mux.Handle("/api/runner/tasks/{id}/pushes/{push}", api)
+	mux.Handle("/api/runner/tasks/{id}/pushes/{push}/token", api)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	rt := &fakeRuntime{exists: map[string]bool{}, goneAt: 1, jobs: map[string]runtime.JobStatus{}}

@@ -141,7 +141,7 @@ func (c *cache) reserve(n int64) error {
 			if err != nil {
 				return err
 			}
-			if fi, err := e.Info(); err == nil && !e.IsDir() && strings.HasSuffix(e.Name(), ".tar.gz") {
+			if fi, err := e.Info(); err == nil && !e.IsDir() && (strings.HasSuffix(e.Name(), ".tar.gz") || strings.HasSuffix(e.Name(), ".bundle")) {
 				used += fi.Size()
 			}
 			return nil
@@ -164,15 +164,85 @@ func (c *cache) release(n int64) {
 	c.mu.Unlock()
 }
 
-// remove deletes the task's code and its own prepared archives.
+// remove deletes the task's code, its push bundles and its own prepared
+// archives.
 func (c *cache) remove(taskID string) error {
-	if err := os.Remove(c.path(taskID)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("remove code: %w", err)
+	if err := c.removeCode(taskID); err != nil {
+		return err
+	}
+	bundles, _ := filepath.Glob(filepath.Join(c.dir, taskID+".push-*.bundle"))
+	for _, b := range bundles {
+		if err := os.Remove(b); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove push bundle: %w", err)
+		}
 	}
 	if err := os.RemoveAll(filepath.Join(c.prepared, taskID)); err != nil {
 		return fmt.Errorf("remove prepared archives: %w", err)
 	}
 	return nil
+}
+
+// removeCode deletes the task's code archive, so the next fetch downloads
+// it again.
+func (c *cache) removeCode(taskID string) error {
+	if err := os.Remove(c.path(taskID)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove code: %w", err)
+	}
+	return nil
+}
+
+// bundlePath is where a push's git bundle is kept (milestone 5).
+func (c *cache) bundlePath(taskID string, pushID int64) string {
+	return filepath.Join(c.dir, fmt.Sprintf("%s.push-%d.bundle", taskID, pushID))
+}
+
+// storeBundle writes what write produces to the push's bundle, at most
+// MaxCode bytes, like a code archive; the file exists only once complete.
+func (c *cache) storeBundle(taskID string, pushID int64, write func(io.Writer) error) (string, error) {
+	if err := c.reserve(MaxCode); err != nil {
+		return "", err
+	}
+	defer c.release(MaxCode)
+	f, err := os.CreateTemp(c.dir, taskID+".*.tmp")
+	if err != nil {
+		return "", fmt.Errorf("code cache: %w", err)
+	}
+	tmp := f.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			f.Close()
+			os.Remove(tmp)
+		}
+	}()
+	if err := write(&capped{w: f, left: MaxCode}); err != nil {
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		return "", fmt.Errorf("code cache: %w", err)
+	}
+	dst := c.bundlePath(taskID, pushID)
+	if err := os.Rename(tmp, dst); err != nil {
+		return "", fmt.Errorf("code cache: %w", err)
+	}
+	ok = true
+	return dst, nil
+}
+
+var errBundleTooBig = fmt.Errorf("the work is larger than %d MiB as a git bundle", MaxCode>>20)
+
+// capped writes at most left bytes, then fails with errBundleTooBig.
+type capped struct {
+	w    io.Writer
+	left int64
+}
+
+func (c *capped) Write(p []byte) (int, error) {
+	if int64(len(p)) > c.left {
+		return 0, errBundleTooBig
+	}
+	c.left -= int64(len(p))
+	return c.w.Write(p)
 }
 
 // preparedPath is where a prepared archive lives: shared ones by key,
@@ -275,9 +345,10 @@ func readConfigFile(path string) ([]byte, error) {
 }
 
 // codeServer serves task pods: GET /code/<task id>/<Derive(key,"code")>,
-// GET /prepared/<task id>/<Derive(key,"prepared")> and the prepare Job's
-// POST /prepared/<task id>/<Derive(key,"prepare-upload")>. Anything else,
-// including a wrong secret, is 404.
+// GET /prepared/<task id>/<Derive(key,"prepared")>, the prepare Job's
+// POST /prepared/<task id>/<Derive(key,"prepare-upload")> and the push
+// Job's GET /bundle/<task id>/<Derive(key,"bundle-<push id>")>. Anything
+// else, including a wrong secret, is 404.
 type codeServer struct {
 	cache *cache
 	key   func(taskID string) ([]byte, bool) // preview key of a task in the latest poll
@@ -285,6 +356,8 @@ type codeServer struct {
 	prepared func(taskID string) string
 	// upload is the task's running prepare Job's upload, nil when none.
 	upload func(taskID string) *upload
+	// bundle is the task's push bundle, nil when none.
+	bundle func(taskID string) *bundleRef
 }
 
 func (s *codeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -305,7 +378,14 @@ func (s *codeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	get := r.Method == http.MethodGet || r.Method == http.MethodHead
 	switch {
 	case parts[1] == "code" && get && is("code"):
-		serveFile(w, r, s.cache.path(id))
+		serveFile(w, r, s.cache.path(id), "application/gzip")
+	case parts[1] == "bundle" && get:
+		b := s.bundle(id)
+		if b == nil || !is(bundlePurpose(b.push)) {
+			http.NotFound(w, r)
+			return
+		}
+		serveFile(w, r, b.path, "application/octet-stream")
 	case parts[1] == "prepared" && get && is("prepared"):
 		p := s.prepared(id)
 		if p == "" {
@@ -314,7 +394,7 @@ func (s *codeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		now := time.Now()
 		_ = os.Chtimes(p, now, now) // in use: keeps a shared archive from expiring
-		serveFile(w, r, p)
+		serveFile(w, r, p, "application/gzip")
 	case parts[1] == "prepared" && r.Method == http.MethodPost && is("prepare-upload"):
 		u := s.upload(id)
 		if u == nil {
@@ -327,13 +407,13 @@ func (s *codeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func serveFile(w http.ResponseWriter, r *http.Request, path string) {
+func serveFile(w http.ResponseWriter, r *http.Request, path, contentType string) {
 	f, err := os.Open(path)
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
 	defer f.Close()
-	w.Header().Set("Content-Type", "application/gzip")
+	w.Header().Set("Content-Type", contentType)
 	http.ServeContent(w, r, "", time.Time{}, f)
 }
