@@ -406,6 +406,12 @@ export interface TaskSummary {
   created_by: { login: string } | null;
   created_at: string;
   updated_at: string;
+  /** Milestone 3: "backend" is a project's shared backend for UI-only tasks. */
+  kind: TaskKind;
+  type: TaskType;
+  /** The coding agent's provider; "" without one. */
+  agent: "" | AgentProvider;
+  memory_mib: number;
 }
 
 export interface TaskEvent {
@@ -415,8 +421,8 @@ export interface TaskEvent {
   message: string;
 }
 
-/** GET /api/tasks/{id}. */
-export interface TaskDetail extends TaskSummary {
+/** GET /api/tasks/{id}. Its `agent` is the agent object, not the Summary's provider string (Go embedding: the outer field wins). */
+export interface TaskDetail extends Omit<TaskSummary, "agent"> {
   /** online: seen within the last 60 s. */
   runner: { id: string; name: string; online: boolean } | null;
   /** "" until ready. */
@@ -431,6 +437,119 @@ export interface TaskDetail extends TaskSummary {
   agent: TaskAgent | null;
   /** May send messages and stop the agent: the creator, owners and admins. */
   can_message: boolean;
+  /** Milestone 3 (openspec/changes/m3/contracts.md §5.6). */
+  settings: TaskSettings;
+  sources: TaskSources;
+  /** [] until the runner planned. */
+  choices: TaskChoice[];
+  /** The cleanup ledger, kind then name. */
+  resources: TaskResource[];
+  /** The shared backend of a UI-only task; null otherwise. */
+  backend: { id: string; number: number; state: TaskState } | null;
+  /** For a shared backend: how many UI-only tasks use it; 0 otherwise. */
+  ui_tasks: number;
+  disk_used_mib: number;
+}
+
+// Milestone 3: settings, data choices, ledger and limits (openspec/changes/m3/contracts.md §5).
+
+export type TaskKind = "task" | "backend";
+export type TaskType = "full" | "ui";
+export type DataChoice = "auto" | "shared" | "container";
+
+/** A task's final settings (runnerapi.Settings): always complete. */
+export interface TaskSettings {
+  type: TaskType;
+  data: { postgres: DataChoice; redis: Exclude<DataChoice, "shared">; minio: DataChoice };
+  env: Record<string, string>;
+  memory_mib: number;
+  disk_mib: number;
+}
+
+export type SettingSource = "built_in" | "project" | "template" | "task" | "ceiling" | "agent";
+
+/** Source of each final field: "type", "data.postgres", "data.redis", "data.minio", "memory_mib", "disk_mib", "env.<NAME>". */
+export type TaskSources = Record<string, SettingSource>;
+
+/** One decision of plan.Data, with its reason. */
+export interface TaskChoice {
+  service: "postgres" | "redis" | "minio" | "backend";
+  mode: "shared" | "container" | "own" | "backend";
+  reason: string;
+}
+
+export type ResourceKind = "namespace" | "database" | "bucket" | "login";
+
+/** One cleanup ledger row of a task. */
+export interface TaskResource {
+  kind: ResourceKind;
+  /** Exact name, so a person can remove it by hand. */
+  name: string;
+  state: "creating" | "created" | "deleting" | "deleted";
+  /** On a shared server; false inside the task's namespace. */
+  shared: boolean;
+  attempts: number;
+  error: string;
+  updated_at: string;
+  /** attempts >= 5. */
+  stuck: boolean;
+}
+
+/** A limit row; null = no limit at that level. */
+export interface TaskLimits {
+  max_running: number | null;
+  max_memory_mib: number | null;
+  max_queued: number | null;
+}
+
+export interface TaskUsage {
+  running: number;
+  memory_mib: number;
+  queued: number;
+}
+
+/** GET /api/task-limits. */
+export interface TaskLimitsView {
+  workspace: TaskLimits;
+  instance: { default_memory_mib: number; max_memory_mib: number; default_disk_mib: number; max_disk_mib: number; max_queued: number };
+  usage: TaskUsage;
+  /** The caller's effective limits and usage. */
+  mine: { limits: TaskLimits; usage: TaskUsage };
+  can_edit: boolean;
+}
+
+/** GET /api/task-limits/people item. */
+export interface PersonLimits {
+  user: { id: string; login: string };
+  limits: TaskLimits;
+  usage: TaskUsage;
+  updated_at: string;
+}
+
+/** The shared data servers a runner has. */
+export interface RunnerServers {
+  /** 0: no shared Postgres. */
+  postgres_major: number;
+  postgres_extensions: string[];
+  minio: boolean;
+}
+
+/** Something with the runner's mark that no task explains; never deleted by shiplog. */
+export interface RunnerLeftover {
+  kind: ResourceKind;
+  name: string;
+  /** "" when the mark holds only part of it. */
+  task_id: string;
+}
+
+/** POST /api/tasks/resolve. */
+export interface ResolveResult {
+  settings: TaskSettings;
+  sources: TaskSources;
+  choices: TaskChoice[];
+  config: { found: boolean; sha256: string; approved: boolean };
+  /** Sentences: missing or invalid config, no runner, a data choice that cannot work. */
+  problems: string[];
 }
 
 // Coding agents (milestone 2, openspec/changes/m2/contracts.md).
@@ -538,6 +657,13 @@ export interface Runner {
   max_tasks: number;
   open_tasks: number;
   created_at: string;
+  /** 0 = no memory limit. */
+  max_memory_mib: number;
+  /** Per-task limit; 0 = none. */
+  task_memory_mib: number;
+  memory_in_use_mib: number;
+  servers: RunnerServers;
+  leftovers: RunnerLeftover[];
 }
 
 /** GET /api/projects/{slug}/secrets item. Values are never sent back. */

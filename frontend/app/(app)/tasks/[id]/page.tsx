@@ -16,6 +16,7 @@ import { usableKeys } from "../../settings/coding-agents/rules";
 import { missingSecretNames } from "../../projects/[slug]/secrets/names";
 import { RepoRef, TaskStateChip } from "../state";
 import { ChatPanel } from "./chat-panel";
+import { TaskDetails } from "./details";
 import { ApproveButton, OpenPreviewButton } from "./task-actions";
 
 type Params = { params: Promise<{ id: string }> };
@@ -78,7 +79,11 @@ export default async function TaskPage({ params }: Params) {
             {task.can_delete && !deleting ? (
               <DeleteButton
                 label="Delete"
-                confirm={`Delete preview #${task.number}? Its namespace and everything running in it are removed. This cannot be undone.`}
+                confirm={
+                  task.kind === "backend"
+                    ? `Delete shared backend #${task.number}? Its namespace and data are removed. This cannot be undone.`
+                    : `Delete preview #${task.number}? Its namespace and everything running in it are removed. This cannot be undone.`
+                }
                 done={`Deleting preview #${task.number}`}
                 run={deleteTask.bind(null, task.id)}
               />
@@ -192,6 +197,8 @@ export default async function TaskPage({ params }: Params) {
           </Card>
           </div>
         </div>
+
+        <TaskDetails task={task} />
       </div>
     </>
   );

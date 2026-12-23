@@ -1,37 +1,102 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { Rocket, Server } from "lucide-react";
+import { FilterX, Rocket, Server, TriangleAlert } from "lucide-react";
 import { apiGet, apiTry } from "@nayanjaiswal1/kit/api/server";
 import { Button } from "@nayanjaiswal1/kit/ui/button";
 import { EmptyState } from "@nayanjaiswal1/kit/ui/empty-state";
 import { PageHeader } from "@nayanjaiswal1/kit/ui/page-header";
 import { Pagination } from "@/components/pagination";
 import { RelativeTime } from "@/components/relative-time";
-import type { AgentKey, Page, ProjectSummary, Runner, TaskSummary } from "@/lib/types";
+import { SelectField } from "@/components/select-field";
+import type { AgentKey, Page, ProjectSummary, Runner, TaskLimitsView, TaskState, TaskSummary } from "@/lib/types";
+import { SLUG_PATTERN } from "@/lib/validation";
 import { activeWorkspace, canManage } from "@/lib/workspace";
+import { formatMiB, taskTypeLabel } from "./labels";
 import { StartPreview } from "./start-preview";
 import { RepoRef, TaskStateChip } from "./state";
 
 export const metadata: Metadata = { title: "Tasks" };
 
-export default async function TasksPage({ searchParams }: { searchParams: Promise<{ cursor?: string }> }) {
-  const { cursor } = await searchParams;
-  // Runners and projects: only the first page, to know whether one exists and to fill the Start preview form.
-  // Keys fill the Start preview key picker; failing to load them only hides it.
-  const [page, runners, projects, ws, keys] = await Promise.all([
-    apiGet<Page<TaskSummary>>(`/api/tasks${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`),
+const STATES: { value: "" | "open" | TaskState; label: string }[] = [
+  { value: "", label: "Any state" },
+  { value: "open", label: "Open" },
+  { value: "queued", label: "Queued" },
+  { value: "preparing", label: "Preparing" },
+  { value: "needs_approval", label: "Needs approval" },
+  { value: "starting", label: "Starting" },
+  { value: "ready", label: "Ready" },
+  { value: "failed", label: "Failed" },
+  { value: "deleting", label: "Deleting" },
+  { value: "closed", label: "Closed" },
+];
+const TYPES = [
+  { value: "", label: "Any type" },
+  { value: "full", label: "Full stack" },
+  { value: "ui", label: "UI only" },
+  { value: "backend", label: "Shared backend" },
+];
+const AGENTS = [
+  { value: "", label: "Any agent" },
+  { value: "claude", label: "Claude" },
+  { value: "none", label: "None" },
+];
+
+type Filters = { project: string; state: string; type: string; agent: string };
+const pick = (v: string | undefined, options: { value: string }[]) => (v && options.some((o) => o.value === v) ? v : "");
+
+/** The filters of the URL that the API accepts (§5.6); anything else is dropped, never sent as a 422. */
+function readFilters(sp: Partial<Filters>): Filters {
+  return {
+    project: sp.project && SLUG_PATTERN.test(sp.project) ? sp.project : "",
+    state: pick(sp.state, STATES),
+    type: pick(sp.type, TYPES),
+    agent: pick(sp.agent, AGENTS),
+  };
+}
+
+export default async function TasksPage({ searchParams }: { searchParams: Promise<Partial<Filters> & { cursor?: string }> }) {
+  const sp = await searchParams;
+  const { cursor } = sp;
+  const filters = readFilters(sp);
+  const query = new URLSearchParams(Object.entries(filters).filter(([, v]) => v));
+  const filtered = query.size > 0;
+  const list = new URLSearchParams(query);
+  if (cursor) list.set("cursor", cursor);
+  // Runners and projects: only the first page, to know whether one exists, to fill the filters and the Start
+  // preview form, and to warn about leftovers. Keys and limits: a failure only hides the picker or the line.
+  const [page, runners, projects, ws, keys, limits] = await Promise.all([
+    apiGet<Page<TaskSummary>>(`/api/tasks${list.size ? `?${list}` : ""}`),
     apiGet<Page<Runner>>("/api/runners"),
     apiGet<Page<ProjectSummary>>("/api/projects"),
     activeWorkspace(),
     apiTry<Page<AgentKey>>("/api/agent-keys"),
+    apiTry<TaskLimitsView>("/api/task-limits"),
   ]);
-  const empty = page.items.length === 0 && !cursor;
+  const manage = canManage(ws);
+  const empty = page.items.length === 0 && !cursor && !filtered;
   const noRunner = runners.items.length === 0;
-  const start = <StartPreview projects={projects.items} moreProjects={Boolean(projects.next_cursor)} keys={keys.data?.items ?? []} />;
+  const leftovers = manage ? runners.items.reduce((n, r) => n + (r.leftovers?.length ?? 0), 0) : 0;
+  const view = limits.ok ? limits.data : undefined;
+  const start = (
+    <StartPreview projects={projects.items} moreProjects={Boolean(projects.next_cursor)} keys={keys.data?.items ?? []} instance={view?.instance} />
+  );
 
   return (
     <>
-      <PageHeader title="Tasks" description="Live previews of a project's repo at one commit, run by your workspace's runner.">
+      <PageHeader
+        title="Tasks"
+        description="Live previews of a project's repo at one commit, run by your workspace's runner."
+        meta={
+          view ? (
+            <p className="text-sm text-muted-foreground tabular-nums">
+              {view.usage.running} running · {formatMiB(view.usage.memory_mib)} of{" "}
+              {view.workspace.max_memory_mib === null ? "no limit" : formatMiB(view.workspace.max_memory_mib)}
+              {" · "}
+              <Link href="/settings/limits">Task limits</Link>
+            </p>
+          ) : null
+        }
+      >
         {empty ? null : (
           <div className="flex flex-wrap gap-2">
             <Button asChild variant="outline">
@@ -53,6 +118,43 @@ export default async function TasksPage({ searchParams }: { searchParams: Promis
           </span>
         </p>
       ) : null}
+
+      {leftovers > 0 ? (
+        <p className="alert-warning mb-4">
+          <TriangleAlert aria-hidden className="mt-0.5 size-4 shrink-0 text-warning" />
+          <span>
+            {leftovers === 1 ? "A runner found 1 leftover" : `Runners found ${leftovers} leftovers`} that no task explains. shiplog never deletes them.{" "}
+            <Link href="/settings/runners">Check them in Settings → Runners</Link>
+          </span>
+        </p>
+      ) : null}
+
+      {empty ? null : (
+        <form method="get" aria-label="Filter tasks" className="card-base mb-4 flex flex-wrap items-end gap-3 p-4">
+          <SelectField
+            name="project"
+            label="Project"
+            value={filters.project}
+            options={[{ value: "", label: "Any project" }, ...projects.items.map((p) => ({ value: p.slug, label: p.name }))]}
+          />
+          <SelectField name="state" label="State" value={filters.state} options={STATES} />
+          <SelectField name="type" label="Type" value={filters.type} options={TYPES} />
+          <SelectField name="agent" label="Agent" value={filters.agent} options={AGENTS} />
+          <div className="flex w-full gap-2 sm:w-auto">
+            <Button type="submit" variant="outline" className="flex-1 sm:flex-none">
+              Filter
+            </Button>
+            {filtered ? (
+              <Button asChild variant="ghost" className="flex-1 sm:flex-none">
+                <Link href="/tasks" className="hover:no-underline">
+                  <FilterX aria-hidden />
+                  Clear
+                </Link>
+              </Button>
+            ) : null}
+          </div>
+        </form>
+      )}
 
       {empty ? (
         <div className="card-base">
@@ -89,6 +191,7 @@ export default async function TasksPage({ searchParams }: { searchParams: Promis
                 <th scope="col">Task</th>
                 <th scope="col">State</th>
                 <th scope="col">Repo</th>
+                <th scope="col">Type</th>
                 <th scope="col" className="w-36">
                   Created
                 </th>
@@ -112,6 +215,15 @@ export default async function TasksPage({ searchParams }: { searchParams: Promis
                   <td data-label="Repo" className="min-w-0">
                     <RepoRef repo={t.repo} gitRef={t.ref} />
                   </td>
+                  <td data-label="Type">
+                    <span className="flex flex-col items-end sm:items-start">
+                      <span className={t.kind === "task" && t.type === "full" ? "" : "font-medium"}>{taskTypeLabel(t)}</span>
+                      <span className="text-xs text-muted-foreground tabular-nums">
+                        {formatMiB(t.memory_mib)}
+                        {t.agent ? " with Claude" : null}
+                      </span>
+                    </span>
+                  </td>
                   <td data-label="Created" className="text-muted-foreground">
                     <RelativeTime iso={t.created_at} />
                     {t.created_by ? <span className="block text-xs">by @{t.created_by.login}</span> : null}
@@ -120,10 +232,28 @@ export default async function TasksPage({ searchParams }: { searchParams: Promis
               ))}
             </tbody>
           </table>
-          {page.items.length === 0 ? <p className="px-4 py-6 text-sm text-muted-foreground">No more tasks.</p> : null}
+          {page.items.length === 0 ? (
+            filtered && !cursor ? (
+              <EmptyState
+                icon={<FilterX />}
+                title="No tasks match these filters"
+                action={
+                  <Button asChild variant="outline">
+                    <Link href="/tasks" className="hover:no-underline">
+                      Clear filters
+                    </Link>
+                  </Button>
+                }
+              >
+                Try another state or type, or clear the filters to see every task.
+              </EmptyState>
+            ) : (
+              <p className="px-4 py-6 text-sm text-muted-foreground">No more tasks.</p>
+            )
+          ) : null}
         </div>
       )}
-      <Pagination basePath="/tasks" cursor={cursor} next={page.next_cursor} />
+      <Pagination basePath={filtered ? `/tasks?${query}` : "/tasks"} cursor={cursor} next={page.next_cursor} />
     </>
   );
 }

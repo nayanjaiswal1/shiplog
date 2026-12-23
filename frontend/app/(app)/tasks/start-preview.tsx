@@ -3,20 +3,22 @@
 import { zodResolver } from "@hookform/resolvers/zod";
 import { Play } from "lucide-react";
 import Link from "next/link";
-import { useRef, useState, useTransition } from "react";
-import { useForm, useWatch } from "react-hook-form";
+import { useEffect, useMemo, useRef, useState, useTransition } from "react";
+import { useForm, useWatch, type Path } from "react-hook-form";
 import { z } from "zod";
 import { Button } from "@nayanjaiswal1/kit/ui/button";
 import { Field } from "@nayanjaiswal1/kit/ui/field";
 import { Input } from "@nayanjaiswal1/kit/ui/input";
 import { Textarea } from "@nayanjaiswal1/kit/ui/textarea";
 import { Modal } from "@/components/modal";
-import type { AgentKey, ProjectSummary } from "@/lib/types";
+import type { AgentKey, ProjectSummary, ResolveResult } from "@/lib/types";
 import { REPO_PATTERN, SLUG_PATTERN } from "@/lib/validation";
 import { MAX_PROMPT_BYTES, promptBytes, usableKeys } from "../settings/coding-agents/rules";
-import { createTask, projectRepos } from "./actions";
+import { createTask, projectRepos, resolveTask } from "./actions";
+import { EMPTY_SETTINGS, isSettingsPath, mapFieldErrors, settingsBody, settingsSchema, type Instance, type SettingsValues } from "./settings-form";
+import { SELECT, SettingsSection, WhatWillBeCreated } from "./task-settings";
 
-const schema = z.object({
+const base = z.object({
   project: z.string().regex(SLUG_PATTERN, "Pick a project."),
   repo: z.string().regex(REPO_PATTERN, "Pick a repo."),
   // Git refuses these characters in branch and tag names.
@@ -30,11 +32,12 @@ const schema = z.object({
   prompt: z.string().refine((s) => promptBytes(s) <= MAX_PROMPT_BYTES, "Keep it under 32 KB."),
   key: z.string(),
 });
-type Values = z.infer<typeof schema>;
+type Values = z.infer<typeof base> & { settings: SettingsValues };
 type RepoOption = { full_name: string; default_branch: string };
+type ResolveState = { status: "idle" } | { status: "loading" } | { status: "error"; message: string } | { status: "ok"; result: ResolveResult };
 
-const SELECT =
-  "h-11 w-full rounded-md border border-input bg-background px-3 font-mono text-sm shadow-card aria-invalid:border-destructive disabled:opacity-50 lg:h-10";
+/** How long the form waits after the last change before asking for "What will be created". */
+const RESOLVE_DELAY_MS = 500;
 
 type Props = (
   | { projects: ProjectSummary[]; moreProjects: boolean; project?: undefined }
@@ -43,6 +46,8 @@ type Props = (
 ) & {
   /** The caller's visible Claude keys; a picker shows when more than one is usable in the picked project. */
   keys?: AgentKey[];
+  /** Defaults and ceilings of memory and disk (GET /api/task-limits); without them the inputs only say "default". */
+  instance?: Instance;
 };
 
 /** The Start preview button and its dialog: project, then repo, then branch, then title. */
@@ -56,10 +61,46 @@ export function StartPreview(props: Props) {
   // Shown inside the dialog: a modal <dialog> sits in the top layer, above any toast.
   const [submitError, setSubmitError] = useState("");
   const [loading, startLoading] = useTransition();
-  const form = useForm<Values>({ resolver: zodResolver(schema), defaultValues: { project: "", repo: "", ref: "", title: "", prompt: "", key: "" } });
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const checkSettings = useMemo(() => settingsSchema(props.instance), [props.instance]);
+  const form = useForm<Values>({
+    resolver: zodResolver(base.extend({ settings: checkSettings })),
+    defaultValues: { project: "", repo: "", ref: "", title: "", prompt: "", key: "", settings: EMPTY_SETTINGS },
+  });
   const { errors, isSubmitting } = form.formState;
-  const picked = useWatch({ control: form.control, name: "project" });
+  const [picked, repo, ref, settings] = useWatch({ control: form.control, name: ["project", "repo", "ref", "settings"] });
   const usable = usableKeys(props.keys ?? [], picked || fixed?.slug);
+
+  // "What will be created": resolve once the inputs rest for RESOLVE_DELAY_MS. Locally invalid settings wait
+  // until fixed; the key string makes the effect run only when the request would change.
+  const [resolved, setResolved] = useState<ResolveState>({ status: "idle" });
+  const resolveSeq = useRef(0);
+  const settingsOk = checkSettings.safeParse(settings).success;
+  const request =
+    picked && repo && ref?.trim() && settingsOk ? JSON.stringify({ project: picked, repo, ref: ref.trim(), settings: settingsBody(settings) }) : "";
+  useEffect(() => {
+    const seq = ++resolveSeq.current;
+    if (!request) return;
+    const timer = setTimeout(async () => {
+      setResolved({ status: "loading" });
+      const res = await resolveTask(JSON.parse(request) as Parameters<typeof resolveTask>[0]);
+      if (resolveSeq.current !== seq) return; // a newer change is on its way
+      if (res.ok && res.data) {
+        form.clearErrors("settings");
+        setResolved({ status: "ok", result: res.data });
+        return;
+      }
+      const mapped = mapFieldErrors(res.fieldErrors);
+      const onSettings = mapped.inputs.filter(([p]) => isSettingsPath(p));
+      for (const [path, message] of onSettings) form.setError(path as Path<Values>, { message });
+      if (onSettings.length) setSettingsOpen(true);
+      setResolved({
+        status: "error",
+        message: onSettings.length ? "Fix the settings above to see what will be created." : (res.error ?? "Could not check what will be created."),
+      });
+    }, RESOLVE_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [request, form]);
 
   function pickRepo(repo: RepoOption | undefined) {
     form.setValue("repo", repo?.full_name ?? "");
@@ -99,17 +140,15 @@ export function StartPreview(props: Props) {
     const prompt = values.prompt.trim() ? values.prompt : "";
     // The picker is hidden with one key or none: the API then picks (contracts §4.2 key choice).
     const key = prompt && usable.length > 1 && usable.some((k) => k.id === values.key) ? values.key : "";
-    const res = await createTask({ ...values, title: values.title || values.ref, prompt, key });
+    const { settings: s, ...rest } = values;
+    const res = await createTask({ ...rest, title: values.title || values.ref, prompt, key, settings: settingsBody(s) });
     // On success the action redirects to the new task.
     if (res.ok) return;
-    const fields = res.fieldErrors ?? {};
-    let focused = false;
-    for (const name of ["project", "repo", "ref", "title", "prompt", "key"] as const) {
-      if (!fields[name]) continue;
-      form.setError(name, { message: fields[name] }, { shouldFocus: !focused });
-      focused = true;
-    }
-    if (!focused) setSubmitError(res.error ?? "Could not start the preview.");
+    // 422 field errors go under their inputs; anything else (409 queue_full, no runner) is the form's error.
+    const mapped = mapFieldErrors(res.fieldErrors);
+    if (mapped.inputs.some(([p]) => isSettingsPath(p))) setSettingsOpen(true);
+    mapped.inputs.forEach(([path, message], i) => form.setError(path as Path<Values>, { message }, { shouldFocus: i === 0 }));
+    if (!mapped.inputs.length || mapped.other.length) setSubmitError(mapped.other.join(" ") || res.error || "Could not start the preview.");
   }
 
   const projectField = form.register("project");
@@ -132,7 +171,7 @@ export function StartPreview(props: Props) {
             </Button>
           </div>
         ) : (
-          <form noValidate onSubmit={form.handleSubmit(onSubmit)} className="flex flex-col gap-4 p-4">
+          <form noValidate onSubmit={form.handleSubmit(onSubmit, (e) => e.settings && setSettingsOpen(true))} className="flex flex-col gap-4 p-4">
             {fixed ? (
               <p className="flex min-w-0 flex-col gap-1 text-sm">
                 <span className="font-medium">Project</span>
@@ -158,7 +197,7 @@ export function StartPreview(props: Props) {
                     void projectField.onChange(e);
                     loadRepos(e.target.value);
                   }}
-                  className={SELECT}
+                  className={`${SELECT} font-mono`}
                 >
                   {projects.map((p) => (
                     <option key={p.slug} value={p.slug}>
@@ -184,7 +223,7 @@ export function StartPreview(props: Props) {
                     pickRepo(repos?.find((r) => r.full_name === e.target.value));
                   }}
                   disabled={!repos?.length}
-                  className={SELECT}
+                  className={`${SELECT} font-mono`}
                 >
                   {repos?.length ? null : <option value="">{loading ? "Loading…" : "No repos"}</option>}
                   {repos?.map((r) => (
@@ -212,7 +251,7 @@ export function StartPreview(props: Props) {
             {usable.length > 1 ? (
               <Field id="sp-key" label="Claude API key" hint="Used for this task's messages." error={errors.key?.message}>
                 {(a) => (
-                  <select {...a} {...form.register("key")} className={SELECT}>
+                  <select {...a} {...form.register("key")} className={`${SELECT} font-mono`}>
                     <option value="">Choose automatically</option>
                     {usable.map((k) => (
                       <option key={k.id} value={k.id}>
@@ -223,6 +262,8 @@ export function StartPreview(props: Props) {
                 )}
               </Field>
             ) : null}
+            <SettingsSection form={form} instance={props.instance} open={settingsOpen} onOpenChange={setSettingsOpen} />
+            <WhatWillBeCreated state={request ? resolved : { status: "idle" }} />
             {submitError ? (
               <p role="alert" className="alert-error break-words">
                 {submitError}
