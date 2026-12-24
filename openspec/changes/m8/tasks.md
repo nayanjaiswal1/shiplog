@@ -1,0 +1,39 @@
+# Tasks
+
+Built against [contracts.md](contracts.md). A box is ticked only after its check was run and its output seen. Each piece edits only its own section.
+
+## 0. Contract
+- [x] 0.1 `proposal.md`, `contracts.md`, this list; no migration, no shared types, no API/protocol/env change (contracts §2)
+- [x] 0.2 `go build ./...`, `go vet ./...` and `go vet -tags=cluster ./...` pass on the branch point
+
+## 1. Docs (contracts §7)
+- [ ] 1.1 `README.md` for strangers; developer setup moved to `CONTRIBUTING.md`
+- [ ] 1.2 `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, issue forms and `config.yml`, PR template
+- [ ] 1.3 `docs/README.md`, `docs/first-task.md`, `docs/extending.md`; `docs/install.md` link
+- [ ] 1.4 `docs/tasks/config.md`: refused keys marked, sample example
+- [ ] 1.5 `docs/open-source.md` ticked; roadmap "Status of milestone 8"; generic wording in roadmap
+- [ ] 1.6 Every relative link resolves (contracts §11)
+
+## 2. Sample (contracts §4)
+- [ ] 2.1 `examples/notes` (API, web, schema, seed, README)
+- [ ] 2.2 `examples/notes/.shiplog/preview.yml` and shiplog's own `.shiplog/preview.yml`
+- [ ] 2.3 `examples_test.go` passes; `bun build` of both servers passes (no run against a cluster)
+
+## 3. Security (contracts §5)
+- [ ] 3.1 Items 1 to 13 of §5.2 checked; fixes with failing-first tests
+- [ ] 3.2 security.md §9 evidence table; every named test exists
+- [ ] 3.3 `SECURITY.md`
+- [ ] 3.4 Person review of push, gateway, delete and approval code (owner)
+- Open (fixes that need a schema, API or protocol change; contracts §2):
+
+## 4. Hygiene (contracts §6)
+- [ ] 4.1 `deploy/deploy-k3s.sh` with `SHIPLOG_DOMAIN`; `deploy/k8s/k3s` generic, Postgres pinned
+- [ ] 4.2 `repo-cleanup` skill removed; no home paths in skills
+- [ ] 4.3 Made-up golden fixture and `TestGoldenChangelog`; `cmd/golden-fixture` removed; classify and manifest tests genericised
+- [ ] 4.4 Docs wording (hosting, design, spec, run-project-preview)
+- [ ] 4.5 `NEXT_TELEMETRY_DISABLED=1` in `frontend/Dockerfile`
+- [ ] 4.6 `.gitleaks.toml`, CI job `hygiene`; both scans pass locally on the tree
+- [ ] 4.7 Screenshots reviewed; re-shoot list:
+
+## 5. Owner
+- [ ] 5.1 The decisions of contracts §9
