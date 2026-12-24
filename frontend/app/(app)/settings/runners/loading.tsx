@@ -7,7 +7,7 @@ export default function Loading() {
         <Skeleton className="h-7 w-32" />
         <Skeleton className="h-4 w-96 max-w-full" />
       </div>
-      <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_22rem]">
+      <div className="grid gap-6 2xl:grid-cols-[minmax(0,1fr)_22rem]">
         <div className="card-base flex flex-col divide-y divide-border">
           {[0, 1, 2].map((i) => (
             <div key={i} className="flex items-center gap-4 px-4 py-4">

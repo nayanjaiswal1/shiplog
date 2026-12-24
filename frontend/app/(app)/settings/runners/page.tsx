@@ -136,10 +136,10 @@ export default async function RunnersPage({ searchParams }: { searchParams: Prom
                       <CheckLine name="Data servers" check={r.checks?.data} />
                     </span>
                   </td>
-                  <td data-label="Open tasks" className="tabular-nums">
+                  <td data-label="Open tasks" className="whitespace-nowrap tabular-nums">
                     {r.open_tasks} of {r.max_tasks}
                   </td>
-                  <td data-label="Memory" className="tabular-nums">
+                  <td data-label="Memory" className="whitespace-nowrap tabular-nums">
                     <span className="flex flex-col items-end sm:items-start">
                       <span>
                         {formatMiB(r.memory_in_use_mib)} of {r.max_memory_mib ? formatMiB(r.max_memory_mib) : "no limit"}
@@ -150,7 +150,7 @@ export default async function RunnersPage({ searchParams }: { searchParams: Prom
                   <td data-label="Servers" className="text-muted-foreground">
                     <span title={r.servers?.postgres_extensions?.join(", ") || undefined}>{serversText(r.servers)}</span>
                   </td>
-                  <td data-label="Last seen" className="text-muted-foreground">
+                  <td data-label="Last seen" className="whitespace-nowrap text-muted-foreground">
                     {r.last_seen_at ? <RelativeTime iso={r.last_seen_at} /> : "Never"}
                   </td>
                   {actions ? (
@@ -242,7 +242,7 @@ export default async function RunnersPage({ searchParams }: { searchParams: Prom
         </p>
       ) : null}
       {canAdd ? (
-        <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_22rem]">
+        <div className="grid gap-6 2xl:grid-cols-[minmax(0,1fr)_22rem]">
           <div className="min-w-0">{list}</div>
           <AddRunnerForm appUrl={APP_URL} manage={manage} installAdmin={installAdmin} labels={allLabels} />
         </div>

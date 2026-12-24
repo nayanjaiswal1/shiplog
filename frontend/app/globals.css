@@ -183,6 +183,11 @@ html[data-theme="dark"]  { color-scheme: dark; }
   .touch-target { @apply inline-flex min-h-11 min-w-11 items-center justify-center; }
 }
 
+/* A table wider than its card scrolls inside it rather than being clipped by the card. */
+@media (width >= 40rem) {
+  .table-cards { overflow-x: auto; }
+}
+
 /* Table rows become stacked cards below 40rem. Unlayered so it beats per-cell
    utilities. Cell labels come from data-label (adapted from MindForge). */
 @media (width < 40rem) {
