@@ -19,6 +19,9 @@ Built against [contracts.md](contracts.md). A box is ticked only after its check
 - [x] 2.2 `examples/notes/.shiplog/preview.yml` and shiplog's own `.shiplog/preview.yml`
 - [x] 2.3 `examples_test.go` passes; `bun build` of both servers passes (no run against a cluster)
 
+- [x] 2.4 Review fixes: `NEXT_ALLOWED_DEV_ORIGINS: ${preview.url}` cut to its full host name by `frontend/next.config.ts` (`next-config.test.ts`); http `SHIPLOG_PUBLIC_URL` accepted on `*.localhost` (`config.IsLoopbackHost`, `TestPublicURLHostedNeedsHTTPS`); `examples_test.go` expects the full URL
+- [ ] 2.5 Shiplog's own preview and the sample run as previews and live-reload (needs cluster)
+
 ## 3. Security (contracts §5)
 - [x] 3.1 Items 1 to 13 of §5.2 checked; fixes with failing-first tests
 - [x] 3.2 security.md §9 evidence table; every named test exists

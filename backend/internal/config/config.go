@@ -226,7 +226,7 @@ func (c *Config) validatePublicURL(r *envconf.Reader) {
 		r.Fail("SHIPLOG_PUBLIC_URL must be an origin like https://shiplog.example.com (no path)")
 		return
 	}
-	if u.Scheme != "https" && !IsLoopbackAddr(u.Hostname()) {
+	if u.Scheme != "https" && !IsLoopbackHost(u.Hostname()) {
 		r.Fail("SHIPLOG_PUBLIC_URL must be https unless it is a loopback URL")
 	}
 }
@@ -298,6 +298,14 @@ func (c *Config) OAuthEnabled() bool { return c.GitHubClientID != "" }
 // so it can never be reached from another machine.
 func (c *Config) DevLoginEnabled() bool {
 	return !c.OAuthEnabled() && c.Dev && IsLoopbackAddr(c.Addr)
+}
+
+// IsLoopbackHost reports whether a URL host name is loopback: a loopback IP,
+// localhost, or any *.localhost name (RFC 6761; browsers resolve it to
+// 127.0.0.1, which is how local previews are served). Listen addresses keep
+// the strict IsLoopbackAddr, since the OS resolver decides where they bind.
+func IsLoopbackHost(host string) bool {
+	return IsLoopbackAddr(host) || strings.HasSuffix(strings.ToLower(strings.TrimSuffix(host, ".")), ".localhost")
 }
 
 // IsLoopbackAddr reports whether a host:port (or bare host) is loopback.

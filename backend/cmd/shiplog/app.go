@@ -230,7 +230,7 @@ func resolveGitHub(ctx context.Context, cfg *config.Config, store *setup.Store) 
 // is not loopback; otherwise the setup page makes the App without one.
 func webhooksReachable(publicURL string) bool {
 	u, err := url.Parse(publicURL)
-	return err == nil && u.Scheme == "https" && !config.IsLoopbackAddr(u.Hostname())
+	return err == nil && u.Scheme == "https" && !config.IsLoopbackHost(u.Hostname())
 }
 
 // serverProvider is the AI provider configured for the whole server, nil

@@ -47,6 +47,10 @@ func TestPublicURLHostedNeedsHTTPS(t *testing.T) {
 		{"127.0.0.1:8080", "http://192.168.1.5:3000", false, ""},
 		{"127.0.0.1:8080", "http://127.0.0.1:3000", true, "http://127.0.0.1:3000"},
 		{"0.0.0.0:8080", "http://localhost:3000", true, "http://localhost:3000"},
+		// the local install's preview URL shape (RFC 6761 *.localhost)
+		{"0.0.0.0:8080", "http://1-sl-x.preview.localhost:8080", true, "http://1-sl-x.preview.localhost:8080"},
+		{"0.0.0.0:8080", "http://localhost.example.com", false, ""},
+		{"0.0.0.0:8080", "http://x.nip.io", false, ""},
 		{"0.0.0.0:8080", "https://shiplog.example.com/app", false, ""},
 		{"0.0.0.0:8080", "shiplog.example.com", false, ""},
 	}
