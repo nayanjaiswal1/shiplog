@@ -72,6 +72,7 @@ services:
     depends_on:
       backend: { condition: service_healthy }
     environment:
+      BACKEND_URL: http://backend:8080 # server-side API calls; the image bakes it only into its rewrites
       SHIPLOG_PUBLIC_URL: http://localhost:${SHIPLOG_PORT:-3000}
     ports: ["127.0.0.1:${SHIPLOG_PORT:-3000}:3000"]
     healthcheck:
