@@ -7,12 +7,12 @@ Built against [contracts.md](contracts.md). A box is ticked only after its check
 - [x] 0.2 `go build ./...`, `go vet ./...` and `go vet -tags=cluster ./...` pass on the branch point
 
 ## 1. Docs (contracts §7)
-- [ ] 1.1 `README.md` for strangers; developer setup moved to `CONTRIBUTING.md`
-- [ ] 1.2 `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, issue forms and `config.yml`, PR template
-- [ ] 1.3 `docs/README.md`, `docs/first-task.md`, `docs/extending.md`; `docs/install.md` link
-- [ ] 1.4 `docs/tasks/config.md`: refused keys marked, sample example
-- [ ] 1.5 `docs/open-source.md` ticked; roadmap "Status of milestone 8"; generic wording in roadmap
-- [ ] 1.6 Every relative link resolves (contracts §11)
+- [x] 1.1 `README.md` for strangers; developer setup moved to `CONTRIBUTING.md`
+- [x] 1.2 `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, issue forms and `config.yml`, PR template
+- [x] 1.3 `docs/README.md`, `docs/first-task.md`, `docs/extending.md`; `docs/install.md` link
+- [x] 1.4 `docs/tasks/config.md`: refused keys marked, sample example
+- [x] 1.5 `docs/open-source.md` ticked; roadmap "Status of milestone 8"; generic wording in roadmap
+- [x] 1.6 Every relative link resolves (contracts §11)
 
 ## 2. Sample (contracts §4)
 - [ ] 2.1 `examples/notes` (API, web, schema, seed, README)

@@ -1,0 +1,38 @@
+name: Feature request
+description: Ask for something shiplog does not do yet.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: Check the [roadmap](https://github.com/nayanjaiswal1/shiplog/blob/main/docs/tasks/roadmap.md) first; it may be planned already.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What you are trying to do, and what stops you today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you would like
+      description: How it would work, in terms of the screens, commands or `.shiplog/preview.yml` keys you would use.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What you do instead today
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Release tracking (sync, compare, MCP)
+        - Tasks and previews
+        - Coding agents
+        - Install and hosting
+        - Docs
+        - Other
+    validations:
+      required: true

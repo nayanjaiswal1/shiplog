@@ -25,14 +25,15 @@ Status: draft. This is the format milestone 1 will build. It lives in the projec
 | `services.<name>.ready_timeout` | no | Default `120s` |
 | `services.<name>.public` | one service | Gets the preview link |
 | `services.<name>.env` | no | Environment values |
-| `services.<name>.memory` | no | Default from the instance |
-| `data.postgres` | no | `version`, `extensions`, `settings`, `migrate`, `seed` |
-| `data.redis` | no | `version`, `prefix_env` |
+| `services.<name>.memory` | no | MiB; default from the instance |
+| `services.<name>.image` | no | **Not supported yet.** Planned: an image for this service only. Every service runs in the project image today. |
+| `data.postgres` | no | `version` (required), `extensions`, `migrate`, `seed`, `watch` (files whose content keys the database template; without it, every commit gets its own). `settings`: **not supported yet**. |
+| `data.redis` | no | `version` (6 or 7, default 7). `prefix_env`: **not supported yet**; each task gets its own small Redis container. |
 | `data.minio` | no | `seed` folder |
-| `checks` | no | Named commands that run when the agent finishes |
-| `types.ui` | no | Files a UI-only task may change |
+| `checks` | no | **Not supported yet.** Planned: named commands that run when the agent finishes. |
+| `types.ui` | no | Folders or files a UI-only task may change. Globs such as `frontend/**` are **not supported yet**: a path with `*` is refused. |
 
-`data.postgres.settings` holds custom server settings. Setting any of them means a separate Postgres container.
+A key marked **not supported yet** is refused with that message and its line number, never ignored. Planned: `data.postgres.settings` holds custom server settings, and setting any of them means a separate Postgres container.
 
 `data.postgres.migrate` is a command. `data.postgres.seed` is a command or a list of `.sql` files. Both run when the template database is made.
 
@@ -52,7 +53,7 @@ Status: draft. This is the format milestone 1 will build. It lives in the projec
 
 ## Draft it for me
 
-On the project's Preview page, **Draft it for me** writes a first `.shiplog/preview.yml` with one of your model keys (`POST /api/projects/{slug}/preview-config/draft`). Nothing from the repo runs:
+On the project's **Preview settings** page, **Draft it for me** writes a first `.shiplog/preview.yml` with one of your model keys (`POST /api/projects/{slug}/preview-config/draft`). Nothing from the repo runs:
 
 1. shiplog reads the repo through GitHub at the branch's head: the list of paths (the first 2000) and, at most two folders deep, these files: `README*`, `package.json`, `go.mod`, `Makefile`, `Procfile`, `Dockerfile*`, compose files, `.env.example`, `.env.sample`, `pyproject.toml`, `requirements*.txt`, `Gemfile`, `Cargo.toml`, `pom.xml`, `build.gradle*`, `.air.toml`, `vite.config.*`, `next.config.*`, `manage.py`, `prisma/schema.prisma`, and an existing `.shiplog/preview.yml`. Each at most 16 KiB, 96 KiB in all. Never `.env` or any other file.
 2. It sends them with this page's format, condensed (`backend/internal/tasks/draft_prompt.md`; change both together), to the key's model: the key's first allowed model, else `claude-opus-5-5` for a Claude key. A Codex key without a model list needs a model named.
@@ -61,11 +62,18 @@ On the project's Preview page, **Draft it for me** writes a first `.shiplog/prev
 
 Each model call counts on the key's day limit and shows as "Config draft" in the key's Usage. A person can draft 10 times an hour. The draft names secrets as `${secrets.*}` and never fills in values; development secrets use `${random.*}`.
 
-The parser refuses `checks`, `services.<name>.image`, `data.postgres.settings` and `data.redis.prefix_env` for now ("not supported yet"), and `types.ui` takes folders or files, not globs; the examples below show the planned format, so drafts leave those out.
+The parser refuses `checks`, `services.<name>.image`, `data.postgres.settings` and `data.redis.prefix_env` for now ("not supported yet"), and `types.ui` takes folders or files, not globs. Drafts leave them out. The sample project below uses none of them; the MindForge example shows the planned format.
+
+## Example: sample project
+
+[examples/notes](../../examples/notes/README.md) is a tiny notes app (a Bun API, a Bun web page and
+Postgres) with a working [`.shiplog/preview.yml`](../../examples/notes/.shiplog/preview.yml). It
+uses only keys the parser accepts today, and needs nothing installed beyond the default image.
+Copy the folder into a new repo to try a first preview ([first task](../first-task.md)).
 
 ## Example: MindForge
 
-Written from the MindForge repo and its existing `dv` preview setup. **It has not been run.**
+Written from the MindForge repo and its existing `dv` preview setup. **It has not been run**, and it shows the planned format: `checks` and the glob in `types.ui` are refused today.
 
 ```yaml
 version: 1

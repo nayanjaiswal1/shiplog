@@ -65,10 +65,13 @@ when its settings changed.
 4. **Sign in with GitHub**, then install the App on the repositories you want previews of (the
    dashboard offers the install link).
 5. Settings, Coding agents: add a Claude or OpenAI API key.
-6. **Getting started** shows what is still missing: the App, its installation, an online runner,
+6. **Get started** shows what is still missing: the App, its installation, an online runner,
    network isolation in the runner's cluster, enough memory, and a key.
-7. On a project's Preview page, **Draft it for me** writes a `.shiplog/preview.yml` from your
+7. On a project's **Preview settings** page, **Draft it for me** writes a `.shiplog/preview.yml` from your
    repository's files. Nothing runs until that file is in the repository and approved.
+
+Next: [your first task](first-task.md), from that config to a preview and a pull request, screen
+by screen.
 
 Without a public HTTPS address the App has no webhook: shiplog finds new pull requests with a
 check every minute.
