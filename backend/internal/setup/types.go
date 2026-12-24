@@ -67,7 +67,7 @@ type ManifestResponse struct {
 type Manifest struct {
 	Name               string            `json:"name"`
 	URL                string            `json:"url"`
-	HookAttributes     *HookAttributes   `json:"hook_attributes,omitempty"` // nil: no webhook (Status.Webhooks false)
+	HookAttributes     *HookAttributes   `json:"hook_attributes"` // always set; Active is Status.Webhooks
 	RedirectURL        string            `json:"redirect_url"`
 	CallbackURLs       []string          `json:"callback_urls"`
 	SetupURL           string            `json:"setup_url"`

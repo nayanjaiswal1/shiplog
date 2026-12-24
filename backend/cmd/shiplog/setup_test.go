@@ -5,8 +5,11 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"io/fs"
+	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"slices"
@@ -66,6 +69,17 @@ func setupEnv(t *testing.T, migrate bool) *setup.Store {
 	return setup.NewStore(pool, vault)
 }
 
+// setupOpen reports whether GET /api/setup at url answers with setup open.
+func setupOpen(url string) bool {
+	resp, err := http.Get(url)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	var body struct{ Data setup.Status }
+	return resp.StatusCode == http.StatusOK && json.NewDecoder(resp.Body).Decode(&body) == nil && body.Data.SetupOpen
+}
+
 func testApp(t *testing.T) setup.StoredApp {
 	t.Helper()
 	k, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -84,6 +98,16 @@ func testApp(t *testing.T) setup.StoredApp {
 func TestRestartIntoStoredApp(t *testing.T) {
 	store := setupEnv(t, false)
 	setupPoll = 50 * time.Millisecond
+	// A known port, so the test can wait until serve is in setup mode: an
+	// App stored between the migrations and the config read would start it
+	// in ready mode, with nothing to notice.
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+	t.Setenv("SHIPLOG_ADDR", addr)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	type result struct {
@@ -95,20 +119,21 @@ func TestRestartIntoStoredApp(t *testing.T) {
 		restart, err := serve(ctx, false)
 		done <- result{restart, err}
 	}()
-	// The first start migrates; insert only once the table is there.
+	// The first start migrates; insert once it answers in setup mode.
 	deadline := time.Now().Add(30 * time.Second)
-	app := testApp(t)
-	for {
-		if _, err := store.Insert(ctx, app); err == nil {
-			break
-		} else if time.Now().After(deadline) {
-			t.Fatalf("insert: %v", err)
+	for !setupOpen("http://" + addr + "/api/setup") {
+		if time.Now().After(deadline) {
+			t.Fatal("serve never answered in setup mode")
 		}
 		select {
 		case r := <-done:
 			t.Fatalf("serve ended before the App was stored: %+v", r)
-		case <-time.After(100 * time.Millisecond):
+		case <-time.After(50 * time.Millisecond):
 		}
+	}
+	app := testApp(t)
+	if _, err := store.Insert(ctx, app); err != nil {
+		t.Fatalf("insert: %v", err)
 	}
 	select {
 	case r := <-done:

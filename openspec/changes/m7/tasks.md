@@ -38,3 +38,8 @@ Built against [contracts.md](contracts.md). A box is ticked only after its check
 - [ ] 5.1 CI `install` job green: install twice, runner isolation ok in k3s, check-policy, uninstall leaves nothing
 - [ ] 5.2 The full journey on Linux and on Docker Desktop for Windows and macOS: setup page, App made, sign in, App installed, key, draft, first preview at `*.preview.localhost`
 - [ ] 5.3 Measured: memory of the k3s container and of the whole install, idle and with one preview
+
+## 6. Review fixes
+- [x] 6.1 Manifest always sends `hook_attributes` (`active: false` on loopback); contracts §3.2 and the loopback test updated
+- [x] 6.2 `ValidCheckResult` refuses a NUL in `detail` (400, not a JSONB 500); case in `TestValidChecks`
+- [ ] 6.3 GitHub accepts the loopback manifest with an inactive hook and creates the App (needs github.com: owner)

@@ -1,6 +1,9 @@
 package runnerapi
 
-import "unicode/utf8"
+import (
+	"strings"
+	"unicode/utf8"
+)
 
 // Milestone 7: one-command install. Contract:
 // openspec/changes/m7/contracts.md. Change it there first. The only addition
@@ -38,14 +41,14 @@ type Checks struct {
 }
 
 // ValidCheckResult reports whether r has a known status and a short,
-// valid UTF-8 detail.
+// valid UTF-8 detail with no NUL (Postgres JSONB rejects \u0000).
 func ValidCheckResult(r CheckResult) bool {
 	switch r.Status {
 	case "", CheckPending, CheckOK, CheckFailed, CheckSkipped:
 	default:
 		return false
 	}
-	return len(r.Detail) <= MaxCheckDetail && utf8.ValidString(r.Detail)
+	return len(r.Detail) <= MaxCheckDetail && utf8.ValidString(r.Detail) && !strings.ContainsRune(r.Detail, 0)
 }
 
 // ValidChecks reports whether every result of c is valid; the API answers

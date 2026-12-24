@@ -113,9 +113,11 @@ func (h *Handler) manifest() Manifest {
 			"actions": "read", "checks": "read", "members": "read",
 		},
 		DefaultEvents: []string{},
+		// Always sent: GitHub defaults hook_attributes.active to true and
+		// then requires a URL, so a loopback install sends active false.
+		HookAttributes: &HookAttributes{URL: h.PublicURL + "/api/github/webhook", Active: h.Webhooks},
 	}
 	if h.Webhooks {
-		m.HookAttributes = &HookAttributes{URL: h.PublicURL + "/api/github/webhook", Active: true}
 		m.DefaultEvents = []string{"pull_request", "push", "create", "delete", "release", "issues", "workflow_run", "check_suite", "member", "repository"}
 	}
 	return m

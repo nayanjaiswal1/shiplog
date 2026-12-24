@@ -67,7 +67,8 @@ func TestManifest(t *testing.T) {
 		}
 		return typed.Data, raw.Data.Manifest
 	}
-	// Loopback: no webhook at all, and no events.
+	// Loopback: an inactive webhook (GitHub needs a URL when active is
+	// left out, as it defaults to true), and no events.
 	w := manifestCall(h, `{"token":"`+token+`"}`)
 	resp, raw := decode(w)
 	cookie := w.Result().Cookies()[0]
@@ -79,7 +80,9 @@ func TestManifest(t *testing.T) {
 		t.Fatalf("post_url %s", resp.PostURL)
 	}
 	m := resp.Manifest
-	if _, ok := raw["hook_attributes"]; ok || m.DefaultEvents == nil || len(m.DefaultEvents) != 0 {
+	hook, _ := raw["hook_attributes"].(map[string]any)
+	if active, ok := hook["active"].(bool); !ok || active || hook["url"] != "http://localhost:3000/api/github/webhook" ||
+		m.DefaultEvents == nil || len(m.DefaultEvents) != 0 {
 		t.Fatalf("loopback manifest has a webhook: %s", w.Body)
 	}
 	if !regexp.MustCompile(`^shiplog-[a-z0-9]{6}$`).MatchString(m.Name) || m.Public || !m.SetupOnUpdate ||
