@@ -135,7 +135,7 @@ export default async function TaskPage({ params, searchParams }: Props) {
       <PageHeader
         title={
           isPr && pr ? (
-            <a href={pr.url} target="_blank" rel="noreferrer" className="break-words text-foreground">
+            <a href={pr.url} target="_blank" rel="noopener noreferrer" className="break-words text-foreground">
               {prHeaderTitle(pr.number, task.title)}
             </a>
           ) : (
@@ -147,7 +147,7 @@ export default async function TaskPage({ params, searchParams }: Props) {
         meta={
           <p className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
             <RepoRef repo={task.repo} gitRef={task.ref} />
-            <a href={`https://github.com/${task.repo}/commit/${task.commit}`} target="_blank" rel="noreferrer" className="font-mono" title={task.commit}>
+            <a href={`https://github.com/${task.repo}/commit/${task.commit}`} target="_blank" rel="noopener noreferrer" className="font-mono" title={task.commit}>
               {task.commit.slice(0, 7)}
             </a>
             {task.project ? <Link href={`/projects/${task.project.slug}`}>{task.project.name}</Link> : <span>Deleted project</span>}
@@ -161,7 +161,7 @@ export default async function TaskPage({ params, searchParams }: Props) {
         <div className="flex flex-wrap gap-2">
           {pr && !isPr ? (
             <Button asChild variant="outline">
-              <a href={pr.url} target="_blank" rel="noreferrer" className="hover:no-underline">
+              <a href={pr.url} target="_blank" rel="noopener noreferrer" className="hover:no-underline">
                 <GitPullRequest aria-hidden />
                 {prChipLabel(pr)}
               </a>

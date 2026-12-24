@@ -233,6 +233,11 @@ func TestEventStream(t *testing.T) {
 	if strings.Contains(body, `"kind":"started"`) || !strings.Contains(body, `"kind":"message"`) || !strings.HasSuffix(body, "event: end\ndata: {}\n\n") {
 		t.Errorf("resumed stream:\n%s", body)
 	}
+	// Another workspace's owner gets nothing of this task (security §5.2 item 1).
+	var other bytes.Buffer
+	if err := e.s.stream(e.ctx, sse{w: &other, flush: func() error { return nil }, deadline: func() {}}, e.otherOwner().ID, e.carol, id, 0); err != nil || other.Len() != 0 {
+		t.Errorf("stream for another workspace: %v\n%s", err, other.String())
+	}
 	// A removed member gets nothing more.
 	dbtest.Exec(t, e.pool, `DELETE FROM workspace_members WHERE workspace_id = $1 AND user_id = $2`, e.team, e.alice)
 	if body := run(0, func() {}); body != "" {

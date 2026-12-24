@@ -6,6 +6,13 @@ import { Button } from "@nayanjaiswal1/kit/ui/button";
 import { Segmented } from "@nayanjaiswal1/kit/ui/segmented";
 import { openTask } from "../actions";
 
+/**
+ * The preview is the project's own untrusted page: it may run scripts, forms and popups on its own origin, but never
+ * navigate the dashboard around it (no allow-top-navigation).
+ */
+const PREVIEW_SANDBOX =
+  "allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals allow-downloads";
+
 type Side = { id: string; number: number; title: string; ready: boolean; previewable: boolean };
 type Opened = { url: string } | { error: string } | null;
 
@@ -65,14 +72,14 @@ export function Previews({ a, b }: { a: Side; b: Side }) {
                 <span className="font-mono text-xs text-muted-foreground tabular-nums">#{s.number}</span>
                 <span className="truncate font-medium">{s.title}</span>
                 {o && "url" in o ? (
-                  <a href={o.url} target="_blank" rel="noreferrer" className="ml-auto inline-flex shrink-0 items-center gap-1 text-xs">
+                  <a href={o.url} target="_blank" rel="noopener noreferrer" className="ml-auto inline-flex shrink-0 items-center gap-1 text-xs">
                     <ExternalLink aria-hidden className="size-3.5" />
                     New tab
                   </a>
                 ) : null}
               </p>
               {o && "url" in o ? (
-                <iframe src={o.url} title={`Preview of task #${s.number}`} className="h-[70dvh] w-full border-0 bg-background" />
+                <iframe src={o.url} sandbox={PREVIEW_SANDBOX} title={`Preview of task #${s.number}`} className="h-[70dvh] w-full border-0 bg-background" />
               ) : (
                 <div className="flex h-48 items-center justify-center px-4 text-center text-sm text-muted-foreground md:h-[70dvh]">
                   {o && "error" in o ? (

@@ -42,7 +42,7 @@ An AI agent runs commands that nobody checked first, on code that may contain hi
 | Stealing a model key | The key stays in the runner's gateway, which adds it to requests | Test, as above |
 | Misusing the gateway | Each task has its own gateway password, valid while it runs, for the model address only, with a request limit | Test |
 | Reading other tasks' data | Own login, database, bucket, Redis, network | Test uses one task's login on another |
-| Filling memory, CPU, processes, disk | Limits; tasks wait when there is no room | Test |
+| Filling memory, CPU, processes, disk | Limits; tasks wait when there is no room. Processes: Kubernetes has no per-pod setting, so the kubelet's `podPidsLimit` caps them (the local install sets 4096; [deploy/runner](../../deploy/runner/README.md) asks for it) | Test |
 | Changed config runs new commands | Approval tied to the file's hash | Test |
 | Fork PR | An owner or admin approves each new commit; no project secrets (the runner's secrets route answers 409); separate cache (`pull/<n>` never shares the base branch's prepared result) | DB test: the claim waits for approval and secrets answer 409 |
 | Poisoned cache reaches other tasks | Project images are built only from the approved base branch. A task's writes to the cache stay in that task. | Test |
@@ -141,3 +141,53 @@ Rules for the CLI login:
 - [ ] A review by a person of push, gateway, delete and approval code
 - [ ] `SECURITY.md` with a private way to report problems
 - [ ] The limits of containers stated in the README, not only here
+
+## 9. Where each answer is proved
+
+*Runs in*: `unit` (plain `go test` / `bun run test`), `db` (needs `TEST_DATABASE_URL`; CI job `backend`), `cluster` (`//go:build cluster` or `deploy/runner/check-policy.sh` against a real cluster; CI job `cluster` runs them with k3d), `ci-install` (CI job `install`), `manual`. Go tests are named `package.Test`; paths are under `backend/internal/` unless they start with another folder.
+
+### 9.1 Threats (§4)
+
+| Threat | Code | Test | Runs in |
+|---|---|---|---|
+| Escape to the host | `preview/runtime/kubernetes/objects.go` `hardenedPod`, `deploymentAC`; `jobs.go` | `kubernetes.TestEnsureObjects`, `kubernetes.TestEnsureJobObjects`, `kubernetes.TestEnsureCodeVolumeAndAgent`; on a cluster `kubernetes.TestClusterTaskLifecycle` | unit; cluster |
+| The runner damages other apps in the cluster | `deploy/runner/rbac.yaml`, `deploy/runner/admission.yaml` | `shiplog-runner.TestDeployRBAC` (files); `deploy/runner/check-policy.sh`, `kubernetes.TestClusterPolicyLabelSwap` (policy acts) | unit; cluster |
+| Reaching the local network, other apps or cloud metadata | `kubernetes/objects.go` `networkPolicyAC`; `kubernetes/isolation.go` `CheckIsolation`; `preview/runner` isolation gate | `kubernetes.TestEnsureObjects` (policy before pods, `wait-for-rules`), `kubernetes.TestCheckIsolation`, `runner.TestIsolationRechecked`; `kubernetes.TestClusterCheckIsolation` | unit; cluster |
+| Stealing a GitHub token | `preview/runner/push.go` push Job; `repocache.go`; `kubernetes/jobs.go` | `runner.TestPushJob`, `runner.TestRepoCacheTokenOnlyInEnv`, `kubernetes.TestEnsureNoCodeJob`; `kubernetes.TestClusterNoCodeJobAndCodeVersion` | unit; cluster |
+| Tricking git into running a program with the token | `preview/runner/gitscripts.go` `pushScript`, `gitScript` | `runner.TestPushScript` (hostile hooks and `core.fsmonitor`), `runner.TestGitScriptForeignRepo` | unit |
+| A forged history in the bundle | `gitscripts.go` `pushScript` (root check, first-parent replay) | `runner.TestPushScriptRewritten`, `runner.TestPushScript` | unit |
+| Someone else fetches the bundle | `preview/runner/push.go` bundle route (`runnerapi.Derive` per push) | `runner.TestPushJob` (other push's secret 404, deleted after) | unit |
+| Pushing to another branch or repo | `gitprovider/ghprovider` push token; `tasks/pushes.go` `RequestPush`; `gitscripts.go` | `ghprovider.TestTokensAndRemote`, `runner.TestPushScript` (moved branch), `runner.TestPushScriptNewBranchExists`, `tasks.TestPushAndPullRequest` (base branch 422) | unit; db |
+| Changing CI to steal repo secrets | GitHub refuses; `preview/runner/push.go` names the files | `runner.TestPushJob` ("workflow" case), `runner.TestPushDetail`; the refusal itself is GitHub's | unit |
+| Stealing a model key | `coding/gateway/gateway.go`; `preview/runner/turns.go` agent env | `gateway.TestForwardSwapsKeyAndCountsStream`, `gateway.TestNoKeyInErrorsOrLogs`, `runner.TestAgentEnvHoldsEveryAgent` | unit |
+| Misusing the gateway | `gateway.go` `lookup`, `admit`, `ServeHTTP`, `Revoke*`, `ForgetKey` | `gateway.TestRefusals`, `gateway.TestBearerPass`, `gateway.TestLimits`, `gateway.TestRevokeCutsInFlight`, `gateway.TestForgetKey`, `runner.TestStopRevokesBeforeKill` | unit |
+| Reading other tasks' data | `preview/data/postgres.go` task logins; `minio.go` bucket policy; `kubernetes/objects.go` NetworkPolicy | `data.TestPostgresTaskLifecycle`, `data.TestBucketPolicy`, `kubernetes.TestEnsureObjects`; `data.TestMinIOTaskLogins`, `kubernetes.TestClusterNoCodeAndData` | db; unit; cluster |
+| Filling memory, CPU, processes, disk | `kubernetes/objects.go` quota and limits; `tasks/runners.go` claim; `deploy/local/compose.yaml` `pod-max-pids` | `kubernetes.TestEnsureObjects`, `tasks.TestConcurrentClaimsKeepLimits`, `tasks.TestClaimRespectsCapacityAndSkipLocked`, `shiplog-runner.TestDeployLocalCompose` | unit; db |
+| Changed config runs new commands | `tasks/tasks.go` `Approve`; `tasks/runners.go` config report; `preview/runner` | `tasks.TestRunnerReports` (approval by sha256, member refused), `runner.TestNeedsApproval`, `runner.TestApprovedToReady` | db; unit |
+| Fork PR | `tasks/prpreviews.go` `ApproveCommit`; `tasks/secrets.go` `RunnerSecrets`; `preview/runner/push.go` | `tasks.TestPRPreviews` (approval per commit, secrets 409), `runner.TestForkGetsNoSecrets` | db; unit |
+| Poisoned cache reaches other tasks | `preview/runner/prepared.go`, `images.go` | `runner.TestPoisonedCache`, `runner.TestSharedPrepareAndTemplate`, `runner.TestUploadWithSecretRefused` | unit |
+| Preview page attacks the dashboard | `preview/proxy/proxy.go` `stripCookie`, `filterSetCookie`; `frontend/app/(app)/tasks/compare/previews.tsx` sandbox | `proxy.TestForwarding`, `proxy.TestCookieForAnotherHostRefused`, `untrusted.test.ts` "tasks pages render untrusted text safely" | unit |
+| Public preview found | `proxy.go` ticket and cookie; `runnerapi/ticket.go`; `tasks/tasks.go` `previewHost`; `runnerapi` `CheckPreviewURL` | `proxy.TestNoCookie403`, `proxy.TestTicket`, `runnerapi.TestTicketsAndCookies`, `runnerapi.TestCheckPreviewURL`, `tasks.TestCreateNumbersAndIdempotency` (random host) | unit; db |
+| Secrets in logs or chat | `preview/runner/runner.go` `redact`; `turns.go`; `prepared.go` `matcher` | `runner.TestRedactBeforeCut`, `runner.TestTailDropsCutSecret`, `runner.TestMatcherAcrossWrites`, `runner.TestFailedJobDroppedAndRecreated` | unit |
+| Deleting something that is not ours | `preview/runner/ledger.go`; `kubernetes.go` `Delete`, `List` | `runner.TestMissingTaskNeverTouched`, `runner.TestBadTaskIgnored`, `runner.TestLeftovers`, `kubernetes.TestDelete` | unit |
+| Connecting to production by mistake | docs only | – | manual |
+
+### 9.2 Controls checked in milestone 8 (contracts m8 §5.2)
+
+| Threat | Code | Test | Runs in |
+|---|---|---|---|
+| 1. Workspace scope and roles | `tasks` (`visibleTask`, `CanManage` in every write), `setup/http.go` `Checks` | `tasks.TestVisibility`, `tasks.TestAgentKeysRolesAndScopes`, `tasks.TestProjectSecretsAPI`, `tasks.TestTemplateRights`, `tasks.TestKeyUsageHidesTasks`, `tasks.TestRunnerReports`, `tasks.TestEventStream` (other workspace), `setup.TestChecks` | db |
+| 2. Runner auth | `tasks/http.go` `requireRunner`; `tasks/runners.go` `authenticate` (`token_hash`); `t.runner_id = caller` in every runner route | `tasks.TestRunnerHTTP`, `tasks.TestRunnerSecrets`, `tasks.TestRunnerAgentKeyAndReports`, `tasks.TestCloneToken`, `tasks.TestRunnerSecretsHTTP`, `tasks.TestPRPreviews` (fork 409) | db |
+| 3. Gateway | `coding/gateway/gateway.go` | `gateway.TestRefusals`, `gateway.TestBearerPass`, `gateway.TestForwardSwapsKeyAndCountsStream`, `gateway.TestRevokeCutsInFlight`, `gateway.TestForgetKey`, `gateway.TestLimits`, `gateway.TestNoKeyInErrorsOrLogs` | unit |
+| 4. Push | `preview/runner/push.go`, `gitscripts.go` | `runner.TestPushScript`, `runner.TestPushScriptRewritten`, `runner.TestPushScriptNewBranchExists`, `runner.TestPushJob`, `runner.TestPushTokenRefused` | unit |
+| 5. Containers | `preview/runtime/kubernetes/objects.go`, `jobs.go` | `kubernetes.TestEnsureObjects`, `kubernetes.TestEnsureJobObjects`, `kubernetes.TestEnsureWaitsForRoleBinding`, `shiplog-runner.TestDeployLocalCompose` (pids) | unit |
+| 6. Proxy | `preview/proxy/proxy.go`, `runnerapi/ticket.go` (`hmac.Equal`) | `proxy.TestForwarding`, `proxy.TestNoCookie403`, `proxy.TestTicket`, `proxy.TestCookieForAnotherHostRefused`, `runnerapi.TestTicketsAndCookies` | unit |
+| 7. Approval | `tasks/tasks.go` `Approve`; `tasks/prpreviews.go` `ApproveCommit` | `tasks.TestRunnerReports`, `tasks.TestPRPreviews`, `runner.TestNeedsApproval` | db; unit |
+| 8. Redaction | `preview/runner/runner.go` `redact` and its callers | `runner.TestRedactBeforeCut`, `runner.TestTailDropsCutSecret`, `runner.TestTurnRunsAndResumes`, `runner.TestRepoCacheFallback` | unit |
+| 9. Delete | `preview/runner/ledger.go`, `runner.go`; `kubernetes.go` | `runner.TestMissingTaskNeverTouched`, `runner.TestRecordBeforeCreate`, `runner.TestDeleteToClosed`, `kubernetes.TestDelete` | unit |
+| 10. Input bounds | `cmd/shiplog/app.go` `MaxBody` on every group; `tasks/http.go` `decodeStrict`; `preview/config/config.go` | `tasks.TestPollValidation`, `runnerapi.TestValidReports`, `runnerapi.TestValidBranch`, `config.TestParseErrors`, `tasks.TestHandoverBounds` | unit; db |
+| 11. Setup flow | `setup/http.go` (`subtle.ConstantTimeCompare`, state cookie, `codeRE`, `convert`) | `setup.TestManifest`, `setup.TestCallback`, `setup.TestCallbackLogsNoSecret` | unit; db |
+| 12. Deploy | `deploy/runner/*.yaml`, `deploy/local/compose.yaml`, `deploy/agent/Dockerfile` | `shiplog-runner.TestDeployRBAC`, `shiplog-runner.TestDeployRunnerHardened`, `shiplog-runner.TestDeployLocalCompose`, `shiplog-runner.TestDeployAgentImage`; the install itself in CI job `install` | unit; ci-install |
+| 13. Web | `frontend/app/(app)/tasks/**` (text only, `rel="noopener noreferrer"`, sandboxed preview frame); keys shown by last 4 only | `untrusted.test.ts` "tasks pages render untrusted text safely", `tasks.TestAgentKeysRolesAndScopes` | unit; db |
+
+Rows still proved only on a cluster (with a unit test of the files beside them): the admission policy acting (`check-policy.sh`, `TestClusterPolicyLabelSwap`), the isolation probe from inside a pod (`TestClusterCheckIsolation`), MinIO logins (`TestMinIOTaskLogins`), the push Job on a cluster (`TestClusterNoCodeJobAndCodeVersion`). "Connecting to production" has no test. So §8's first box stays open.

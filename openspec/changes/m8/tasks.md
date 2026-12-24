@@ -20,11 +20,14 @@ Built against [contracts.md](contracts.md). A box is ticked only after its check
 - [x] 2.3 `examples_test.go` passes; `bun build` of both servers passes (no run against a cluster)
 
 ## 3. Security (contracts §5)
-- [ ] 3.1 Items 1 to 13 of §5.2 checked; fixes with failing-first tests
-- [ ] 3.2 security.md §9 evidence table; every named test exists
-- [ ] 3.3 `SECURITY.md`
+- [x] 3.1 Items 1 to 13 of §5.2 checked; fixes with failing-first tests
+- [x] 3.2 security.md §9 evidence table; every named test exists
+- [x] 3.3 `SECURITY.md`
 - [ ] 3.4 Person review of push, gateway, delete and approval code (owner)
 - Open (fixes that need a schema, API or protocol change; contracts §2):
+  - none found. Fixes built: k3s `pod-max-pids` (process limit per task pod, `deploy/local/compose.yaml`; README of `deploy/runner` asks other clusters for it); preview frame sandboxed and new-tab links `noopener noreferrer` in `frontend/app/(app)/tasks`. Tests added: `TestCallbackLogsNoSecret`, `TestNoKeyInErrorsOrLogs`, `TestDeploy*` (`cmd/shiplog-runner`), `TestEventStream` other-workspace case, `untrusted.test.ts`.
+  - security.md §8 first box stays open: the admission policy, isolation probe, MinIO logins and push Job are proved on a cluster (CI job `cluster`), and "connecting to production" has no test.
+  - Not built (owner): runner and agent images use the moving tag `main` by default; pin `SHIPLOG_VERSION` / `newTag` to `sha-<short>` for a release.
 
 ## 4. Hygiene (contracts §6)
 - [ ] 4.1 `deploy/deploy-k3s.sh` with `SHIPLOG_DOMAIN`; `deploy/k8s/k3s` generic, Postgres pinned

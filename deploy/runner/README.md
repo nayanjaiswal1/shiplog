@@ -14,6 +14,10 @@ You need:
 - Kubernetes 1.30 or later (k3s, k3d, EKS, GKE, ...), with `kubectl` as a cluster admin.
 - A network plugin that enforces NetworkPolicy (k3s does by default). The runner checks this at
   start and takes no tasks if it is not enforced.
+- A process limit per pod on every node (the kubelet's `podPidsLimit`, or k3s
+  `--kubelet-arg=pod-max-pids=4096`). Kubernetes has no per-pod setting for it, so without one a
+  task that starts processes in a loop can use up the node's process table. The local install
+  sets it.
 - An Ingress controller, and a wildcard DNS name for preview links (or nip.io, see step 4).
 - shiplog's API reachable from the cluster.
 

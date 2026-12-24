@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"regexp"
 	"strings"
 	"testing"
@@ -257,5 +259,70 @@ func TestChecks(t *testing.T) {
 	dbtest.Exec(t, pool, `UPDATE workspaces SET install_runners = false WHERE id = $1`, team)
 	if got := statuses(); !strings.Contains(got, "isolation=failed") {
 		t.Fatalf("install runners off: %s", got)
+	}
+}
+
+// The conversion code is checked before it reaches GitHub, and a failed
+// conversion logs neither the code nor anything GitHub answered (security
+// §5.2 item 11). Not parallel: it swaps the default logger.
+func TestCallbackLogsNoSecret(t *testing.T) {
+	var logs bytes.Buffer
+	defer func(l *slog.Logger) { slog.SetDefault(l) }(slog.Default())
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	const code = "c0de-0123456789abcdef"
+	calls := 0
+	answers := map[string]func(w http.ResponseWriter){
+		"refused": func(w http.ResponseWriter) {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = w.Write([]byte(`{"message":"bad code ` + code + `"}`))
+		},
+		"fields missing": func(w http.ResponseWriter) {
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":42,"client_secret":"cs-leak","pem":"PEM-leak","webhook_secret":"wh-leak"}`))
+		},
+		"not json": func(w http.ResponseWriter) {
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`pem PEM-leak`))
+		},
+	}
+	var answer func(w http.ResponseWriter)
+	gh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { calls++; answer(w) }))
+	defer gh.Close()
+	run := func(api, c string) string {
+		t.Helper()
+		h := &Handler{SetupMode: true, Token: token, GitHubAPIURL: api}
+		r := httptest.NewRequest("GET", "/api/setup/github/callback?state=s&code="+url.QueryEscape(c), nil)
+		r.AddCookie(&http.Cookie{Name: StateCookie, Value: "s"})
+		w := httptest.NewRecorder()
+		h.HandleCallback(w, r)
+		return w.Header().Get("Location")
+	}
+
+	for _, bad := range []string{"", "../conversions", "a/b", strings.Repeat("a", 201), "a b"} {
+		answer = answers["refused"]
+		if got := run(gh.URL, bad); got != "/setup?error=conversion" || calls != 0 {
+			t.Fatalf("code %q: %s, %d GitHub calls", bad, got, calls)
+		}
+	}
+	for name, a := range answers {
+		answer = a
+		if got := run(gh.URL, code); got != "/setup?error=conversion" {
+			t.Fatalf("%s: %s", name, got)
+		}
+	}
+	// GitHub unreachable: the client's error names the URL, code included.
+	dead := httptest.NewServer(http.NotFoundHandler())
+	dead.Close()
+	if got := run(dead.URL, code); got != "/setup?error=conversion" {
+		t.Fatalf("unreachable: %s", got)
+	}
+	out := logs.String()
+	if strings.Count(out, "setup: app manifest conversion") != len(answers)+1 {
+		t.Fatalf("conversion failures not logged:\n%s", out)
+	}
+	for _, secret := range []string{code, "cs-leak", "PEM-leak", "wh-leak"} {
+		if strings.Contains(out, secret) {
+			t.Fatalf("log holds %q:\n%s", secret, out)
+		}
 	}
 }
