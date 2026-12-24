@@ -27,13 +27,16 @@ Built against [contracts.md](contracts.md). A box is ticked only after its check
 - Open (fixes that need a schema, API or protocol change; contracts §2):
 
 ## 4. Hygiene (contracts §6)
-- [ ] 4.1 `deploy/deploy-k3s.sh` with `SHIPLOG_DOMAIN`; `deploy/k8s/k3s` generic, Postgres pinned
-- [ ] 4.2 `repo-cleanup` skill removed; no home paths in skills
-- [ ] 4.3 Made-up golden fixture and `TestGoldenChangelog`; `cmd/golden-fixture` removed; classify and manifest tests genericised
-- [ ] 4.4 Docs wording (hosting, design, spec, run-project-preview)
-- [ ] 4.5 `NEXT_TELEMETRY_DISABLED=1` in `frontend/Dockerfile`
-- [ ] 4.6 `.gitleaks.toml`, CI job `hygiene`; both scans pass locally on the tree
-- [ ] 4.7 Screenshots reviewed; re-shoot list:
+- [x] 4.1 `deploy/deploy-k3s.sh` with `SHIPLOG_DOMAIN`; `deploy/k8s/k3s` generic, Postgres pinned (also `ci.yml` and `make db`: `postgres:17.7-bookworm`)
+- [x] 4.2 `repo-cleanup` skill removed; no home paths in skills
+- [x] 4.3 Made-up golden fixture and `TestGoldenChangelog`; `cmd/golden-fixture` removed; classify and manifest tests genericised
+- [x] 4.4 Docs wording (hosting, design, spec, run-project-preview)
+- [x] 4.5 `NEXT_TELEMETRY_DISABLED=1` in `frontend/Dockerfile` (already set in both stages; nothing to change)
+- [x] 4.6 `.gitleaks.toml`, CI job `hygiene`; both scans pass locally on the tree (the personal-details scan still finds `docs/open-source.md` and `docs/tasks/roadmap.md` until the docs piece merges)
+- [x] 4.7 Screenshots reviewed; re-shoot list (owner, with made-up data; not deleted):
+  - Private repo name, project name and PR titles, all four variants: `compare-features-*`, `compare-gaps-*`, `compare-unclassified-*`, `project-*`, `projects-*`.
+  - The maintainer's GitHub name and avatar in the sidebar, desktop light and dark: `import-project-desktop-*`, `new-project-desktop-*`, `mcp-access-desktop-*`, `not-found-desktop-*`.
+  - Fine as they are: `login-*` and the mobile variants of `import-project`, `new-project`, `mcp-access`, `not-found`.
 
 ## 5. Owner
 - [ ] 5.1 The decisions of contracts §9

@@ -59,7 +59,7 @@ Questions 1 and 2 decide the go or no-go, so they are answered first.
 
 ## Where milestone 1 runs
 
-On the ideapad's k3s. Checked on 2026-12-21, read only: k3s 1.36.3, 4 CPUs, 11.7 GB of memory with about 5.7 GB available, 69 GB of free disk. What runs inside k3s was not checked, because reading it needs admin rights there.
+On a test k3s machine. Checked on 2026-12-21, read only: k3s 1.36.3, 4 CPUs, 11.7 GB of memory with about 5.7 GB available, 69 GB of free disk. What runs inside k3s was not checked, because reading it needs admin rights there.
 
 - **The first try** uses one temporary namespace, `shiplog-test`, limited to 4 GB in total, with its own small Postgres, Redis and MinIO. No runner and no cluster-wide role is installed. The namespace is deleted at the end.
 - The existing `dev` namespace, the `dv` script and the real apps are not changed.
@@ -68,7 +68,7 @@ On the ideapad's k3s. Checked on 2026-12-21, read only: k3s 1.36.3, 4 CPUs, 11.7
 
 ## Measured: network blocking on k3s, 2026-12-21
 
-Small test pods in a temporary namespace on the ideapad, deleted afterwards. A pod without rules reached every target below, so "blocked" is a real result.
+Small test pods in a temporary namespace on the test k3s machine, deleted afterwards. A pod without rules reached every target below, so "blocked" is a real result.
 
 | Target | With the rules |
 |---|---|

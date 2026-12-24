@@ -219,7 +219,7 @@ Non-root user, all capabilities dropped, no privilege escalation, default seccom
 
 - Its role lists only the kinds it needs and leaves out cluster settings, nodes and other roles.
 - An admission policy in the cluster refuses any change by the runner outside namespaces that start with `sl-<instance>-`. This is checked by Kubernetes, not by our code (**check**, milestone 1).
-- The ideapad also runs real apps, so this must work before the runner is installed there for good.
+- The test k3s machine also runs real apps, so this must work before the runner is installed there for good.
 
 The k3s default volume type does not enforce a size. The runner checks volume sizes and stops a task that passes its limit (**check**, milestone 3).
 
@@ -681,7 +681,7 @@ Starting values, corrected after milestone 1:
 | Waiting workspaces | 1 for each recently used project |
 | Tasks waiting for each user | 20 |
 
-A MindForge preview is allowed up to 4 GB today (2 GB for each of two services), and its build tools can use that. The ideapad had about 5.7 GB free of 11.7 GB on 2026-12-21. That is room for about one full-stack MindForge task plus one or two UI-only tasks awake, a guess until milestone 1 measures it. UI-only tasks and sleep therefore matter.
+A MindForge preview is allowed up to 4 GB today (2 GB for each of two services), and its build tools can use that. The test k3s machine had about 5.7 GB free of 11.7 GB on 2026-12-21. That is room for about one full-stack MindForge task plus one or two UI-only tasks awake, a guess until milestone 1 measures it. UI-only tasks and sleep therefore matter.
 
 ### 16.1 Many users: who goes next
 

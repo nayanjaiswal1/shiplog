@@ -137,7 +137,7 @@ EOF
 kubectl apply -k .
 ```
 
-The Ingress expects cert-manager with a `letsencrypt` ClusterIssuer (or replace the TLS block with your own certificate) and sends the API's paths straight to the Go server. It must accept 25 MiB bodies for GitHub webhooks (the nginx annotation is set). The ideapad k3s box uses `deploy/deploy-k3s.sh`, which builds on the box and applies `deploy/k8s/k3s` (Postgres in-cluster, Cloudflare tunnel and a Traefik Gateway instead of the Ingress).
+The Ingress expects cert-manager with a `letsencrypt` ClusterIssuer (or replace the TLS block with your own certificate) and sends the API's paths straight to the Go server. It must accept 25 MiB bodies for GitHub webhooks (the nginx annotation is set). For one k3s machine with Traefik, `SHIPLOG_DOMAIN=<domain> deploy/deploy-k3s.sh` (run on that machine, from the repo root) builds the images there and applies `deploy/k8s/k3s` with your domain: Postgres in-cluster and a Traefik Gateway instead of the Ingress. TLS is not set up by it: put a proxy or tunnel that terminates TLS in front of Traefik's port 80.
 
 ## Limits
 
