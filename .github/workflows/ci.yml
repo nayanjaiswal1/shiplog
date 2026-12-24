@@ -9,6 +9,29 @@ permissions:
   contents: read
 
 jobs:
+  # Public hygiene: no secrets in the history and no personal details in the tree. Needs no
+  # secrets and no kit, so a contributor's pull request can pass it.
+  hygiene:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the secret scan reads every commit
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache: false # gitleaks is not in backend/go.sum
+      - name: Secret scan (gitleaks)
+        run: go run github.com/zricethezav/gitleaks/v8@v8.30.1 git --redact --config .gitleaks.toml .
+      - name: Personal-details scan
+        # This file and the m8 contract quote the pattern itself.
+        run: |
+          if git grep -nIiE 'sadhaklab|ideapad|[A-Za-z]:\\Users\\|/home/nayan|100\.88\.31\.' -- . ':!.github/workflows/ci.yml' ':!openspec/changes/m8/contracts.md'; then
+            echo "personal details found (lines above)"; exit 1
+          fi
+
   backend:
     runs-on: ubuntu-latest
     defaults:
@@ -16,7 +39,7 @@ jobs:
         working-directory: backend
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:17.7-bookworm
         env:
           POSTGRES_USER: shiplog
           POSTGRES_HOST_AUTH_METHOD: trust # no password: reachable only inside the runner

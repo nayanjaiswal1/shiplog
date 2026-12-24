@@ -359,6 +359,6 @@ Speed goals. These are guesses until milestone 1 measures them on MindForge:
 
 | Question | This spec assumes |
 |---|---|
-| Does the hosted shiplog.sadhaklab.in offer tasks? | No, only self-hosted installs |
+| Does the maintainer's hosted instance offer tasks? | No, only self-hosted installs |
 | Should finished tasks' chats be deleted after a time? | Kept until the task is removed from the list |
 | Is the feature called "Tasks"? | Yes |

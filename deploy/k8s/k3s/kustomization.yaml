@@ -1,6 +1,7 @@
-# The ideapad k3s box, next to mindforge and fms: deploy/deploy-k3s.sh builds the images on
-# the box and applies this. Public traffic: Cloudflare tunnel (TLS at the edge) -> Traefik :80
-# -> Gateway "public" listener, so the base Ingress is swapped for a Gateway; Postgres runs in-cluster.
+# shiplog on one k3s machine with Traefik: deploy/deploy-k3s.sh builds the images on the machine
+# and applies this through an overlay that sets your domain. Traffic reaches Traefik :80 and the
+# Gateway "public" listener (put TLS in front, at a proxy or tunnel), so the base Ingress is swapped
+# for a Gateway; Postgres runs in-cluster.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: shiplog
@@ -21,13 +22,7 @@ patches:
       apiVersion: networking.k8s.io/v1
       kind: Ingress
       metadata: { name: shiplog }
-  - patch: |-
-      apiVersion: v1
-      kind: ConfigMap
-      metadata: { name: shiplog-config }
-      data:
-        SHIPLOG_PUBLIC_URL: https://shiplog.sadhaklab.in
-  # Images are imported into containerd on the box, never pulled.
+  # Images are imported into containerd on the machine, never pulled.
   - target: { kind: Deployment, name: backend|worker|frontend }
     patch: |-
       - op: replace

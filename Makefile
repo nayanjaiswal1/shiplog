@@ -9,7 +9,7 @@ DB_URL       := postgres://shiplog@127.0.0.1:$(DB_PORT)/shiplog?sslmode=disable
 db:
 	@docker start $(DB_CONTAINER) >/dev/null 2>&1 || docker run -d --name $(DB_CONTAINER) \
 		-e POSTGRES_USER=shiplog -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=shiplog \
-		-p 127.0.0.1:$(DB_PORT):5432 postgres:17-alpine >/dev/null
+		-p 127.0.0.1:$(DB_PORT):5432 postgres:17.7-bookworm >/dev/null
 	@echo "Postgres on $(DB_URL)"
 
 ## Remove the Postgres container and its data.
