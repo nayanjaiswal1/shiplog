@@ -86,7 +86,9 @@ services:
     image: rancher/k3s:v1.34.13-k3s1
     restart: unless-stopped
     privileged: true
-    command: [server, --disable=traefik, --disable=metrics-server, --disable=servicelb]
+    # pod-max-pids: Kubernetes has no per-pod process limit, so the kubelet caps the processes of every task pod
+    # (security.md §4 "Filling memory, CPU, processes, disk").
+    command: [server, --disable=traefik, --disable=metrics-server, --disable=servicelb, --kubelet-arg=pod-max-pids=4096]
     tmpfs: [/run, /var/run]
     ulimits:
       nproc: 65535

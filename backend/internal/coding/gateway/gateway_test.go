@@ -1,9 +1,11 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -532,5 +534,44 @@ func TestStreamWithoutUsageIsEstimated(t *testing.T) {
 	}
 	if in < 1000 || out < 1 {
 		t.Fatalf("estimate too small: %d in, %d out", in, out)
+	}
+}
+
+// Neither the real key nor the pass shows in any answer or log line of the
+// gateway: refusals, an unreachable provider, a failed usage report
+// (security §5.2 item 3).
+func TestNoKeyInErrorsOrLogs(t *testing.T) {
+	var logs bytes.Buffer
+	rep := &reports{fail: true}
+	g := New(rep.report, slog.New(slog.NewTextHandler(&logs, nil)))
+	gs := httptest.NewServer(g)
+	defer gs.Close()
+	dead := httptest.NewServer(http.NotFoundHandler())
+	dead.Close()
+	pass := g.Issue("task1", 7, Key{ID: "key1", Version: 1, Value: realKey, Limits: runnerapi.AgentLimits{RequestsPerMinute: 1}, Task: "task1"},
+		upstreamOf(dead.URL))
+	var answers []string
+	for _, c := range []struct{ pass, path, body string }{
+		{pass, "/v1/messages", msg},  // provider unreachable
+		{pass, "/v1/models", msg},    // path refused
+		{pass, "/v1/messages", `{}`}, // no model
+		{pass, "/v1/messages", msg},  // over the request limit
+		{"slp_" + realKey, "/v1/messages", msg},
+	} {
+		code, body := call(t, gs.URL, c.pass, c.path, c.body)
+		answers = append(answers, fmt.Sprint(code, " ", body))
+	}
+	if !strings.HasPrefix(answers[0], "502 ") || !strings.HasPrefix(answers[3], "429 ") {
+		t.Fatalf("answers %q", answers)
+	}
+	g.Flush(context.Background(), "task1")
+	out := strings.Join(answers, "\n") + "\n" + logs.String()
+	if !strings.Contains(logs.String(), "gateway: upstream") {
+		t.Fatalf("the unreachable provider was not logged:\n%s", out)
+	}
+	for _, secret := range []string{realKey, pass, strings.TrimPrefix(pass, "slp_")} {
+		if strings.Contains(out, secret) {
+			t.Fatalf("%q leaked:\n%s", secret, out)
+		}
 	}
 }

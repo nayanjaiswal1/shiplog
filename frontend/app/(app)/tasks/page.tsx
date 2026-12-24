@@ -298,7 +298,7 @@ export default async function TasksPage({ searchParams }: { searchParams: Promis
                   <td data-label="PR">
                     {t.pr_number !== null && t.pr_url ? (
                       // Above the row's stretched link, so it opens the PR, not the task.
-                      <a href={t.pr_url} target="_blank" rel="noreferrer" className="touch-target relative z-raised font-mono tabular-nums lg:min-h-0">
+                      <a href={t.pr_url} target="_blank" rel="noopener noreferrer" className="touch-target relative z-raised font-mono tabular-nums lg:min-h-0">
                         #{t.pr_number}
                         {t.pr_state && t.pr_state !== "open" ? <span className="ml-1 font-sans text-xs text-muted-foreground">{t.pr_state}</span> : null}
                       </a>
