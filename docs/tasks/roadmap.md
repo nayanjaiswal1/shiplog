@@ -6,7 +6,7 @@ No dates: milestone 1 is there to find out how hard the rest is.
 
 ## Where we are (2026-12-21)
 
-**Done:** the plan, and the network-blocking test on the ideapad ([results](../../openspec/changes/run-project-preview/design.md#measured-network-blocking-on-k3s-2026-12-21)). No product code exists yet.
+**Done:** the plan, and the network-blocking test on a test k3s machine ([results](../../openspec/changes/run-project-preview/design.md#measured-network-blocking-on-k3s-2026-12-21)). No product code exists yet.
 
 **Next, in order** ([task list](../../openspec/changes/run-project-preview/tasks.md)):
 
@@ -22,7 +22,7 @@ No dates: milestone 1 is there to find out how hard the rest is.
 
 **Agreed on 2026-12-22:** AI keys stay encrypted in shiplog and in the runner's memory. The agent gets only a pass for its own task and provider, through the gateway. Keys can be paused, limited, replaced and deleted, with effect on the next request. Subscription logins are allowed but warned about, and an admin can turn them off. Details: [security.md](security.md#5-model-credentials).
 
-**Limits agreed so far:** nothing goes public without the owner's yes; existing apps on the ideapad are not changed; the laptop's `docker` command points to a small remote server, so do not create previews there.
+**Limits agreed so far:** nothing goes public without the owner's yes; existing apps on the test k3s machine are not changed; the build machine's `docker` command points to another server, so do not create previews there.
 
 ### Status of milestone 1b, data and MindForge (2026-12-23)
 
@@ -170,6 +170,16 @@ No dates: milestone 1 is there to find out how hard the rest is.
 - The manifest's inactive webhook with a loopback URL (`hook_attributes.active: false`) is untested against github.com: confirm once that GitHub accepts it and creates the App.
 - Smaller: the draft rate limit (10 an hour) is counted per API process; the 6 GiB check is exact, and Docker Desktop's "6 GB" may report slightly less; `docs/tasks/config.md`'s reference still shows keys the parser refuses (`checks`, `data.postgres.settings`, `data.redis.prefix_env`, a glob in `types.ui`).
 - Still open from earlier milestones: fresh public history vs the existing one, installing `deploy/data` on the real cluster, write permissions on the owner's GitHub App, and all real-cluster checks.
+
+### Status of milestone 8, release readiness without publishing (2026-12-24)
+
+**Built** (branch `feat/tasks-m8`, [task list](../../openspec/changes/m8/tasks.md), [contract](../../openspec/changes/m8/contracts.md)): docs for strangers: a short [README](../../README.md), [CONTRIBUTING.md](../../CONTRIBUTING.md) with the developer setup, the [code of conduct](../../CODE_OF_CONDUCT.md) (Contributor Covenant 2.1), issue forms with blank issues off and a private security link, a pull request template, a [docs index](../README.md), [first-task.md](../first-task.md) (the spec §6 journey screen by screen) and [extending.md](../extending.md) (coding agents and data services); [config.md](config.md) marks the keys the parser refuses as "not supported yet" and points to the sample. The sample project [examples/notes](../../examples/notes/README.md) and shiplog's own `.shiplog/preview.yml`, both parsed by a test. A security pass over the items of contract §5.2, the evidence table in [security.md §9](security.md) and [SECURITY.md](../../SECURITY.md). Public hygiene: generic k3s script and manifests (`SHIPLOG_DOMAIN` required, Postgres pinned to `postgres:17.7-bookworm`), a made-up changelog fixture, no machine-specific skill or home paths, `NEXT_TELEMETRY_DISABLED=1`, and the CI job `hygiene` (gitleaks with `.gitleaks.toml`, and a scan for personal details) that needs no secret and no kit.
+
+**Checked here:** each piece runs the checks of contract §11 before its commit and ticks its section of the [task list](../../openspec/changes/m8/tasks.md) only after they ran; that list says what ran. For the docs: every relative link resolves, the issue forms parse as YAML, and every command shown was read from the Makefile and the scripts.
+
+**Unverified:** nothing was published or pushed, and no cluster, Docker or GitHub write was used. The sample and shiplog's own config are parsed, not run on a cluster. The cluster-tagged tests compile but did not run here. No stranger has installed it from the README yet (§8 "Proves"), and FMS and two unrelated open-source projects have not been run from a config (they need a cluster and those repos).
+
+**Open decisions (owner):** the list in [open-source.md](../open-source.md#decisions-for-the-owner) (contract §9): `kit` public or copied in, a fresh public history, public images, turning on private vulnerability reporting and a contact address, the test keys in `secrets_test.go`, screenshots to re-shoot, the sample as a template repo, provider terms and the name, a person's review of push, gateway, delete and approval code, the commit identity in `CLAUDE.md`, and the items carried from milestone 7.
 
 ## Order
 
