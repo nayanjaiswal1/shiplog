@@ -91,16 +91,21 @@ func codeClaim(ns string, labels map[string]string, lim runtime.Limits, class st
 // (the quota still bounds it). An existing one only gets its labels set
 // (a task taking a waiting workspace): the runner may patch a PVC's
 // labels, and the admission policy refuses any change to its spec.
+// It looks before creating: with the quota's one claim in use, a second
+// create is refused as over quota before the API server says it exists.
 func (r *Runtime) ensureClaim(ctx context.Context, ns string, labels map[string]string, lim runtime.Limits) error {
 	pvcs := r.c.CoreV1().PersistentVolumeClaims(ns)
-	_, err := pvcs.Create(ctx, codeClaim(ns, labels, lim, r.set.StorageClass), metav1.CreateOptions{FieldManager: fieldManager})
-	if err == nil {
-		return nil
-	}
-	if !apierrors.IsAlreadyExists(err) {
-		return fmt.Errorf("create code volume: %w", err)
-	}
 	have, err := pvcs.Get(ctx, claimName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		_, err = pvcs.Create(ctx, codeClaim(ns, labels, lim, r.set.StorageClass), metav1.CreateOptions{FieldManager: fieldManager})
+		if err == nil {
+			return nil
+		}
+		if !apierrors.IsAlreadyExists(err) {
+			return fmt.Errorf("create code volume: %w", err)
+		}
+		have, err = pvcs.Get(ctx, claimName, metav1.GetOptions{})
+	}
 	if err != nil {
 		return fmt.Errorf("get code volume: %w", err)
 	}

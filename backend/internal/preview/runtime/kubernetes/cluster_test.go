@@ -19,6 +19,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	k8s "k8s.io/client-go/kubernetes"
@@ -215,6 +216,7 @@ func runPod(ctx context.Context, t *testing.T, c k8s.Interface, ns, name, script
 	for i := 0; i+1 < len(env); i += 2 {
 		ctr.Env = append(ctr.Env, corev1.EnvVar{Name: env[i], Value: env[i+1]})
 	}
+	makeRoom(ctx, t, c, ns, p)
 	if _, err := c.CoreV1().Pods(ns).Create(ctx, p, metav1.CreateOptions{}); err != nil {
 		t.Fatalf("create pod %s: %v", name, err)
 	}
@@ -341,5 +343,51 @@ func TestClusterCheckIsolation(t *testing.T) {
 			return true, nil
 		}
 		return false, err
+	})
+}
+
+// makeRoom grows a task namespace's quota by what check pod p needs: the
+// runner gives the whole quota to the task's own pods, so a pod the test
+// adds would not fit. The test acts as the cluster admin here.
+func makeRoom(ctx context.Context, t *testing.T, c k8s.Interface, ns string, p *corev1.Pod) {
+	t.Helper()
+	q, err := c.CoreV1().ResourceQuotas(ns).Get(ctx, quotaName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return
+	}
+	if err != nil {
+		t.Fatalf("read quota: %v", err)
+	}
+	add := func(name corev1.ResourceName, v resource.Quantity) {
+		if cur, ok := q.Spec.Hard[name]; ok {
+			cur.Add(v)
+			q.Spec.Hard[name] = cur
+		}
+	}
+	add(corev1.ResourcePods, resource.MustParse("1"))
+	for _, ctr := range append(append([]corev1.Container{}, p.Spec.InitContainers...), p.Spec.Containers...) {
+		for n, v := range ctr.Resources.Limits {
+			add(corev1.ResourceName("limits."+string(n)), v)
+		}
+		for n, v := range ctr.Resources.Requests {
+			add(corev1.ResourceName("requests."+string(n)), v)
+		}
+	}
+	if _, err := c.CoreV1().ResourceQuotas(ns).Update(ctx, q, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("grow quota: %v", err)
+	}
+	// Admission checks status.hard, which the quota controller copies from
+	// the spec a moment later.
+	eventually(ctx, t, "quota grown in "+ns, func() (bool, error) {
+		got, err := c.CoreV1().ResourceQuotas(ns).Get(ctx, quotaName, metav1.GetOptions{})
+		if err != nil {
+			return false, err
+		}
+		for n, v := range q.Spec.Hard {
+			if h, ok := got.Status.Hard[n]; !ok || h.Cmp(v) != 0 {
+				return false, nil
+			}
+		}
+		return true, nil
 	})
 }
