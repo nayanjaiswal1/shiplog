@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f4f6f8" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#14181d" media="(prefers-color-scheme: dark)">
+<title>Notes</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f4f6f8;
+    --surface: #ffffff;
+    --text: #1b2430;
+    --muted: #5a6573;
+    --border: #d3d9e0;
+    --accent: #1f6f5c;
+    --accent-text: #ffffff;
+    --error: #b3261e;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14181d;
+      --surface: #1d232a;
+      --text: #e6eaef;
+      --muted: #a3adb9;
+      --border: #3a434e;
+      --accent: #5cc4a6;
+      --accent-text: #0b1a15;
+      --error: #ff8a80;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 16px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 40rem; margin: 0 auto; padding: 2rem 1rem 3rem; }
+  h1 { margin: 0 0 1.25rem; font-size: 1.75rem; line-height: 1.2; text-wrap: balance; }
+  form { display: grid; gap: 0.5rem; margin-bottom: 1.5rem; }
+  label { font-weight: 600; }
+  textarea {
+    width: 100%;
+    min-height: 5.5rem;
+    padding: 0.75rem;
+    font: inherit;
+    color: var(--text);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    resize: vertical;
+  }
+  .row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem; }
+  .hint { color: var(--muted); font-size: 0.875rem; font-variant-numeric: tabular-nums; }
+  button {
+    min-height: 44px;
+    padding: 0 1.25rem;
+    font: inherit;
+    font-weight: 600;
+    color: var(--accent-text);
+    background: var(--accent);
+    border: 0;
+    border-radius: 8px;
+    cursor: pointer;
+    touch-action: manipulation;
+  }
+  button:disabled { opacity: 0.6; cursor: progress; }
+  textarea:focus-visible, button:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  .error { color: var(--error); margin: 0; min-height: 1.6em; }
+  ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.5rem; }
+  li {
+    padding: 0.75rem 1rem;
+    background: var(--surface);
+    border-left: 4px solid var(--accent);
+    border-radius: 4px 8px 8px 4px;
+    min-width: 0;
+  }
+  li p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  li time { display: block; margin-top: 0.25rem; color: var(--muted); font-size: 0.875rem; }
+  .status { color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Notes</h1>
+  <form id="add" novalidate>
+    <label for="text">New note</label>
+    <textarea id="text" name="text" maxlength="500" required placeholder="Buy oat milk…" aria-describedby="count form-error"></textarea>
+    <div class="row">
+      <span id="count" class="hint">0 / 500</span>
+      <button type="submit">Add note</button>
+    </div>
+    <p id="form-error" class="error" role="alert"></p>
+  </form>
+  <section aria-labelledby="list-title">
+    <h2 id="list-title" class="hint">Latest notes</h2>
+    <p id="status" class="status" aria-live="polite">Loading notes…</p>
+    <ul id="notes"></ul>
+  </section>
+</main>
+<script>
+  const form = document.getElementById("add");
+  const input = document.getElementById("text");
+  const count = document.getElementById("count");
+  const formError = document.getElementById("form-error");
+  const status = document.getElementById("status");
+  const list = document.getElementById("notes");
+  const button = form.querySelector("button");
+  const when = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+
+  function noteItem(note) {
+    const li = document.createElement("li");
+    const p = document.createElement("p");
+    p.textContent = note.text;
+    const t = document.createElement("time");
+    t.dateTime = note.created_at;
+    t.textContent = when.format(new Date(note.created_at));
+    li.append(p, t);
+    return li;
+  }
+
+  function showEmpty() {
+    status.textContent = list.children.length ? "" : "No notes yet. Write the first one above.";
+  }
+
+  async function load() {
+    try {
+      const res = await fetch("/api/notes");
+      if (!res.ok) throw new Error("status " + res.status);
+      const notes = await res.json();
+      list.replaceChildren(...notes.map(noteItem));
+      showEmpty();
+    } catch (err) {
+      console.error("load notes:", err);
+      status.textContent = "Could not load notes. Reload the page to try again.";
+    }
+  }
+
+  input.addEventListener("input", () => {
+    count.textContent = input.value.trim().length + " / 500";
+    formError.textContent = "";
+  });
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const text = input.value.trim();
+    if (!text) {
+      formError.textContent = "Write something first.";
+      input.focus();
+      return;
+    }
+    button.disabled = true;
+    button.textContent = "Adding…";
+    try {
+      const res = await fetch("/api/notes", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ text }),
+      });
+      if (res.status === 422) {
+        formError.textContent = "A note needs 1 to 500 characters.";
+        input.focus();
+        return;
+      }
+      if (!res.ok) throw new Error("status " + res.status);
+      list.prepend(noteItem(await res.json()));
+      input.value = "";
+      count.textContent = "0 / 500";
+      showEmpty();
+    } catch (err) {
+      console.error("add note:", err);
+      formError.textContent = "Could not save the note. Try again.";
+    } finally {
+      button.disabled = false;
+      button.textContent = "Add note";
+    }
+  });
+
+  load();
+</script>
+</body>
+</html>
