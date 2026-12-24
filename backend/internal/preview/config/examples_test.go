@@ -85,7 +85,7 @@ func TestShiplogOwnConfig(t *testing.T) {
 	}
 	be := env["backend"]
 	if be["SHIPLOG_DATABASE_URL"] != "postgres://u:p@h:5432/d?sslmode=disable" || be["SHIPLOG_PUBLIC_URL"] != "https://1-sl-x.p.example.com" ||
-		env["frontend"]["BACKEND_URL"] != "http://backend:8080" {
+		env["frontend"]["BACKEND_URL"] != "http://backend:8080" || env["frontend"]["NEXT_ALLOWED_DEV_ORIGINS"] != "1-sl-x" {
 		t.Fatalf("env %v", env)
 	}
 	// Development secrets come from ${random.*}: distinct and at least

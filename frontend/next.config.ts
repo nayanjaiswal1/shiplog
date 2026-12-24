@@ -27,6 +27,9 @@ const nextConfig: NextConfig = {
   transpilePackages: ["@nayanjaiswal1/kit"],
   agentRules: false,
   devIndicators: false,
+  // next dev blocks its dev resources (the HMR socket) from other hosts; a
+  // preview served on its own host lists that host here (comma-separated).
+  allowedDevOrigins: process.env.NEXT_ALLOWED_DEV_ORIGINS?.split(",").filter(Boolean),
   typescript: { ignoreBuildErrors: false },
   images: { remotePatterns: [{ protocol: "https", hostname: "avatars.githubusercontent.com" }] },
   async headers() {

@@ -77,7 +77,7 @@ data:
 
 ### 4.3 shiplog's own `.shiplog/preview.yml`
 
-Backend (`go run`, or `air` pinned and installed by `prepare` like the MindForge example) and frontend (`bun run dev`), Postgres 17, `prepare.secrets: [KIT_READ_TOKEN]` (kit is private). Env names exactly as `backend/internal/config/config.go` and `docs/hosting.md` read them; every development secret is a `${random.*}`; the API starts in setup mode (`SHIPLOG_SETUP_TOKEN: ${random.setup}`) since a preview has no GitHub App. `SHIPLOG_PUBLIC_URL`/CORS from `${preview.url}`. A short comment at the top says what was checked (parsed only; not yet run on a cluster).
+Backend (`go run`, or `air` pinned and installed by `prepare` like the MindForge example) and frontend (`bun run dev`), Postgres 17, `prepare.secrets: [KIT_READ_TOKEN]` (kit is private). Env names exactly as `backend/internal/config/config.go` and `docs/hosting.md` read them; every development secret is a `${random.*}`; the API starts in setup mode (`SHIPLOG_SETUP_TOKEN: ${random.setup}`) since a preview has no GitHub App. `SHIPLOG_PUBLIC_URL` from `${preview.url}` (the API reads no CORS variable: its allowed origin derives from `SHIPLOG_PUBLIC_URL`); the frontend gets `NEXT_ALLOWED_DEV_ORIGINS: ${preview.host}`, read by `frontend/next.config.ts` as `allowedDevOrigins` so `next dev` accepts its HMR socket on the preview host. A short comment at the top says what was checked (parsed only; not yet run on a cluster).
 
 ### 4.4 Test
 
@@ -87,7 +87,7 @@ Backend (`go run`, or `air` pinned and installed by `prepare` like the MindForge
 
 ### 5.1 Evidence table
 
-Add to `docs/tasks/security.md` a section **"9. Where each answer is proved"**: one row per row of §4 (threats) and per row of §5.2 (controls), columns *Threat*, *Code* (package/file and function), *Test* (exact Go/TS test name, or "manual" / "–"), *Runs in* (`unit`, `db` (needs `TEST_DATABASE_URL`, runs in CI), `cluster` (`//go:build cluster`, not in CI yet), `ci-install` (the `install` job), `manual`). Every name in it must exist (`go test -list` / grep). §8's first box is ticked only if every row's *Runs in* is `unit`, `db` or `ci-install`; otherwise it stays open with the cluster rows named.
+Add to `docs/tasks/security.md` a section **"9. Where each answer is proved"**: one row per row of §4 (threats) and per row of §5.2 (controls), columns *Threat*, *Code* (package/file and function), *Test* (exact Go/TS test name, or "manual" / "–"), *Runs in* (`unit`, `db` (needs `TEST_DATABASE_URL`, runs in CI), `cluster` (`//go:build cluster`, run by the k3d CI job `cluster`, not on every machine), `ci-install` (the `install` job), `manual`). Every name in it must exist (`go test -list` / grep). §8's first box is ticked only if every row's *Runs in* is `unit`, `db` or `ci-install`; otherwise it stays open with the cluster rows named.
 
 ### 5.2 What to check (each item: read the code, then test or fix)
 
@@ -134,9 +134,9 @@ Runs on push and PR like the others, `permissions: contents: read`, no secrets, 
 
 1. Checkout with `fetch-depth: 0`.
 2. Secret scan: gitleaks pinned to an exact v8 release (find it with `go list -m github.com/zricethezav/gitleaks/v8@latest`; a public read), run as `go run github.com/zricethezav/gitleaks/v8@<version> git --redact --config .gitleaks.toml .` over the fetched history. Setup-go pinned the same way as the `backend` job.
-3. Personal-details scan: fails if `git grep -nIiE 'sadhaklab|ideapad|[A-Za-z]:\\Users\\|/home/nayan|100\.88\.31\.' -- . ':!.github/workflows/ci.yml'` finds anything.
+3. Personal-details scan: fails if `git grep -nIiE 'sadhaklab|ideapad|[A-Za-z]:\\Users\\|/home/nayan|100\.88\.31\.' -- . ':!.github/workflows/ci.yml' ':!openspec/changes/m8/contracts.md'` finds anything (both files quote the pattern).
 
-`.gitleaks.toml`: `[extend] useDefault = true`, an allowlist for exactly the test-key paths the scan finds today (`backend/internal/tasks/secrets_test.go` and any other `*_test.go` with fake keys), each with a comment. Run the scan locally with the same command before committing; the job must be green on this branch's tree. History keeps `lms.json` and the old files: that is the "fresh history" decision (§9).
+`.gitleaks.toml`: `[extend] useDefault = true`, an allowlist for exactly the test-key paths the scan finds today (found on 2026-12-24: `backend/internal/runnerapi/m6_test.go` and `backend/internal/tasks/m6_test.go` with fake keys, and the history-only `backend/pkg/secrets/secrets_test.go`; `backend/internal/tasks/secrets_test.go` is not flagged), each with a comment. Run the scan locally with the same command before committing; the job must be green on this branch's tree. History keeps `lms.json` and the old files: that is the "fresh history" decision (§9).
 
 ## 7. Docs for strangers (docs piece)
 

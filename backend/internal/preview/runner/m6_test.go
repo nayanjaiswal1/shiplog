@@ -764,6 +764,9 @@ func TestImageRefresh(t *testing.T) {
 	r.mu.Lock()
 	clear(r.refreshBad)
 	r.mu.Unlock()
+	// The fake keys Job status by name only; the third task's Job has the
+	// same name in its own namespace, so it must not inherit "boom".
+	setJob(rt, j.Name, runtime.JobStatus{})
 	third := branchTask("2b6f2a43-6f7e-4a52-9b1c-0d2e3f405162", "main", commit, 2)
 	third.Project = projectID
 	r.handle(ctx, runnerapi.PollResponse{Instance: inst, Tasks: []runnerapi.Task{first, second, third}})
