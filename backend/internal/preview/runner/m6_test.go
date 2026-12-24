@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -104,11 +105,15 @@ func fakeGit(t *testing.T, head string, code []byte) string {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
+	gitName := "git"
+	if goruntime.GOOS == "windows" {
+		gitName += ".exe" // the test binary is named *.test elsewhere
+	}
 	b, err := os.ReadFile(self)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "git"+filepath.Ext(self)), b, 0o700); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, gitName), b, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	zr, err := gzip.NewReader(bytes.NewReader(code))
