@@ -15,9 +15,9 @@ Built against [contracts.md](contracts.md). A box is ticked only after its check
 - [ ] 1.6 Every relative link resolves (contracts §11)
 
 ## 2. Sample (contracts §4)
-- [ ] 2.1 `examples/notes` (API, web, schema, seed, README)
-- [ ] 2.2 `examples/notes/.shiplog/preview.yml` and shiplog's own `.shiplog/preview.yml`
-- [ ] 2.3 `examples_test.go` passes; `bun build` of both servers passes (no run against a cluster)
+- [x] 2.1 `examples/notes` (API, web, schema, seed, README)
+- [x] 2.2 `examples/notes/.shiplog/preview.yml` and shiplog's own `.shiplog/preview.yml`
+- [x] 2.3 `examples_test.go` passes; `bun build` of both servers passes (no run against a cluster)
 
 ## 3. Security (contracts §5)
 - [ ] 3.1 Items 1 to 13 of §5.2 checked; fixes with failing-first tests
