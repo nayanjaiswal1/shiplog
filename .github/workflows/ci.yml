@@ -278,18 +278,26 @@ jobs:
       # Short commit for the :sha-<short> tag; the same 7 characters in every job.
       - id: sha
         run: echo "short=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
-      - uses: docker/setup-buildx-action@v3
-      # Also on pull requests: the base image is read from GHCR.
-      - uses: docker/login-action@v3
+      # A pull request builds its own base image: GHCR has one only after a push to main, and a
+      # change to the toolchain is tested together with the images on top of it.
+      - if: github.event_name == 'pull_request'
+        run: |
+          docker build -t shiplog-toolchain:pr deploy/toolchain
+          docker build --build-arg BASE=shiplog-toolchain:pr ${{ matrix.context }}
+      - if: github.event_name == 'push'
+        uses: docker/setup-buildx-action@v3
+      - if: github.event_name == 'push'
+        uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@v6
+      - if: github.event_name == 'push'
+        uses: docker/build-push-action@v6
         with:
           context: ${{ matrix.context }}
-          build-args: BASE=ghcr.io/${{ github.repository_owner }}/shiplog-toolchain:${{ github.event_name == 'push' && format('sha-{0}', steps.sha.outputs.short) || 'main' }}
-          push: ${{ github.event_name == 'push' }}
+          build-args: BASE=ghcr.io/${{ github.repository_owner }}/shiplog-toolchain:sha-${{ steps.sha.outputs.short }}
+          push: true
           tags: |
             ghcr.io/${{ github.repository_owner }}/shiplog-${{ matrix.component }}:main
             ghcr.io/${{ github.repository_owner }}/shiplog-${{ matrix.component }}:sha-${{ steps.sha.outputs.short }}
