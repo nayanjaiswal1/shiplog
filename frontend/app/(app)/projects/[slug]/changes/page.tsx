@@ -72,7 +72,7 @@ function Change({ change: c, showRepo }: { change: MergedChange; showRepo: boole
           <time dateTime={c.merged_at}>{dateFmt.format(new Date(c.merged_at))}</time>
           <span>{c.release ? <span className="font-mono">{c.release}</span> : "Not in a release yet"}</span>
         </p>
-        <h2 className="text-base leading-snug font-medium break-words">{c.title.replace(/^[a-z]+(\([^)]*\))?!?:\s*/i, "")}</h2>
+        <h2 className="text-base leading-snug font-medium break-words first-letter:uppercase">{c.title.replace(/^[a-z]+(\([^)]*\))?!?:\s*/i, "")}</h2>
       </div>
       {c.summary ? (
         <div className="max-w-prose text-sm break-words whitespace-pre-line">{c.summary}</div>
