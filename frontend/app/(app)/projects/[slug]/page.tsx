@@ -49,6 +49,12 @@ export default async function ProjectPage({ params }: Params) {
         Projects
       </Link>
       <PageHeader title={project.name} description={<p className="font-mono text-sm text-muted-foreground">{project.slug}</p>}>
+        <Button variant="outline" asChild>
+          <Link href={`/projects/${project.slug}/changes`} className="hover:no-underline">
+            <GitMerge aria-hidden />
+            What changed
+          </Link>
+        </Button>
         {latest ? (
           <Button variant="outline" asChild>
             <Link href={notesHref(latest.name)} className="hover:no-underline">

@@ -1,3 +1,7 @@
+## In plain words
+
+<!-- For someone who does not read code: what changed, and why. shiplog shows this on the project's "What changed" page. -->
+
 ## What and why
 
 <!-- What this changes and the problem it solves. Link the issue, if any. -->
