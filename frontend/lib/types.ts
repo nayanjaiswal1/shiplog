@@ -121,6 +121,27 @@ export interface ProjectDetail {
   unreleased: number;
 }
 
+/** GET /api/projects/{slug}/changes item (backend/internal/report/changes.go). */
+export interface MergedChange {
+  repo: string;
+  number: number;
+  title: string;
+  url: string;
+  author: string;
+  merged_at: string;
+  /** Conventional type (feat, fix, ...); "" when unknown. */
+  type: string;
+  breaking: boolean;
+  /** Version tag that shipped it; "" when not released yet. */
+  release: string;
+  additions: number;
+  deletions: number;
+  files: number;
+  /** The description's "In plain words" section; "" when it has none. */
+  summary: string;
+  description: string;
+}
+
 export type Category = "new" | "changed" | "fixed" | "removed" | "other" | "unclassified";
 
 export interface ChangeRef {
