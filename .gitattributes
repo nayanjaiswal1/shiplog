@@ -1,0 +1,2 @@
+# Shell scripts run in Linux containers and under Git Bash; CRLF breaks them.
+*.sh text eol=lf

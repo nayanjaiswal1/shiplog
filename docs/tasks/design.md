@@ -10,7 +10,7 @@ Nothing here has been built or measured. Points marked **check** must be proved 
 |---|---|
 | "Metadata only. Source code is never stored." | Still true for the server and its database, with one addition: chat events can quote code, so they are kept only as long as the task. Code itself lives on the runner's machine, in the task's volume. |
 | "No model cost" | Still true for shiplog: the user's own key or login pays |
-| GitHub App permissions are read-only | Tasks need write access to Contents, Pull requests and Deployments. Existing installs must approve it. Without it, everything except tasks keeps working. |
+| GitHub App permissions are read-only | Tasks need write access to Contents and Pull requests (Deployments later). Existing installs must approve it. Without it, everything except pushing and PRs keeps working. |
 | `opened` / `synchronize` PR webhooks change nothing (`ghsync/webhook.go`, `route()`) | They also create or update a preview |
 | "Agent" means the browser agent (`internal/agent`, `/agent`) | Unchanged. New code says **coding agent** (`internal/coding`). |
 
@@ -219,7 +219,7 @@ Non-root user, all capabilities dropped, no privilege escalation, default seccom
 
 - Its role lists only the kinds it needs and leaves out cluster settings, nodes and other roles.
 - An admission policy in the cluster refuses any change by the runner outside namespaces that start with `sl-<instance>-`. This is checked by Kubernetes, not by our code (**check**, milestone 1).
-- The ideapad also runs real apps, so this must work before the runner is installed there for good.
+- The test k3s machine also runs real apps, so this must work before the runner is installed there for good.
 
 The k3s default volume type does not enforce a size. The runner checks volume sizes and stops a task that passes its limit (**check**, milestone 3).
 
@@ -251,18 +251,23 @@ Slow parts and the answer to each:
 | Migrating and seeding | Copy a ready template database |
 | Building after each edit | Dev servers with live reload; no image build |
 
-- "Project image" below means the toolchain image plus the kept result of `prepare`. Milestone 1 uses ready-made images only. Building a project's own Dockerfile inside the cluster needs a separate build tool (BuildKit) and comes in milestone 6.
-- The project image is rebuilt when a file in `prepare.watch` changes on the base branch, or after 7 days. The old one is used until the new one works.
-- Waiting workspaces: 1 for each project used in the last day, by default. They count toward memory limits and are the first thing removed when memory is short.
-- A waiting workspace holds **no** secrets, credentials or task data. Those are added when it is assigned.
+- "Project image" means the toolchain image (or the project's `image:`) plus the kept result of `prepare`, keyed by `prepare.watch` (or, without `watch`, the commit). Only base-branch tasks share one. Building a project's own Dockerfile inside the cluster needs a separate build tool (BuildKit) and is **not** in milestone 6; a project that needs other tools names its `image:`.
+- The project image is rebuilt when a file in `prepare.watch` changes on the base branch, or when it is older than `SHIPLOG_IMAGE_MAX_AGE` (default 7 days). An old one is still given to the task that needs it at once, and a refresh Job builds the new one beside it. The new one replaces it only when its upload check passes; on failure the old one stays and is tried again after an hour. One refresh per project image at a time.
+- **Cloning:** one bare repo for each project and repo on the runner (`SHIPLOG_REPO_CACHE_MIB`, least recently used removed). A task fetches only its commit with a clone token that lives in memory for that fetch and reaches git only through its environment, then `git archive` gives the same code archive as before. Without the GitHub App, on a fetch failure and for fork PRs, the code comes from GitHub's archive as before.
+- **Waiting workspaces:** `SHIPLOG_POOL_SIZE` (default 1) for each project of which this runner ran a task in the last day, at most `SHIPLOG_POOL_MAX` in all. Made only when the repo cache works, the config at the base head is approved and the project image exists. A waiting workspace is a namespace with the agent pod and the code at the base head; it is taken by a new task of that project on the base branch with the same disk size (never a fork PR), which then adds its data, secrets and services and refills the code at its own commit. They count toward memory limits and are the first thing removed when memory is short. One that falls behind the base head, or whose project is no longer used, is deleted and made again.
+- A waiting workspace holds **no** secrets, credentials, passes or task data, and its agent pod runs `sleep infinity` with only the gateway addresses. Those are added when it is assigned.
+- **Migrating and seeding:** the task's database is a copy of a template database, keyed by the hash of the migration and seed files (milestones 1b and 3). A waiting workspace makes no database; the copy is made when a task takes it, while the agent starts.
+- The ready event names the path ("waiting workspace" or "new workspace"; "project image reused" or "built"), so the start times of spec §15 can be measured from the timeline.
 - Caches are never shared between projects, or with fork PRs.
 
 ### 7.6 Sleep and wake
 
-- No request for the idle time (default 30 minutes) and no working agent: scale the pods to zero. Volume and data stay.
-- An open live-reload connection does not count as a visit, or a forgotten tab would keep a preview awake.
-- A visit shows a "waking up" page that reloads itself, and starts the pods.
-- After 14 days asleep, the task's owner is asked whether to delete it. Nothing is deleted automatically except when a PR closes or a user deletes the task.
+- A `ready` task with no visit for its idle time (setting `idle_minutes`, 5 to 1440, default `SHIPLOG_TASK_IDLE_MINUTES` = 30), no queued or running message, no push and no running Job goes to sleep: the pods of code services scale to zero. Volume, routes and data containers (the task's own Postgres, Redis and MinIO keep running, as their data lives in the pod) stay. The task's state is `asleep`. Waiting workspaces never sleep.
+- Every proxied request counts as a visit when it starts, except WebSocket upgrades and live-reload streams (`Accept: text/event-stream`, `text/x-vite-ping`), or a forgotten tab would keep a preview awake. Requests to a shared backend through the backend proxy count for that backend.
+- While asleep the proxy forwards nothing. A page load (a `GET`/`HEAD` navigation, not a WebSocket) gets a "Waking up" page that reloads itself every 3 seconds, without script, and starts the pods. Other requests get "This preview is asleep" and do not wake it, so a background tab's reconnect loop cannot keep it up. A queued message or a push also wakes the task.
+- A runner restart keeps an asleep task asleep until a wake.
+- Asleep tasks still count toward memory limits; a wake never waits for room.
+- After 14 days asleep, the task's owner is asked whether to delete it or keep it (**Keep** restarts the 14 days). Nothing is deleted automatically except when a PR closes or a user deletes the task.
 
 ### 7.7 The shared backend
 
@@ -336,11 +341,15 @@ One process for each message, inside the `agent` container, printing one JSON ev
 
 | | Claude Code (2.1.353 checked) | Codex (0.147.0 checked) |
 |---|---|---|
-| Run | `claude -p --output-format stream-json --verbose` | `codex exec --json` |
+| Run | `claude -p --output-format stream-json --verbose` | `codex exec --json --skip-git-repo-check`, prompt on stdin (`-`) |
 | Continue | `--resume <session>` | `codex exec resume <session>` |
 | Model | `--model`, `--effort` | `-m`, `-c` |
-| Extra rules | `--append-system-prompt` | written into the first message |
+| Extra rules | `--append-system-prompt` | written into the first message, inside `<shiplog-instructions>` |
 | Permissions | `--permission-mode bypassPermissions` | `--dangerously-bypass-approvals-and-sandbox` |
+| Gateway address, pass | `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY` (`x-api-key`) | `OPENAI_BASE_URL` (gateway + `/v1`), `CODEX_API_KEY` (`Authorization: Bearer`) |
+| Sessions | `$HOME/.claude` | `$HOME/.codex` |
+
+- Both CLIs are in one agent image, and the agent pod's environment holds every agent's gateway address, so switching agent never restarts the pod. Each adapter (`internal/coding/claude`, `internal/coding/codex`) passes the same contract test (`codingtest`); `coding/agents` lists them.
 
 - The flags were read from each tool's help text. The runs themselves are a **check** for milestones 2 and 6.
 - Turning off the CLI's own prompts is acceptable only because the container is the boundary. It must never be done on the host.
@@ -355,7 +364,7 @@ Large tool output is cut to 16 KB for each event; the full text stays on the run
 
 ### 10.3 Switching agent
 
-Sessions cannot move between CLIs. The new agent gets the code as it is, plus a handover: the original prompt, later messages, the last summary and the list of changed files. The chat shows where the switch happened.
+Sessions cannot move between CLIs. The new agent gets the code as it is, plus a handover (at most 8 KiB) appended to its first turn's rules: the original prompt, the 10 latest later messages, the previous agent's last reply and the list of changed files. Switching is refused while a message is queued or running, and needs a key for the new provider. The chat shows where the switch happened ("Switched to Codex").
 
 ### 10.4 Messages while it works
 
@@ -363,17 +372,27 @@ They are queued and sent as the next turn. **Stop** ends the process, keeps the 
 
 ## 11. Git
 
-- The workspace has a normal clone with **no** credentials. The agent may commit; it cannot push. At the end of each turn the runner commits anything left over, so no work is lost.
+As built in milestone 5 ([contract §3](../../openspec/changes/m5/contracts.md#3-flows)).
+
+- **A synthetic base commit.** The code arrives as GitHub's tar archive, without history. Before the agent's first turn the runner runs, in the agent container and with no token: `git init -b shiplog`, `git add -A` (the repo's own `.gitignore` applies), one commit `shiplog base <commit>`, tag `shiplog-base`. It does this only when `/code/.git` does not exist yet.
+- The agent may commit on that branch; it must not push, move `shiplog-base` or add remotes. Its system note says so.
+- **After every turn** (done, failed or stopped) and before a push, the runner commits what is left, so no work is lost, and reports the work: `HEAD` and `git diff --numstat shiplog-base HEAD` (path, lines added and removed, binary). The API stores only these numbers in `tasks.changes`, at most 256 KiB, never file content. The Changes tab and Compare read them.
 - **Getting work out safely.** The agent controls the workspace's `.git` folder, and git runs programs named in its config and hooks. So a token must never be used there:
-  1. Inside the task's container, with no token: `git bundle create` for the task branch.
-  2. In a clean throwaway container: fetch from the bundle into a fresh clone.
-  3. Check that the branch name is the task's and the history starts from the known base commit.
-  4. Push with a short-lived token limited to that repo. Never force.
+  1. In the agent container, with no token: `git bundle create - HEAD refs/tags/shiplog-base`, streamed into the runner's cache.
+  2. The API mints a push token: this repo only, Contents write, at most one hour.
+  3. A clean throwaway Job (the toolchain image, no code, no code volume, the token only in its Secret, 256 MiB, 10 minutes) fetches the bundle into a fresh repo with no hooks, and the base commit from GitHub.
+  4. It checks that `shiplog-base` is the root of the bundle's history, then **replays** each first-parent commit after it onto the real base commit, as a diff, keeping author, dates and message. Files left out of the archive by `export-ignore` are therefore never pushed as deletions. The replay is deterministic, so a second push makes the same commits and is a fast-forward.
+  5. Push to `refs/heads/<branch>`. Never forced: a branch that moved on GitHub is rejected. Then revoke the token.
+- Reasons a push fails, shown with a sentence: `rejected` (the branch moved), `permission` (the App lacks write access), `workflow` (GitHub refuses changes to workflow files from Apps), `empty` (nothing to push), `error`, and `pr` (pushed, but opening the PR failed; asking again opens it).
 - **The API** opens the PR and writes the comment, so the runner never holds a token that can do that.
-- PR title and body are drafted by the agent and shown for editing first. Automatic draft PRs skip that step.
-- Shiplog never merges or approves a PR.
+- The PR title and body are prefilled (the task's title, the agent's last reply and a link to the task) and shown for editing first. ponytail: the agent's last reply stands in for a drafted description; ask the agent in a dedicated turn if replies prove a poor fit.
+- Default branch: `task/<number>-<slug of the title>`, editable until the first successful push.
+- Deleting a task with unpushed work asks first.
+- Shiplog never merges, approves or closes a PR.
 
 ## 12. PR previews
+
+When a project turns on **PR previews**, each PR on its repos gets its own preview task (kind `pr`): no agent, full stack, `ref` `pull/<number>`.
 
 | Event | Result |
 |---|---|
@@ -382,11 +401,12 @@ They are queued and sent as the next turn. **Stop** ends the process, keeps the 
 | Closed, merged | Remove everything |
 | Marked with a "no preview" label | Remove, do not recreate |
 
-- Installs without a public address receive no webhooks, so the runner asks the API every minute and the API checks open PRs with a conditional request.
-- One comment for each PR, found by a hidden marker and edited in place, plus a GitHub deployment status.
-- Webhook handling keeps today's rules: verified, stored once by delivery id, queued in the same transaction.
-- **Fork PRs** wait for approval of **each new commit** and get no secrets.
-- A PR that changes `.shiplog/` uses the base branch's version until an admin approves the new one.
+- A PR that shiplog opened for a task is not previewed twice: the task itself follows it, and closing or merging the PR deletes the task (its record, chat and PR link stay).
+- Webhooks queue a sync job for the PR, in the transaction that records the delivery (verified, stored once by delivery id, as today). The job reads the PR from GitHub, so the order of events does not matter.
+- **One-minute check.** Installs without a public address receive no webhooks, so the API itself lists open PRs every `SHIPLOG_PR_CHECK_INTERVAL` (default one minute) with a conditional request, and queues the sync job for each PR that changed. The runner is not involved.
+- One comment for each PR, found by a hidden marker and edited in place, with the link and the preview's state. ponytail: no GitHub deployment status yet; the comment carries the link. Add it with the Deployments permission when the PR page should show an environment.
+- **Fork PRs** wait for an owner's or admin's approval of **each new commit** and get no secrets.
+- A PR that changes `.shiplog/` keeps today's approval of each config hash. "The base branch's version until an admin approves the new one" is not built.
 - A `localhost` link works only on that machine, and the comment says so.
 
 ## 13. Cleanup
@@ -407,14 +427,14 @@ Leftovers are the most likely bug, so this is designed first.
 | yes, being deleted | missing | close the record |
 | **no** | exists with our mark | **show to the user; do not delete** |
 
-6. It deletes only what has **both** a record and a matching mark.
+6. It deletes only what has **both** a record and a matching mark. **One exception:** a waiting workspace's namespace (label `shiplog.pool` and this instance's labels) that the runner does not hold in memory, after a restart, is deleted at once without a record. It holds no data, secret or work, and a task records it (`created`) before it touches it.
 7. A step that fails 5 times is shown in the dashboard with the exact name of what is left.
 
 The runner keeps its records in a local file until it can report to the API, so cleanup works while the API is down.
 
 ## 14. Tables
 
-Migration `008_tasks.sql`. All queries go through the project's workspace and the existing visibility check. Sketch:
+Migration `008_tasks.sql`, extended by later milestones (milestone 5 below). All queries go through the project's workspace and the existing visibility check. Sketch:
 
 ```sql
 CREATE TABLE runners (
@@ -466,14 +486,12 @@ CREATE TABLE tasks (
     project_id   UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     repo_id      UUID NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
     number       INT  NOT NULL,                      -- 1, 2, 3 within the project
-    kind         TEXT NOT NULL CHECK (kind IN ('task', 'pr_preview')),
+    kind         TEXT NOT NULL CHECK (kind IN ('task', 'backend', 'pr')),
     title        TEXT NOT NULL,
     prompt       TEXT NOT NULL DEFAULT '',
     settings     JSONB NOT NULL,                     -- final, never changed by a template edit
     sources      JSONB NOT NULL,
     base_sha     TEXT NOT NULL DEFAULT '',
-    branch       TEXT NOT NULL,
-    pr_number    INT,
     desired      TEXT NOT NULL DEFAULT 'running' CHECK (desired IN ('running', 'stopped', 'deleted')),
     state        TEXT NOT NULL DEFAULT 'queued',
     state_reason TEXT NOT NULL DEFAULT '',
@@ -486,8 +504,6 @@ CREATE TABLE tasks (
     updated_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (project_id, number)
 );
-CREATE UNIQUE INDEX tasks_open_pr_idx ON tasks (repo_id, pr_number)
-    WHERE pr_number IS NOT NULL AND state <> 'closed';
 CREATE INDEX tasks_due_idx ON tasks (created_at) WHERE state = 'queued';
 
 CREATE TABLE task_messages (
@@ -569,6 +585,40 @@ CREATE TABLE agent_credentials (
 
 **A trap to solve in the migration:** deleting a project or workspace cascades to its tasks, and the record of what to clean up would vanish with them. So deleting a project with live tasks is refused until those tasks are closed, and the runner's local record is a second line of defence.
 
+**Milestone 5** (`015_tasks_m5.sql`, [contract §2](../../openspec/changes/m5/contracts.md#2-schema-015_tasks_m5sql-the-only-migration)):
+
+```sql
+ALTER TABLE tasks
+    ADD COLUMN branch            TEXT NOT NULL DEFAULT '',   -- fixed once a push succeeded
+    ADD COLUMN pr_number         INT,                        -- PR opened for the task, or the PR a kind 'pr' task shows
+    ADD COLUMN pr_url            TEXT NOT NULL DEFAULT '',
+    ADD COLUMN pr_state          TEXT NOT NULL DEFAULT '',   -- '', open, closed, merged
+    ADD COLUMN pr_head_sha       TEXT NOT NULL DEFAULT '',
+    ADD COLUMN pr_fork           BOOLEAN NOT NULL DEFAULT false,
+    ADD COLUMN pr_approved_sha   TEXT NOT NULL DEFAULT '',   -- fork PRs: the last head an admin approved
+    ADD COLUMN pr_approved_by    UUID,
+    ADD COLUMN pr_comment_id     BIGINT,                     -- the one preview comment
+    ADD COLUMN work_head         TEXT NOT NULL DEFAULT '',   -- the workspace's HEAD after the last turn
+    ADD COLUMN changes           JSONB NOT NULL DEFAULT '[]',-- numstat only: path, added, removed, binary; at most 256 KiB
+    ADD COLUMN changes_truncated BOOLEAN NOT NULL DEFAULT false,
+    ADD COLUMN pushed_work_head  TEXT NOT NULL DEFAULT '',
+    ADD COLUMN pushed_sha        TEXT NOT NULL DEFAULT '';
+ALTER TABLE projects ADD COLUMN pr_previews BOOLEAN NOT NULL DEFAULT false;
+
+CREATE TABLE task_pushes (                           -- one row per push request
+    id         BIGSERIAL PRIMARY KEY,
+    task_id    UUID NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    status     TEXT NOT NULL,                        -- queued, running, done, failed
+    branch     TEXT NOT NULL,
+    open_pr    BOOLEAN NOT NULL,                     -- with pr_title, pr_body, pr_draft
+    reason     TEXT NOT NULL,                        -- rejected, permission, workflow, empty, error, pr
+    detail     TEXT NOT NULL,
+    head_sha   TEXT NOT NULL
+);                                                   -- at most one queued or running per task
+```
+
+A task has **unpushed** work when it has an agent, `changes` is not empty and `work_head <> pushed_work_head`. A PR preview runs one task per open PR of a project repo, and a PR belongs to at most one task of a workspace for ever.
+
 `users.anthropic_key_enc` already exists for the browser agent. Reuse it as the Claude API key instead of asking twice.
 
 ## 15. API
@@ -583,10 +633,15 @@ Same rules as today: session or MCP token, CSRF for browsers, keyset pages, `[]`
 | `GET /api/tasks/{id}` | detail with resources |
 | `POST /api/tasks/{id}/messages` | send a message; may change agent, model or rules |
 | `POST /api/tasks/{id}/stop`, `/continue`, `/restart`, `/reset-data` | actions |
-| `POST /api/tasks/{id}/pull-request` | title, body, draft |
+| `GET /api/tasks/{id}/pull-request/draft` | prefilled branch, base, title and body |
+| `POST /api/tasks/{id}/pull-request` | branch, title, body, draft: push, then open the PR (`202` with the push) |
+| `POST /api/tasks/{id}/push` | push new work to the task's branch (`202`) |
+| `POST /api/tasks/{id}/approve-commit` | owners and admins: run a fork PR's new commit |
+| `GET/PUT /api/projects/{slug}/pr-previews` | PR previews on or off (owners and admins change it) |
 | `DELETE /api/tasks/{id}?discard=true` | delete; without `discard`, unpushed work gives `409` |
 | `GET /api/tasks/{id}/events` | live stream, continues from `Last-Event-ID` |
-| `GET /api/tasks/{id}/changes`, `/logs?service=` | changed files, logs; asked from the runner and not stored |
+| `GET /api/tasks/{id}/changes` | changed files with line counts, as the runner reported them after the last turn (stored, no content) |
+| `GET /api/tasks/{id}/logs?service=` | logs; asked from the runner and not stored |
 | `GET/POST/PATCH/DELETE /api/task-templates` | templates |
 | `GET/PUT /api/projects/{id}/preview-config`, `POST …/approve` | config |
 | `PUT/DELETE /api/projects/{id}/secrets/{name}` | write-only secrets |
@@ -598,10 +653,12 @@ The live stream follows the browser agent, which already uses server-sent events
 | Path | Purpose |
 |---|---|
 | `POST /api/runner/hello` | version, capacity; gets limits |
-| `POST /api/runner/poll` | waits up to 25 seconds for work: tasks to match, messages, questions such as "send changes for task 12" |
+| `POST /api/runner/poll` | waits up to 25 seconds for work: tasks to match, messages, push requests |
 | `POST /api/runner/tasks/{id}/events` | batches of events and state, with sequence numbers |
-| `POST /api/runner/tasks/{id}/answers/{request}` | changes and logs that were asked for |
-| `POST /api/runner/tasks/{id}/tokens` | clone or push token for that task's repo only |
+| `POST /api/runner/tasks/{id}/answers/{request}` | logs that were asked for |
+| `POST /api/runner/tasks/{id}/work` | the workspace's HEAD and changed files after a turn |
+| `POST /api/runner/tasks/{id}/pushes/{push}` | push state: running, done or failed with a reason |
+| `POST /api/runner/tasks/{id}/pushes/{push}/token` | push token for that task's repo only, while that push runs |
 | `POST /api/runner/tasks/{id}/secrets` | values that task's config names |
 
 A runner can ask only about tasks assigned to it. API and runner refuse to work together if their major versions differ, and say which one to update.
@@ -624,7 +681,7 @@ Starting values, corrected after milestone 1:
 | Waiting workspaces | 1 for each recently used project |
 | Tasks waiting for each user | 20 |
 
-A MindForge preview is allowed up to 4 GB today (2 GB for each of two services), and its build tools can use that. The ideapad had about 5.7 GB free of 11.7 GB on 2026-12-21. That is room for about one full-stack MindForge task plus one or two UI-only tasks awake, a guess until milestone 1 measures it. UI-only tasks and sleep therefore matter.
+A MindForge preview is allowed up to 4 GB today (2 GB for each of two services), and its build tools can use that. The test k3s machine had about 5.7 GB free of 11.7 GB on 2026-12-21. That is room for about one full-stack MindForge task plus one or two UI-only tasks awake, a guess until milestone 1 measures it. UI-only tasks and sleep therefore matter.
 
 ### 16.1 Many users: who goes next
 
@@ -642,10 +699,22 @@ So a person with 20 waiting tasks does not block someone with one. The choice is
 ### 16.2 Many machines
 
 - **Kubernetes:** one runner for each cluster. Adding a server to the cluster is enough; Kubernetes places the pods. Runners in other clusters can be added too.
-- **Docker:** one runner for each machine.
+- **Docker:** one runner for each machine (not built yet).
 - "Machine" below means whatever one runner controls. Each has its own token, its own shared Postgres and MinIO, and its own template databases and images.
-- Preview links must reach the right machine. Each runner has its own preview domain, such as `*.m1.preview.example.com`, so no central router is needed.
-- Adding a machine: create a token in Settings, start the runner. Removing one: stop giving it tasks, close or delete its tasks, then remove it.
+- Preview links must reach the right machine. Each runner has its own preview domain, such as `*.m2.preview.example.com`, so no central router is needed.
+- Adding a machine: create a runner in Settings → Runners, start it with its token. Removing one: "Stop new tasks", wait for or delete its tasks, then delete the runner. [deploy/runner/README.md](../../deploy/runner/README.md) "Many machines" has the steps.
+
+Built in milestone 4:
+
+- **Labels.** Each runner has labels, set in Settings → Runners. A task's `settings.labels` pick runners: a runner claims a task only when it has all of them.
+- **Draining.** "Stop new tasks" (`accepting` false) makes a runner claim nothing new; it keeps the tasks it has.
+- **Install runners.** A runner with no workspace, made by an install admin (`SHIPLOG_INSTALL_ADMINS`), takes tasks of every workspace that allows install runners (on by default, a switch in Settings → Task limits). Every runner route checks that the task is assigned to the calling runner and uses the task's own workspace.
+- **One claim lock.** All claims of the install take one database lock, so a workspace runner and an install runner cannot pass a limit together. Its ceiling is claim throughput across workspaces; per-workspace locks taken in id order would lift it.
+
+Not built:
+
+- Preferring a runner that already has the project's image (step 4 of 16.1 takes any runner that fits).
+- Moving a task between runners. A task stays on the runner that claimed it until it closes.
 
 ### 16.3 Between workspaces
 

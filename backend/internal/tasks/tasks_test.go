@@ -24,7 +24,9 @@ import (
 	"github.com/nayanjaiswal1/kit/db/dbtest"
 	"github.com/nayanjaiswal1/kit/pagination"
 	"github.com/nayanjaiswal1/kit/secrets"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/coding"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/manifest"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/plan"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/projects"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/runnerapi"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/store/migrations"
@@ -37,9 +39,10 @@ const (
 	archive = "\x1f\x8b fake tarball bytes"
 )
 
-// fakeGitHub knows users alice, bob and carol; acme/app has branch main and
-// a tarball at mainSHA, served through a redirect like GitHub's codeload.
-func fakeGitHub(t *testing.T) *httptest.Server {
+// fakeGitHub knows users alice, bob and carol; acme/app has branch main, a
+// tarball at mainSHA, served through a redirect like GitHub's codeload, and
+// at mainSHA the preview.yml *previewYML ("" = none).
+func fakeGitHub(t *testing.T, previewYML *string) *httptest.Server {
 	people := map[string]int{"alice": 1, "bob": 2, "carol": 3}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		who := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer tok-")
@@ -56,6 +59,8 @@ func fakeGitHub(t *testing.T) *httptest.Server {
 			http.Redirect(w, r, "/codeload/acme/app.tar.gz", http.StatusFound)
 		case r.URL.Path == "/codeload/acme/app.tar.gz":
 			_, _ = io.WriteString(w, archive)
+		case r.URL.Path == "/repos/acme/app/contents/.shiplog/preview.yml" && r.URL.Query().Get("ref") == mainSHA && *previewYML != "":
+			_, _ = io.WriteString(w, *previewYML)
 		default:
 			http.NotFound(w, r)
 		}
@@ -71,13 +76,15 @@ type env struct {
 	alice, bob, carol string // user ids
 	team, other       string // workspace ids: alice owns team (bob member); carol owns other
 	owner, member     workspaces.Current
+	previewYML        string // served by the fake GitHub at mainSHA; "" = none
 }
 
 func setup(t *testing.T) *env {
 	t.Helper()
 	ctx := context.Background()
 	pool := dbtest.New(t, migrations.FS)
-	gh := fakeGitHub(t)
+	e := &env{ctx: ctx, pool: pool}
+	gh := fakeGitHub(t, &e.previewYML)
 	vault, err := secrets.New(strings.Repeat("k", 32), "")
 	if err != nil {
 		t.Fatal(err)
@@ -85,7 +92,7 @@ func setup(t *testing.T) *env {
 	us := users.New(pool, vault, gh.URL)
 	ws := workspaces.New(pool, us, nil)
 	store := projects.NewStore(pool)
-	e := &env{ctx: ctx, pool: pool, s: New(pool, vault, ws, store)}
+	e.s = New(pool, vault, ws, store, map[string]coding.Agent{"claude": fakeAgent{}, "codex": fakeAgent{name: "codex"}}, Options{Instance: testInstance, MaxQueued: 20})
 	for _, u := range []*string{&e.alice, &e.bob, &e.carol} {
 		login := map[*string]string{&e.alice: "alice", &e.bob: "bob", &e.carol: "carol"}[u]
 		if *u, err = us.UpsertFromToken(ctx, "tok-"+login); err != nil {
@@ -114,7 +121,7 @@ func setup(t *testing.T) *env {
 
 func (e *env) runner(t *testing.T, cur workspaces.Current, name string) (caller, string) {
 	t.Helper()
-	r, token, err := e.s.CreateRunner(e.ctx, cur, e.alice, name)
+	r, token, err := e.s.CreateRunner(e.ctx, cur, e.alice, RunnerInput{Name: name})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,6 +149,8 @@ func (e *env) poll(t *testing.T, c caller, maxTasks int) runnerapi.PollResponse 
 	}
 	return resp
 }
+
+var testInstance = plan.Instance{MemoryMiB: 1024, MaxMemoryMiB: 8192, DiskMiB: 10240, MaxDiskMiB: 20480, IdleMinutes: 30}
 
 var hostRE = regexp.MustCompile(`^\d+-app-[a-z2-7]{10}$`)
 
@@ -211,7 +220,7 @@ func TestVisibility(t *testing.T) {
 	all := pagination.Params{Limit: 50}
 
 	// bob is a member but cannot read acme/app on GitHub.
-	if page, err := e.s.List(e.ctx, e.member, e.bob, all); err != nil || len(page.Items) != 0 {
+	if page, err := e.s.List(e.ctx, e.member, e.bob, ListFilter{}, all); err != nil || len(page.Items) != 0 {
 		t.Fatalf("bob list: %+v %v", page, err)
 	}
 	if _, err := e.s.Get(e.ctx, e.member, e.bob, id); !errors.Is(err, ErrNotFound) {
@@ -225,12 +234,12 @@ func TestVisibility(t *testing.T) {
 	if _, err := e.s.Get(e.ctx, carol, e.carol, id); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("carol get: %v", err)
 	}
-	if err := e.s.Delete(e.ctx, carol, e.carol, id); !errors.Is(err, ErrNotFound) {
+	if err := e.s.Delete(e.ctx, carol, e.carol, id, false); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("carol delete: %v", err)
 	}
 
 	dbtest.Exec(t, e.pool, `UPDATE repo_access SET readable = true WHERE user_id = $1`, e.bob)
-	page, err := e.s.List(e.ctx, e.member, e.bob, all)
+	page, err := e.s.List(e.ctx, e.member, e.bob, ListFilter{}, all)
 	if err != nil || len(page.Items) != 1 || page.Items[0].Project == nil || page.Items[0].CreatedBy.Login != "alice" {
 		t.Fatalf("bob list after access: %+v %v", page, err)
 	}
@@ -238,17 +247,17 @@ func TestVisibility(t *testing.T) {
 	if err != nil || d.CanDelete || d.CanApprove {
 		t.Fatalf("bob detail: %+v %v", d, err)
 	}
-	if err := e.s.Delete(e.ctx, e.member, e.bob, id); !errors.Is(err, ErrForbidden) {
+	if err := e.s.Delete(e.ctx, e.member, e.bob, id, false); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("member deletes another's task: %v", err)
 	}
 
 	// Without its project, a task stays visible to owners and its creator only.
 	bobs := e.create(t, e.member, e.bob, "")
 	dbtest.Exec(t, e.pool, `DELETE FROM projects WHERE workspace_id = $1`, e.team)
-	if page, _ := e.s.List(e.ctx, e.member, e.bob, all); len(page.Items) != 1 || page.Items[0].ID != bobs || page.Items[0].Project != nil {
+	if page, _ := e.s.List(e.ctx, e.member, e.bob, ListFilter{}, all); len(page.Items) != 1 || page.Items[0].ID != bobs || page.Items[0].Project != nil {
 		t.Fatalf("orphaned tasks for bob: %+v", page.Items)
 	}
-	if page, _ := e.s.List(e.ctx, e.owner, e.alice, all); len(page.Items) != 2 {
+	if page, _ := e.s.List(e.ctx, e.owner, e.alice, ListFilter{}, all); len(page.Items) != 2 {
 		t.Fatalf("orphaned tasks for owner: %+v", page.Items)
 	}
 }
@@ -260,7 +269,7 @@ func TestListPaginates(t *testing.T) {
 		e.create(t, e.owner, e.alice, "")
 	}
 	p := pagination.Params{Limit: 2}
-	first, err := e.s.List(e.ctx, e.owner, e.alice, p)
+	first, err := e.s.List(e.ctx, e.owner, e.alice, ListFilter{}, p)
 	if err != nil || len(first.Items) != 2 || first.NextCursor == "" || first.Items[0].Number != 3 {
 		t.Fatalf("first page: %+v %v", first, err)
 	}
@@ -268,7 +277,7 @@ func TestListPaginates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	last, err := e.s.List(e.ctx, e.owner, e.alice, next)
+	last, err := e.s.List(e.ctx, e.owner, e.alice, ListFilter{}, next)
 	if err != nil || len(last.Items) != 1 || last.NextCursor != "" || last.Items[0].Number != 1 {
 		t.Fatalf("last page: %+v %v", last, err)
 	}
@@ -413,7 +422,7 @@ func TestRunnerReports(t *testing.T) {
 	}
 
 	// Delete: the runner gets desired=deleted, then may close it; later reports are ignored.
-	if err := e.s.Delete(e.ctx, e.owner, e.alice, id); err != nil {
+	if err := e.s.Delete(e.ctx, e.owner, e.alice, id, false); err != nil {
 		t.Fatal(err)
 	}
 	if got := e.poll(t, a, 1); len(got.Tasks) != 1 || got.Tasks[0].Desired != "deleted" || got.Tasks[0].State != "ready" {
@@ -463,14 +472,14 @@ func TestDeleteUnclaimedClosesAtOnce(t *testing.T) {
 	e := setup(t)
 	e.runner(t, e.owner, "a")
 	id := e.create(t, e.owner, e.alice, "")
-	if err := e.s.Delete(e.ctx, e.owner, e.alice, id); err != nil {
+	if err := e.s.Delete(e.ctx, e.owner, e.alice, id, false); err != nil {
 		t.Fatal(err)
 	}
 	d, err := e.s.Get(e.ctx, e.owner, e.alice, id)
 	if err != nil || d.State != "closed" || d.Desired != "deleted" {
 		t.Fatalf("after delete: %+v %v", d.Summary, err)
 	}
-	if err := e.s.Delete(e.ctx, e.owner, e.alice, id); err != nil {
+	if err := e.s.Delete(e.ctx, e.owner, e.alice, id, false); err != nil {
 		t.Fatalf("second delete: %v", err)
 	}
 }
@@ -502,7 +511,7 @@ func TestPollWaitsForChange(t *testing.T) {
 	}
 	go func() {
 		time.Sleep(80 * time.Millisecond)
-		if err := e.s.Delete(e.ctx, e.owner, e.alice, id); err != nil {
+		if err := e.s.Delete(e.ctx, e.owner, e.alice, id, false); err != nil {
 			t.Error(err)
 		}
 	}()
@@ -535,7 +544,7 @@ func TestPollWakesForOlderTask(t *testing.T) {
 	since := generation(t, e, newer)
 	go func() {
 		time.Sleep(80 * time.Millisecond)
-		if err := e.s.Delete(e.ctx, e.owner, e.alice, older); err != nil {
+		if err := e.s.Delete(e.ctx, e.owner, e.alice, older, false); err != nil {
 			t.Error(err)
 		}
 	}()
@@ -594,26 +603,26 @@ func TestDeleteRunner(t *testing.T) {
 	a, _ := e.runner(t, e.owner, "a")
 	id := e.create(t, e.owner, e.alice, "")
 	e.poll(t, a, 1)
-	if err := e.s.DeleteRunner(e.ctx, e.member, a.ID); !errors.Is(err, ErrForbidden) {
+	if err := e.s.DeleteRunner(e.ctx, e.member, e.bob, a.ID); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("member delete: %v", err)
 	}
-	if err := e.s.DeleteRunner(e.ctx, workspaces.Current{ID: e.other, Role: workspaces.RoleOwner}, a.ID); !errors.Is(err, ErrNotFound) {
+	if err := e.s.DeleteRunner(e.ctx, workspaces.Current{ID: e.other, Role: workspaces.RoleOwner}, e.carol, a.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("other workspace delete: %v", err)
 	}
-	if err := e.s.DeleteRunner(e.ctx, e.owner, a.ID); !errors.Is(err, ErrOpenTasks) {
+	if err := e.s.DeleteRunner(e.ctx, e.owner, e.alice, a.ID); !errors.Is(err, ErrOpenTasks) {
 		t.Fatalf("delete with open task: %v", err)
 	}
-	page, err := e.s.ListRunners(e.ctx, e.team, pagination.Params{Limit: 50})
+	page, err := e.s.ListRunners(e.ctx, e.owner, e.alice, pagination.Params{Limit: 50})
 	if err != nil || len(page.Items) != 1 || page.Items[0].OpenTasks != 1 || !page.Items[0].Online || page.Items[0].MaxTasks != 1 {
 		t.Fatalf("runners: %+v %v", page, err)
 	}
-	if err := e.s.Delete(e.ctx, e.owner, e.alice, id); err != nil {
+	if err := e.s.Delete(e.ctx, e.owner, e.alice, id, false); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.s.Report(e.ctx, a, id, runnerapi.StateReport{State: "closed"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.s.DeleteRunner(e.ctx, e.owner, a.ID); err != nil {
+	if err := e.s.DeleteRunner(e.ctx, e.owner, e.alice, a.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.s.authenticate(e.ctx, "slr_whatever"); !errors.Is(err, ErrNotFound) {
@@ -692,8 +701,8 @@ func TestValidRef(t *testing.T) {
 		"main": true, "feature/x-1": true, mainSHA: true, "v1.2.3": true,
 		"": false, "a..b": false, "-x": false, "a b": false, "a~1": false, "x.lock": false, "a/": false, "@{-1}": false, "a\x00": false,
 	} {
-		if validRef(ref) != want {
-			t.Errorf("validRef(%q) = %v", ref, !want)
+		if ValidRef(ref) != want {
+			t.Errorf("ValidRef(%q) = %v", ref, !want)
 		}
 	}
 }

@@ -19,6 +19,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	k8s "k8s.io/client-go/kubernetes"
@@ -123,7 +124,7 @@ func startCodeServer(ctx context.Context, t *testing.T, c k8s.Interface, ns stri
 	}
 	f, tr, uid := false, true, int64(1000)
 	if _, err := c.CoreV1().Pods(ns).Create(ctx, &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "code", Labels: DefaultRunnerLabels},
+		ObjectMeta: metav1.ObjectMeta{Name: "code", Labels: testRunnerLabels("code")},
 		Spec: corev1.PodSpec{
 			AutomountServiceAccountToken: &f,
 			SecurityContext:              &corev1.PodSecurityContext{RunAsNonRoot: &tr, RunAsUser: &uid},
@@ -143,16 +144,35 @@ func startCodeServer(ctx context.Context, t *testing.T, c k8s.Interface, ns stri
 	}
 	if _, err := c.CoreV1().Services(ns).Create(ctx, &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{Name: "code"},
-		Spec: corev1.ServiceSpec{Selector: DefaultRunnerLabels, Ports: []corev1.ServicePort{
+		Spec: corev1.ServiceSpec{Selector: testRunnerLabels("code"), Ports: []corev1.ServicePort{
 			{Port: codePort, TargetPort: intstr.FromInt32(codePort)}}},
 	}, metav1.CreateOptions{}); err != nil {
 		t.Fatalf("create code service: %v", err)
 	}
-	eventually(ctx, t, "code server ready", func() (bool, error) {
-		p, err := c.CoreV1().Pods(ns).Get(ctx, "code", metav1.GetOptions{})
+	podReady(ctx, t, c, ns, "code")
+	return fmt.Sprintf("http://code.%s.svc:%d/code.tar.gz", ns, codePort)
+}
+
+// testRunnerLabels are the runner's pod labels (task pods may reach them on
+// codePort) plus a role, so each test Service selects one pod.
+func testRunnerLabels(role string) map[string]string {
+	l := map[string]string{"shiplog-test": role}
+	for k, v := range DefaultRunnerLabels {
+		l[k] = v
+	}
+	return l
+}
+
+// podReady waits until the pod is ready and returns it.
+func podReady(ctx context.Context, t *testing.T, c k8s.Interface, ns, name string) *corev1.Pod {
+	t.Helper()
+	var pod *corev1.Pod
+	eventually(ctx, t, "pod "+name+" ready", func() (bool, error) {
+		p, err := c.CoreV1().Pods(ns).Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
 			return false, err
 		}
+		pod = p
 		for _, cond := range p.Status.Conditions {
 			if cond.Type == corev1.PodReady && cond.Status == corev1.ConditionTrue {
 				return true, nil
@@ -160,7 +180,7 @@ func startCodeServer(ctx context.Context, t *testing.T, c k8s.Interface, ns stri
 		}
 		return false, nil
 	})
-	return fmt.Sprintf("http://code.%s.svc:%d/code.tar.gz", ns, codePort)
+	return pod
 }
 
 func eventually(ctx context.Context, t *testing.T, what string, f func() (bool, error)) {
@@ -186,7 +206,7 @@ func eventually(ctx context.Context, t *testing.T, what string, f func() (bool, 
 func runPod(ctx context.Context, t *testing.T, c k8s.Interface, ns, name, script string, env ...string) (string, bool) {
 	t.Helper()
 	ac := probePodAC(ns, map[string]string{"test": name}, DefaultHelperImage, hostPort{}, hostPort{})
-	p, err := toPod(ac)
+	p, err := fromAC[corev1.Pod](ac)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,6 +216,7 @@ func runPod(ctx context.Context, t *testing.T, c k8s.Interface, ns, name, script
 	for i := 0; i+1 < len(env); i += 2 {
 		ctr.Env = append(ctr.Env, corev1.EnvVar{Name: env[i], Value: env[i+1]})
 	}
+	makeRoom(ctx, t, c, ns, p)
 	if _, err := c.CoreV1().Pods(ns).Create(ctx, p, metav1.CreateOptions{}); err != nil {
 		t.Fatalf("create pod %s: %v", name, err)
 	}
@@ -322,5 +343,51 @@ func TestClusterCheckIsolation(t *testing.T) {
 			return true, nil
 		}
 		return false, err
+	})
+}
+
+// makeRoom grows a task namespace's quota by what check pod p needs: the
+// runner gives the whole quota to the task's own pods, so a pod the test
+// adds would not fit. The test acts as the cluster admin here.
+func makeRoom(ctx context.Context, t *testing.T, c k8s.Interface, ns string, p *corev1.Pod) {
+	t.Helper()
+	q, err := c.CoreV1().ResourceQuotas(ns).Get(ctx, quotaName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return
+	}
+	if err != nil {
+		t.Fatalf("read quota: %v", err)
+	}
+	add := func(name corev1.ResourceName, v resource.Quantity) {
+		if cur, ok := q.Spec.Hard[name]; ok {
+			cur.Add(v)
+			q.Spec.Hard[name] = cur
+		}
+	}
+	add(corev1.ResourcePods, resource.MustParse("1"))
+	for _, ctr := range append(append([]corev1.Container{}, p.Spec.InitContainers...), p.Spec.Containers...) {
+		for n, v := range ctr.Resources.Limits {
+			add(corev1.ResourceName("limits."+string(n)), v)
+		}
+		for n, v := range ctr.Resources.Requests {
+			add(corev1.ResourceName("requests."+string(n)), v)
+		}
+	}
+	if _, err := c.CoreV1().ResourceQuotas(ns).Update(ctx, q, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("grow quota: %v", err)
+	}
+	// Admission checks status.hard, which the quota controller copies from
+	// the spec a moment later.
+	eventually(ctx, t, "quota grown in "+ns, func() (bool, error) {
+		got, err := c.CoreV1().ResourceQuotas(ns).Get(ctx, quotaName, metav1.GetOptions{})
+		if err != nil {
+			return false, err
+		}
+		for n, v := range q.Spec.Hard {
+			if h, ok := got.Status.Hard[n]; !ok || h.Cmp(v) != 0 {
+				return false, nil
+			}
+		}
+		return true, nil
 	})
 }

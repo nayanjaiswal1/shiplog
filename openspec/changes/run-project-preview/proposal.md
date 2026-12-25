@@ -29,7 +29,7 @@ What it looks like (example, not real output):
 
 ```
 $ shiplog-runner up ../mindforge --name demo
-config     ok, 2 services, postgres 16, redis 7, minio
+config     ok, 2 services, postgres 17, redis 7, minio
 namespace  created, limits and network rules confirmed
 prepare    done
 data       database, bucket, redis created
@@ -48,7 +48,7 @@ New code only. No database migration. The API, web app and existing deployment d
 
 ## Needs
 
-- A k3s or other Kubernetes cluster that enforces network policies. The first one is the ideapad ([details](design.md#where-milestone-1-runs)).
+- A k3s or other Kubernetes cluster that enforces network policies. The first one is a test k3s machine ([details](design.md#where-milestone-1-runs)).
 - An admin of that cluster to install the runner and its limited role once
 - A read-only token for the private `kit` packages
 - Room for one or two MindForge previews, about 4 to 8 GB of memory

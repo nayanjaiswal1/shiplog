@@ -12,19 +12,21 @@ import (
 	"github.com/nayanjaiswal1/shiplog/backend/internal/manifest"
 )
 
-// TestGoldenMindForge checks compare against the CHANGELOG.md release-please
-// wrote for nayanjaiswal1/lms from the same PRs. Offline: testdata/lms.json
-// is a snapshot made by cmd/golden-fixture.
+// TestGoldenChangelog checks compare against the CHANGELOG.md release-please
+// would write for the made-up repo acme/notes from the same PRs. The fixture
+// (testdata/sample.json, testdata/sample-CHANGELOG.md) is hand-written.
 //
-// Known, explained differences (logged, not failures):
-//   - compare also lists PRs the changelog omits by design (chore, docs, ci,
-//     refactor, test and the release PRs themselves) and non-conventional
-//     titles release-please skips (#373, #374);
-//   - #387 and #391 (feat) are in the v0.3.0..v0.4.0 tag range but missing
-//     from the 0.4.0 changelog: they merged after release-please had drafted
-//     its release PR (#389), so the changelog, not the range, is stale.
-func TestGoldenMindForge(t *testing.T) {
-	raw, err := os.ReadFile("testdata/lms.json")
+// Every changelog entry must be in compare with the same type. compare also
+// lists PRs the changelog leaves out; each of those must be one of the known,
+// explained differences below (logged, not failures):
+//   - PRs release-please omits by design: chore, docs, ci, refactor, test,
+//     build, style and non-conventional titles (#15, #16, #35); the release
+//     PRs themselves (#22, #36) are skipped by compare too;
+//   - #37 (feat) is in the v0.2.0..v0.3.0 tag range but missing from the 0.3.0
+//     changelog: it merged after release-please had drafted its release PR
+//     (#36), so the changelog, not the range, is stale.
+func TestGoldenChangelog(t *testing.T) {
+	raw, err := os.ReadFile("testdata/sample.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,17 +39,30 @@ func TestGoldenMindForge(t *testing.T) {
 		t.Fatal(err)
 	}
 	rules := NewRules(manifest.Settings{})
+	byNum := map[int]*PR{}
 	for _, pr := range fx.PRs {
 		rules.Classify(pr)
 		rules.LinkFeature(pr)
+		byNum[pr.Number] = pr
 	}
 	LinkReleases(fx.PRs, fx.Tags)
-
-	entries := parseChangelog(t, "testdata/lms-CHANGELOG.md")
-	if len(entries) != 75 { // 3 in 0.4.0, 72 in 0.3.0
-		t.Fatalf("changelog parse found only %d entries", len(entries))
+	// #17 was rebase-merged: its merge SHA is not on the tag, the "(#17)" in the commit message is.
+	if r := byNum[17].Release; r.Target != "v0.2.0" || r.Rule != RuleCommitMessage {
+		t.Errorf("#17 release = %+v, want v0.2.0 by commit message", r)
 	}
-	for _, rng := range [][2]string{{"v0.2.0", "v0.3.0"}, {"v0.3.0", "v0.4.0"}} {
+	if r := byNum[38].Release; r.Target != "" {
+		t.Errorf("#38 merged after the last tag but linked to %q", r.Target)
+	}
+
+	entries := parseChangelog(t, "testdata/sample-CHANGELOG.md")
+	if len(entries) != 18 { // 7 in 0.3.0, 11 in 0.2.0
+		t.Fatalf("changelog parse found %d entries, want 18", len(entries))
+	}
+	omitted := map[string][]int{
+		"v0.2.0": {5, 6, 7, 10, 11, 15, 16, 19, 20},
+		"v0.3.0": {25, 28, 29, 32, 33, 35, 37},
+	}
+	for _, rng := range [][2]string{{"v0.1.0", "v0.2.0"}, {"v0.2.0", "v0.3.0"}} {
 		var inRange []*PR
 		for _, pr := range fx.PRs {
 			if pr.Release.Target == rng[1] {
@@ -73,9 +88,20 @@ func TestGoldenMindForge(t *testing.T) {
 				t.Errorf("%s: #%d %q: compare type %q, changelog %q", rng[1], e.pr, ref.Title, ref.Type, e.typ)
 			}
 		}
+		known := map[int]bool{}
+		for _, n := range omitted[rng[1]] {
+			known[n] = true
+			if _, ok := got[n]; !ok {
+				t.Errorf("%s: #%d (left out of the changelog) missing from compare", rng[1], n)
+			}
+		}
 		for n, ref := range got {
-			if !listed[n] {
+			switch {
+			case listed[n]:
+			case known[n]:
 				t.Logf("%s: #%d %s %q not in changelog", rng[1], n, ref.Type, ref.Title)
+			default:
+				t.Errorf("%s: #%d %s %q in compare but neither in the changelog nor a known difference", rng[1], n, ref.Type, ref.Title)
 			}
 		}
 	}

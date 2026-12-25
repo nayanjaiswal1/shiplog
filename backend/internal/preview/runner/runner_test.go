@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -86,15 +87,23 @@ func repo(t *testing.T, yml string) []byte {
 	)
 }
 
-// fakeAPI records reports and serves one task's code.
+// fakeAPI records reports and serves code (the same for every task).
 type fakeAPI struct {
 	mu      sync.Mutex
-	reports []runnerapi.StateReport
+	reports []runnerapi.StateReport // of taskID
+	byTask  map[string][]runnerapi.StateReport
+	secrets map[string]string // project secrets
 	code    []byte
 	polls   []runnerapi.PollRequest
 	tasks   []runnerapi.Task
 	codeErr bool          // the code endpoint answers 500
 	gate    chan struct{} // when set, a code download waits for it
+	agent                 // milestone 2 endpoints
+	m3                    // milestone 3 endpoints
+	m5                    // milestone 5 endpoints
+	m6                    // milestone 6 endpoints
+
+	secretCalls, codeGets int
 }
 
 func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -114,19 +123,53 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.mu.Unlock()
 		time.Sleep(10 * time.Millisecond) // a held poll
 		_ = json.NewEncoder(w).Encode(runnerapi.PollResponse{Instance: inst, Tasks: f.tasks})
-	case strings.Replace(runnerapi.PathState, "{id}", taskID, 1):
+	case strings.Replace(runnerapi.PathState, "{id}", r.PathValue("id"), 1):
 		var rep runnerapi.StateReport
 		if err := json.NewDecoder(r.Body).Decode(&rep); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		f.mu.Lock()
-		f.reports = append(f.reports, rep)
+		if r.PathValue("id") == taskID {
+			f.reports = append(f.reports, rep)
+		}
+		if f.byTask == nil {
+			f.byTask = map[string][]runnerapi.StateReport{}
+		}
+		f.byTask[r.PathValue("id")] = append(f.byTask[r.PathValue("id")], rep)
+		lost := rep.Namespace != "" && f.lostNamespace > 0
+		if lost {
+			f.lostNamespace--
+		}
 		f.mu.Unlock()
+		if lost {
+			http.Error(w, "answer lost", http.StatusInternalServerError)
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
-	case strings.Replace(runnerapi.PathCode, "{id}", taskID, 1):
+	case strings.Replace(runnerapi.PathSecrets, "{id}", r.PathValue("id"), 1):
+		var req runnerapi.SecretsRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		res := runnerapi.SecretsResponse{Values: map[string]string{}, Missing: []string{}}
+		f.mu.Lock()
+		f.secretCalls++
+		for _, n := range req.Names {
+			if v, ok := f.secrets[n]; ok {
+				res.Values[n] = v
+			} else {
+				res.Missing = append(res.Missing, n)
+			}
+		}
+		f.mu.Unlock()
+		_ = json.NewEncoder(w).Encode(res)
+	case strings.Replace(runnerapi.PathCode, "{id}", r.PathValue("id"), 1):
 		f.mu.Lock()
 		gate, codeErr := f.gate, f.codeErr
+		f.codeGets++
+		code := f.code
 		f.mu.Unlock()
 		if gate != nil {
 			select {
@@ -140,47 +183,102 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/gzip")
-		_, _ = w.Write(f.code)
+		_, _ = w.Write(code)
+	case strings.Replace(runnerapi.PathResources, "{id}", r.PathValue("id"), 1),
+		strings.Replace(runnerapi.PathGrow, "{id}", r.PathValue("id"), 1):
+		f.serveM3(w, r)
+	case strings.Replace(runnerapi.PathAgentKey, "{id}", r.PathValue("id"), 1),
+		strings.Replace(strings.Replace(runnerapi.PathMessage, "{id}", r.PathValue("id"), 1), "{message}", r.PathValue("message"), 1),
+		strings.Replace(runnerapi.PathUsage, "{id}", r.PathValue("id"), 1):
+		f.serveAgent(w, r)
+	case strings.Replace(runnerapi.PathWork, "{id}", r.PathValue("id"), 1),
+		pushPath(runnerapi.PathPush, r.PathValue("id"), pushIDOf(r)),
+		pushPath(runnerapi.PathPushToken, r.PathValue("id"), pushIDOf(r)):
+		f.serveM5(w, r)
+	case runnerapi.PathCloneToken:
+		f.serveM6(w, r)
 	default:
 		http.NotFound(w, r)
 	}
 }
 
-func (f *fakeAPI) states() []string {
+// changes are the reports of taskID that change its state or detail (with
+// an event); reports carrying only choices or disk use are left out.
+func (f *fakeAPI) changes() []runnerapi.StateReport {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	out := []string{}
+	out := []runnerapi.StateReport{}
 	for _, r := range f.reports {
+		if len(r.Events) > 0 {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func (f *fakeAPI) states() []string {
+	out := []string{}
+	for _, r := range f.changes() {
 		out = append(out, r.State)
 	}
 	return out
 }
 
 func (f *fakeAPI) last() runnerapi.StateReport {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.reports[len(f.reports)-1]
+	c := f.changes()
+	return c[len(c)-1]
 }
 
-// fakeRuntime is an in-memory runtime.Runtime.
+// fakeRuntime is an in-memory runtime.Runtime. Every Job in a namespace's
+// last Spec exists, with the status set in jobs (zero: running).
 type fakeRuntime struct {
-	mu       sync.Mutex
-	ensured  []runtime.Spec
-	ready    bool
-	problems []string
-	exists   map[string]bool
-	deletes  []string
-	goneAt   int // Delete reports gone from this call on (1-based)
-	found    []runtime.Found
-	statuses int
-	isoErrs  []error // CheckIsolation answers these in turn, then nil
+	mu        sync.Mutex
+	ensured   []runtime.Spec
+	last      map[string]runtime.Spec // by namespace
+	jobs      map[string]runtime.JobStatus
+	ready     bool
+	notReady  map[string]bool // services never ready, whatever ready says
+	problems  []string
+	exists    map[string]bool
+	deletes   []string
+	goneAt    int // Delete reports gone from this call on (1-based)
+	found     []runtime.Found
+	statuses  int
+	isoErrs   []error           // CheckIsolation answers these in turn, then nil
+	ensureErr error             // Ensure fails with it while set
+	addrs     map[string]string // Address of these services, by name (real listeners)
+	exec      func(ctx context.Context, ns, svc string, e runtime.Exec) (int, error)
+	onEnsure  func(runtime.Spec) // called in Ensure, before it applies
 }
 
 func (f *fakeRuntime) Ensure(_ context.Context, s runtime.Spec) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.ensureErr != nil {
+		return f.ensureErr
+	}
+	if (s.TaskID == "") == (s.Pool == "") {
+		return errors.New("fake runtime: exactly one of TaskID and Pool")
+	}
+	if f.onEnsure != nil {
+		f.onEnsure(s)
+	}
 	f.ensured = append(f.ensured, s)
 	f.exists[s.Namespace] = true
+	if f.last == nil {
+		f.last = map[string]runtime.Spec{}
+	}
+	f.last[s.Namespace] = s
+	// Like the real runtime: a pool namespace carries its project until a
+	// task takes it, then the task's label.
+	for i, x := range f.found {
+		if x.Namespace == s.Namespace && x.Pool != "" && s.TaskID != "" {
+			f.found[i] = runtime.Found{Namespace: s.Namespace, TaskID: s.TaskID}
+		}
+	}
+	if s.Pool != "" && !slices.ContainsFunc(f.found, func(x runtime.Found) bool { return x.Namespace == s.Namespace }) {
+		f.found = append(f.found, runtime.Found{Namespace: s.Namespace, Pool: s.Pool})
+	}
 	return nil
 }
 
@@ -188,7 +286,15 @@ func (f *fakeRuntime) Status(_ context.Context, ns string) (runtime.Status, erro
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.statuses++
-	st := runtime.Status{Exists: f.exists[ns], Ready: map[string]bool{"web": f.ready}, Problems: f.problems}
+	st := runtime.Status{Exists: f.exists[ns], Ready: map[string]bool{"web": f.ready}, Problems: f.problems, Jobs: map[string]runtime.JobStatus{}}
+	for _, s := range f.last[ns].Services {
+		// Asleep scales every service but NoCode ones to zero.
+		st.Ready[s.Name] = f.ready && !f.notReady[s.Name] && (!f.last[ns].Asleep || s.NoCode)
+	}
+
+	for _, j := range f.last[ns].Jobs {
+		st.Jobs[j.Name] = f.jobs[j.Name]
+	}
 	return st, nil
 }
 
@@ -196,7 +302,13 @@ func (f *fakeRuntime) Delete(_ context.Context, ns string) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.deletes = append(f.deletes, ns)
+	for i, x := range f.found {
+		if x.Namespace == ns {
+			f.found[i].Deleting = true
+		}
+	}
 	return len(f.deletes) >= f.goneAt, nil
+
 }
 
 func (f *fakeRuntime) List(context.Context, string) ([]runtime.Found, error) {
@@ -206,7 +318,23 @@ func (f *fakeRuntime) List(context.Context, string) ([]runtime.Found, error) {
 }
 
 func (f *fakeRuntime) Address(ns, svc string, port int) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if a, ok := f.addrs[svc]; ok {
+		return a
+	}
 	return svc + "." + ns + ".svc:" + strconv.Itoa(port)
+}
+
+// Exec runs the scripted exec of the agent tests (milestone 2).
+func (f *fakeRuntime) Exec(ctx context.Context, ns, svc string, e runtime.Exec) (int, error) {
+	f.mu.Lock()
+	run := f.exec
+	f.mu.Unlock()
+	if run == nil {
+		return -1, errors.New("fake runtime: no exec")
+	}
+	return run(ctx, ns, svc, e)
 }
 
 func (f *fakeRuntime) CheckIsolation(context.Context) error {
@@ -223,9 +351,16 @@ func (f *fakeRuntime) CheckIsolation(context.Context) error {
 func setup(t *testing.T, code []byte) (*Runner, *fakeAPI, *fakeRuntime) {
 	t.Helper()
 	api := &fakeAPI{code: code}
-	srv := httptest.NewServer(api)
+	mux := http.NewServeMux()
+	mux.Handle("/api/runner/poll", api)
+	mux.Handle("/api/runner/tasks/{id}/{what}", api)
+	mux.Handle("/api/runner/tasks/{id}/messages/{message}", api)
+	mux.Handle("/api/runner/tasks/{id}/pushes/{push}", api)
+	mux.Handle("/api/runner/tasks/{id}/pushes/{push}/token", api)
+	mux.Handle(runnerapi.PathCloneToken, api)
+	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
-	rt := &fakeRuntime{exists: map[string]bool{}, goneAt: 1}
+	rt := &fakeRuntime{exists: map[string]bool{}, goneAt: 1, jobs: map[string]runtime.JobStatus{}}
 	r, err := New(Options{
 		API:           NewClient(srv.URL, "slr_test"),
 		NewRuntime:    func(string) (runtime.Runtime, error) { return rt, nil },
@@ -236,7 +371,8 @@ func setup(t *testing.T, code []byte) (*Runner, *fakeAPI, *fakeRuntime) {
 		TaskMemoryMiB: 4096,
 		TaskCPUMilli:  4000,
 		DataDir:       t.TempDir(),
-		CodeCacheMiB:  2 * MaxCode >> 20,
+		CodeCacheMiB:  (2*MaxCode + MaxPrepared) >> 20,
+		DefaultImage:  "toolchain:test",
 		CodeBase:      "http://shiplog-runner.shiplog-runner.svc:8081",
 	})
 	if err != nil {
@@ -244,6 +380,9 @@ func setup(t *testing.T, code []byte) (*Runner, *fakeAPI, *fakeRuntime) {
 	}
 	r.startRecheck, r.deleteRecheck, r.retryAfter, r.isolationRetry = 20*time.Millisecond, 20*time.Millisecond, 20*time.Millisecond, 20*time.Millisecond
 	r.rt, r.instance, r.checked = rt, inst, true
+	// Runs after the test's context ends (cleanups run last first), before
+	// the data volume is removed: no pass writes into a removed directory.
+	t.Cleanup(r.wg.Wait)
 	return r, api, rt
 }
 
@@ -255,6 +394,11 @@ func pollTask(state, desired string, gen int64, approved ...string) runnerapi.Ta
 		ID: taskID, Number: 1, Generation: gen, Desired: desired, State: state,
 		Repo: "owner/repo", Commit: commit, PreviewHost: host,
 		PreviewKey: base64.StdEncoding.EncodeToString(key), ApprovedConfigs: approved,
+		Kind: runnerapi.KindTask,
+		Settings: runnerapi.Settings{
+			Type: runnerapi.TypeFull, Env: map[string]string{}, MemoryMiB: 4096, DiskMiB: 10240,
+			Data: runnerapi.DataSettings{Postgres: runnerapi.DataAuto, Redis: runnerapi.DataAuto, MinIO: runnerapi.DataAuto},
+		},
 	}
 }
 
@@ -445,8 +589,8 @@ func TestMissingTaskNeverTouched(t *testing.T) {
 		{Namespace: "sl-" + inst + "-probe", TaskID: runtime.ProbeTask, Deleting: true},
 		{Namespace: runtime.Namespace(inst, "22222222-2222-3333-4444-555555555555"), TaskID: "22222222-2222-3333-4444-555555555555", Deleting: true}}
 	r.repair(ctx)
-	if len(rt.deletes) != 0 || len(r.unknown) != 2 {
-		t.Fatalf("deletes %v unknown %v", rt.deletes, r.unknown)
+	if len(rt.deletes) != 0 || len(r.leftovers) != 2 || r.leftovers[0].Kind != runnerapi.ResourceNamespace {
+		t.Fatalf("deletes %v leftovers %v", rt.deletes, r.leftovers)
 	}
 	res := httptest.NewRecorder()
 	r.HealthHandler().ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/readyz", nil))
@@ -636,7 +780,9 @@ func TestDeleteDuringDownload(t *testing.T) {
 	ctx := testCtx(t)
 	r.handle(ctx, runnerapi.PollResponse{Instance: inst, Tasks: []runnerapi.Task{pollTask(runnerapi.StateQueued, runnerapi.DesiredRunning, 1, hash(goodYAML))}})
 	eventually(t, "preparing", func() bool { s := api.states(); return len(s) == 1 })
-	feed(t, r, ctx, pollTask(runnerapi.StatePreparing, runnerapi.DesiredDeleted, 2, hash(goodYAML)))
+	// Not feed: its wait for idle would race the download's cancel, which
+	// may not be armed yet; the gate opening ends the download either way.
+	r.handle(ctx, runnerapi.PollResponse{Instance: inst, Tasks: []runnerapi.Task{pollTask(runnerapi.StatePreparing, runnerapi.DesiredDeleted, 2, hash(goodYAML))}})
 	close(api.gate)
 	idle(t, r)
 	if got := api.states(); !equal(got, []string{"preparing", "deleting", "closed"}) {
@@ -676,18 +822,18 @@ func TestCacheBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 2 {
-		if err := c.reserve(); err != nil {
+		if err := c.reserve(MaxCode); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := c.reserve(); !errors.Is(err, errCacheFull) {
+	if err := c.reserve(MaxCode); !errors.Is(err, errCacheFull) {
 		t.Fatalf("third download allowed: %v", err)
 	}
-	c.release()
+	c.release(MaxCode)
 	if err := os.WriteFile(c.path(taskID), []byte("archive"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.reserve(); !errors.Is(err, errCacheFull) {
+	if err := c.reserve(MaxCode); !errors.Is(err, errCacheFull) {
 		t.Fatalf("download allowed past a stored archive: %v", err)
 	}
 }

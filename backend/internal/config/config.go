@@ -5,10 +5,13 @@ import (
 	"net"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/nayanjaiswal1/kit/envconf"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/plan"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/setup"
 )
 
 // Config is the server configuration.
@@ -59,6 +62,21 @@ type Config struct {
 	ReconcileEvery time.Duration
 	// BrowserURL is the headless Chrome DevTools address for AI test runs; empty turns them off.
 	BrowserURL string
+	// Tasks (milestone 3): the default and ceiling of a task's memory and
+	// disk, and how many tasks a person may have queued when no task limit
+	// says otherwise.
+	TaskInstance  plan.Instance
+	TaskMaxQueued int
+	// InstallAdmins (milestone 4) are the numeric GitHub account ids that
+	// may create, edit and delete install runners. Ids, not logins: a login
+	// can be renamed and then registered by someone else.
+	InstallAdmins []int64
+	// PRCheckInterval (milestone 5) is how often open PRs are listed for PR
+	// previews, for installs without webhooks; 0 turns the check off.
+	PRCheckInterval time.Duration
+	// SetupToken (milestone 7) opens the first-run setup page while GitHub
+	// is not configured: the page creates the GitHub App with it.
+	SetupToken string
 }
 
 // Load reads and validates the environment, reporting every problem at once.
@@ -100,7 +118,19 @@ func Load() (*Config, error) {
 		ReconcileEvery:         r.Duration("SHIPLOG_RECONCILE_EVERY", 6*time.Hour),
 		ChromePath:             r.String("SHIPLOG_CHROME_PATH", ""),
 		ChromeNoSandbox:        r.Bool("SHIPLOG_CHROME_NO_SANDBOX"),
+		TaskInstance: plan.Instance{
+			MemoryMiB:    r.Int("SHIPLOG_TASK_DEFAULT_MEMORY_MIB", 4096),
+			MaxMemoryMiB: r.Int("SHIPLOG_TASK_MAX_MEMORY_MIB", 8192),
+			DiskMiB:      r.Int("SHIPLOG_TASK_DEFAULT_DISK_MIB", 10240),
+			MaxDiskMiB:   r.Int("SHIPLOG_TASK_MAX_DISK_MIB", 20480),
+			IdleMinutes:  r.Int("SHIPLOG_TASK_IDLE_MINUTES", 30),
+		},
+		TaskMaxQueued:   r.Int("SHIPLOG_TASK_MAX_QUEUED", 20),
+		InstallAdmins:   installAdmins(&r, r.String("SHIPLOG_INSTALL_ADMINS", "")),
+		PRCheckInterval: prCheckInterval(&r, r.String("SHIPLOG_PR_CHECK_INTERVAL", "1m")),
+		SetupToken:      r.String("SHIPLOG_SETUP_TOKEN", ""),
 	}
+	c.validateTasks(&r)
 	switch c.AgentProvider {
 	case "anthropic":
 		if c.AgentAPIKey == "" {
@@ -153,10 +183,29 @@ func Load() (*Config, error) {
 			r.Fail("SHIPLOG_TRUSTED_PROXIES: %q is not a CIDR (e.g. 10.0.0.0/8)", cidr)
 		}
 	}
-	if c.GitHubClientID == "" && !c.Dev {
-		r.Fail("SHIPLOG_GITHUB_CLIENT_ID/SECRET are required unless SHIPLOG_DEV=1 (local dev login via gh)")
+	if c.SetupToken != "" && len(c.SetupToken) < setup.MinTokenLen {
+		r.Fail("SHIPLOG_SETUP_TOKEN must be at least %d characters", setup.MinTokenLen)
+	}
+	// With a setup token the GitHub App can come from the setup page
+	// (install_github_app) instead of the environment.
+	if c.GitHubClientID == "" && !c.Dev && c.SetupToken == "" {
+		r.Fail("SHIPLOG_GITHUB_CLIENT_ID/SECRET are required unless SHIPLOG_SETUP_TOKEN is set (first-run setup page) or SHIPLOG_DEV=1 (local dev login via gh)")
 	}
 	return c, r.Err()
+}
+
+// prCheckInterval reads SHIPLOG_PR_CHECK_INTERVAL: "0" turns the check off,
+// anything else is a duration of at least 30 seconds.
+func prCheckInterval(r *envconf.Reader, v string) time.Duration {
+	if v = strings.TrimSpace(v); v == "0" {
+		return 0
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d < 30*time.Second {
+		r.Fail("SHIPLOG_PR_CHECK_INTERVAL must be 0 (off) or a duration of at least 30s, such as 1m")
+		return 0
+	}
+	return d
 }
 
 // validatePublicURL checks the one origin every external URL derives from:
@@ -177,9 +226,42 @@ func (c *Config) validatePublicURL(r *envconf.Reader) {
 		r.Fail("SHIPLOG_PUBLIC_URL must be an origin like https://shiplog.example.com (no path)")
 		return
 	}
-	if u.Scheme != "https" && !IsLoopbackAddr(u.Hostname()) {
+	if u.Scheme != "https" && !IsLoopbackHost(u.Hostname()) {
 		r.Fail("SHIPLOG_PUBLIC_URL must be https unless it is a loopback URL")
 	}
+}
+
+// taskMemoryCeiling is the largest memory a task may hold (the tasks table's
+// memory_mib check).
+const taskMemoryCeiling = 16777216
+
+// validateTasks checks the task defaults and ceilings; a bad value stops the
+// API at start.
+func (c *Config) validateTasks(r *envconf.Reader) {
+	if err := c.TaskInstance.Check(); err != nil {
+		r.Fail("SHIPLOG_TASK_DEFAULT_MEMORY_MIB, _MAX_MEMORY_MIB, _DEFAULT_DISK_MIB, _MAX_DISK_MIB, _IDLE_MINUTES: %v", err)
+	}
+	if c.TaskInstance.MaxMemoryMiB > taskMemoryCeiling {
+		r.Fail("SHIPLOG_TASK_MAX_MEMORY_MIB must be at most %d", taskMemoryCeiling)
+	}
+	if c.TaskMaxQueued < 0 || c.TaskMaxQueued > 1000 {
+		r.Fail("SHIPLOG_TASK_MAX_QUEUED must be between 0 and 1000")
+	}
+}
+
+// installAdmins reads SHIPLOG_INSTALL_ADMINS: a comma list of numeric
+// GitHub account ids (users.github_id); anything else stops the API.
+func installAdmins(r *envconf.Reader, raw string) []int64 {
+	out := []int64{}
+	for _, v := range splitList(raw) {
+		id, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || id <= 0 {
+			r.Fail("SHIPLOG_INSTALL_ADMINS: %q is not a numeric GitHub account id", v)
+			continue
+		}
+		out = append(out, id)
+	}
+	return out
 }
 
 var appSlugRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,99}$`)
@@ -216,6 +298,14 @@ func (c *Config) OAuthEnabled() bool { return c.GitHubClientID != "" }
 // so it can never be reached from another machine.
 func (c *Config) DevLoginEnabled() bool {
 	return !c.OAuthEnabled() && c.Dev && IsLoopbackAddr(c.Addr)
+}
+
+// IsLoopbackHost reports whether a URL host name is loopback: a loopback IP,
+// localhost, or any *.localhost name (RFC 6761; browsers resolve it to
+// 127.0.0.1, which is how local previews are served). Listen addresses keep
+// the strict IsLoopbackAddr, since the OS resolver decides where they bind.
+func IsLoopbackHost(host string) bool {
+	return IsLoopbackAddr(host) || strings.HasSuffix(strings.ToLower(strings.TrimSuffix(host, ".")), ".localhost")
 }
 
 // IsLoopbackAddr reports whether a host:port (or bare host) is loopback.

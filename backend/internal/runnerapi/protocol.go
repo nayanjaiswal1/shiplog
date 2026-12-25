@@ -31,6 +31,8 @@ const (
 	PathPoll  = "/api/runner/poll"             // POST PollRequest → PollResponse
 	PathState = "/api/runner/tasks/{id}/state" // POST StateReport → 204
 	PathCode  = "/api/runner/tasks/{id}/code"  // GET → application/gzip tar of the task's commit
+	// PathSecrets: POST SecretsRequest → SecretsResponse (milestone 1b).
+	PathSecrets = "/api/runner/tasks/{id}/secrets"
 )
 
 // Desired states, set by users through the API.
@@ -54,7 +56,7 @@ const (
 // ValidRunnerState reports whether a runner may report s.
 func ValidRunnerState(s string) bool {
 	switch s {
-	case StatePreparing, StateNeedsApproval, StateStarting, StateReady, StateFailed, StateDeleting, StateClosed:
+	case StatePreparing, StateNeedsApproval, StateStarting, StateReady, StateAsleep, StateFailed, StateDeleting, StateClosed:
 		return true
 	}
 	return false
@@ -76,6 +78,20 @@ type PollRequest struct {
 	// once when any of the runner's tasks has a larger one, else waits up to
 	// PollWait. 0 answers at once.
 	Since int64 `json:"since"`
+	// Milestone 3. MaxMemoryMiB is the memory all its tasks may use
+	// together and TaskMemoryMiB the most one task may use; 0 = no limit.
+	MaxMemoryMiB  int     `json:"max_memory_mib"`
+	TaskMemoryMiB int     `json:"task_memory_mib"`
+	Servers       Servers `json:"servers"`
+	// Leftovers is the last repair pass's list, at most MaxLeftovers; it
+	// replaces the stored one. Never nil.
+	Leftovers []Leftover `json:"leftovers"`
+	// Milestone 6. Cache is what the runner keeps to start tasks fast;
+	// it replaces the stored one (ValidCacheReport, 400 otherwise).
+	Cache CacheReport `json:"cache"`
+	// Milestone 7. Checks is the runner's first-run checks (ValidChecks,
+	// 400 otherwise); it replaces the stored ones.
+	Checks Checks `json:"checks"`
 }
 
 // PollResponse lists every task assigned to the runner that is not closed,
@@ -84,6 +100,9 @@ type PollRequest struct {
 type PollResponse struct {
 	Instance string `json:"instance"`
 	Tasks    []Task `json:"tasks"`
+	// Pool lists the projects to keep waiting workspaces for (milestone
+	// 6), at most MaxPoolTargets; never nil.
+	Pool []PoolTarget `json:"pool"`
 }
 
 // Task is what the runner needs to make the cluster match the API.
@@ -94,7 +113,17 @@ type Task struct {
 	Desired    string `json:"desired"`
 	State      string `json:"state"`
 	Repo       string `json:"repo"`   // owner/name, lower case
+	Ref        string `json:"ref"`    // branch or tag the task was started from
 	Commit     string `json:"commit"` // 40 hex
+	// Project is the project's id; "" once the project was deleted (the
+	// task can then only be deleted). It keys the project image and the
+	// database template, so tasks of one project on its base branch share
+	// them.
+	Project string `json:"project"`
+	// BaseBranch is the default branch of the task's repo ("" when not
+	// known). Only tasks on it share prepared archives and database
+	// templates, and only they get prepare.secrets.
+	BaseBranch string `json:"base_branch"`
 	// PreviewHost is the first DNS label of the preview link.
 	PreviewHost string `json:"preview_host"`
 	// PreviewKey (base64, 32 bytes) signs preview tickets and derives the
@@ -103,6 +132,24 @@ type Task struct {
 	// ApprovedConfigs are the sha256 hashes of preview.yml bodies approved
 	// for the task's project.
 	ApprovedConfigs []string `json:"approved_configs"`
+	// Agent is the task's coding agent (milestone 2); nil when the task is a
+	// preview without one.
+	Agent *AgentTask `json:"agent"`
+	// Milestone 3. Kind is KindTask or KindBackend; Settings are final.
+	Kind     string   `json:"kind"`
+	Settings Settings `json:"settings"`
+	// BackendID is, for a UI-only task, its project's shared backend: a
+	// KindBackend task in the same poll answer. "" otherwise.
+	BackendID string `json:"backend_id"`
+	// Milestone 5 (openspec/changes/m5/contracts.md). Push is the task's
+	// queued or running push request; nil when none. Fork is true for the
+	// preview of a fork PR (KindPR): the runner asks for no secrets and
+	// gives every ${secrets.*} the empty value.
+	Push *PushRequest `json:"push"`
+	Fork bool         `json:"fork"`
+	// Milestone 6. Namespace is the one the runner reported for the task
+	// (an adopted waiting workspace); "" = runtime.Namespace(instance, ID).
+	Namespace string `json:"namespace"`
 }
 
 // StateReport is sent by the runner whenever a task's state changes or it
@@ -114,6 +161,16 @@ type StateReport struct {
 	// preview.yml found at the commit, so an admin can read and approve it.
 	Config *Config `json:"config,omitempty"`
 	Events []Event `json:"events"`
+	// Milestone 3. Choices is the task's data plan once made (nil =
+	// unchanged, at most MaxChoices); DiskUsedMiB the last measured size of
+	// its code volume (nil = unchanged).
+	Choices     []Choice `json:"choices,omitempty"`
+	DiskUsedMiB *int     `json:"disk_used_mib,omitempty"`
+	// Milestone 6. Namespace, when set, is the namespace that now holds
+	// the task (a waiting workspace it took; ValidNamespace). The API
+	// stores it only while the task's stored one is "" or the same, and
+	// only before the task's first StateStarting (400 otherwise).
+	Namespace string `json:"namespace,omitempty"`
 }
 
 // Config is a preview.yml body and its sha256 (hex).
@@ -167,3 +224,30 @@ func CheckPreviewURL(tmpl string) error {
 	}
 	return nil
 }
+
+// SecretsRequest asks for the project secrets a task's approved preview.yml
+// names. The API answers 409 unless ConfigSHA256 is approved for the task's
+// project and the task is desired running and not closed, and 400 when a
+// name is not one the config names (prepare.secrets or ${secrets.NAME}).
+type SecretsRequest struct {
+	ConfigSHA256 string   `json:"config_sha256"`
+	Names        []string `json:"names"` // 1..MaxSecrets, each ValidSecretName
+}
+
+// SecretsResponse holds the values found; Missing lists requested names the
+// project has no value for, sorted. Values is never null.
+type SecretsResponse struct {
+	Values  map[string]string `json:"values"`
+	Missing []string          `json:"missing"`
+}
+
+// Bounds of project secrets, shared by the user API and the runner.
+const (
+	MaxSecrets     = 100      // per project
+	MaxSecretValue = 16 << 10 // bytes
+)
+
+var secretNameRe = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,99}$`)
+
+// ValidSecretName reports whether n is a valid project secret name.
+func ValidSecretName(n string) bool { return secretNameRe.MatchString(n) }

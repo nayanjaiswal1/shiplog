@@ -1,13 +1,18 @@
 // Package kubernetes runs tasks in Kubernetes: one namespace per task with
-// its quota, limit defaults, network rules and Pod Security level, then a
-// Deployment and a ClusterIP Service for each service. Every object is made
-// with server-side apply, so Ensure repeats safely.
+// its quota, limit defaults, network rules, Pod Security level and code
+// volume, then a Deployment and (unless its port is 0) a ClusterIP Service
+// for each service and a batch Job for each Job. Every object but Jobs,
+// their Secrets and the code volume (created once, only its labels change)
+// is made with server-side apply, so Ensure repeats safely. A waiting
+// workspace (Spec.Pool) is the same namespace labelled with its project
+// instead of a task, until a task takes it.
 package kubernetes
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/url"
 	"path"
@@ -25,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/validation"
 	k8s "k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 
 	"github.com/nayanjaiswal1/shiplog/backend/internal/preview/runtime"
 )
@@ -52,6 +58,20 @@ type Settings struct {
 	Defaults runtime.Limits
 	// HelperImage; default DefaultHelperImage.
 	HelperImage string
+	// RESTConfig is the client's config, used by Exec; nil makes Exec fail.
+	RESTConfig *rest.Config
+	// GatewayPort is the runner's model-gateway port that task pods may
+	// reach (milestone 2); 0 = no gateway rule.
+	GatewayPort int
+	// StorageClass of the task's code volume; "" = the cluster default.
+	StorageClass string
+	// ToolImage runs a Job's upload step; it has sh, tar, gzip and curl.
+	// The runner passes its default toolchain image (milestone 1b).
+	ToolImage string
+	// DataNamespace holds the shared Postgres and MinIO; task pods may reach
+	// its pods labelled app.kubernetes.io/part-of=shiplog-data on TCP 5432
+	// and 9000 only. "" = no such rule (milestone 1b).
+	DataNamespace string
 }
 
 // Runtime implements runtime.Runtime on a Kubernetes cluster.
@@ -81,11 +101,22 @@ func New(client k8s.Interface, s Settings) (*Runtime, error) {
 	if s.CodePort < 1 || s.CodePort > 65535 {
 		return nil, fmt.Errorf("kubernetes runtime: code port %d out of range", s.CodePort)
 	}
+	if s.GatewayPort < 0 || s.GatewayPort > 65535 || (s.GatewayPort != 0 && s.GatewayPort == s.CodePort) {
+		return nil, fmt.Errorf("kubernetes runtime: gateway port %d out of range or equal to the code port", s.GatewayPort)
+	}
 	if len(s.RunnerLabels) == 0 {
 		s.RunnerLabels = DefaultRunnerLabels
 	}
 	if s.HelperImage == "" {
 		s.HelperImage = DefaultHelperImage
+	}
+	if strings.ContainsAny(s.HelperImage+s.ToolImage, " \t\r\n") {
+		return nil, errors.New("kubernetes runtime: image names may not contain spaces")
+	}
+	if s.DataNamespace != "" {
+		if errs := validation.IsDNS1123Label(s.DataNamespace); len(errs) > 0 {
+			return nil, fmt.Errorf("kubernetes runtime: data namespace %q: %s", s.DataNamespace, strings.Join(errs, "; "))
+		}
 	}
 	s.Defaults = fill(s.Defaults, runtime.Limits{MemoryMiB: 4096, CPUMilli: 4000, Pods: 20, DiskMiB: 10240})
 	if s.Defaults.MemoryMiB < 0 || s.Defaults.CPUMilli < 0 || s.Defaults.Pods < 0 || s.Defaults.DiskMiB < 0 {
@@ -119,29 +150,46 @@ func (r *Runtime) validate(s runtime.Spec) (runtime.Limits, error) {
 	if s.Instance != r.set.Instance {
 		return runtime.Limits{}, fmt.Errorf("instance %q is not this runner's %q", s.Instance, r.set.Instance)
 	}
-	if s.TaskID == "" || len(validation.IsValidLabelValue(s.TaskID)) > 0 {
+	if (s.TaskID == "") == (s.Pool == "") {
+		return runtime.Limits{}, errors.New("exactly one of task id and pool must be set")
+	}
+	if s.TaskID != "" && len(validation.IsValidLabelValue(s.TaskID)) > 0 {
 		return runtime.Limits{}, fmt.Errorf("bad task id %q", s.TaskID)
 	}
-	if want := runtime.Namespace(s.Instance, s.TaskID); s.Namespace != want {
-		return runtime.Limits{}, fmt.Errorf("namespace %q, want %q", s.Namespace, want)
+	if s.Pool != "" && len(validation.IsValidLabelValue(s.Pool)) > 0 {
+		return runtime.Limits{}, fmt.Errorf("bad pool %q", s.Pool)
+	}
+	if !strings.HasPrefix(s.Namespace, "sl-"+s.Instance+"-") {
+		return runtime.Limits{}, fmt.Errorf("namespace %q must start with sl-%s-", s.Namespace, s.Instance)
+	}
+	switch pool := isPoolName(s.Instance, s.Namespace); {
+	case s.Pool != "" && !pool:
+		return runtime.Limits{}, fmt.Errorf("namespace %q is not a waiting workspace's name", s.Namespace)
+	case s.Pool != "" && len(s.Jobs) > 0:
+		return runtime.Limits{}, errors.New("a waiting workspace runs no Jobs")
+	case s.TaskID != "" && !pool && s.Namespace != runtime.Namespace(s.Instance, s.TaskID):
+		return runtime.Limits{}, fmt.Errorf("namespace %q, want %q or a waiting workspace's", s.Namespace, runtime.Namespace(s.Instance, s.TaskID))
 	}
 	if errs := validation.IsDNS1123Label(s.Namespace); len(errs) > 0 {
 		return runtime.Limits{}, fmt.Errorf("namespace %q: %s", s.Namespace, strings.Join(errs, "; "))
 	}
-	if u, err := url.Parse(s.CodeURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if !httpURL(s.CodeURL) {
 		return runtime.Limits{}, errors.New("code url must be an http(s) URL")
 	}
+	if s.PreparedURL != "" && !httpURL(s.PreparedURL) {
+		return runtime.Limits{}, errors.New("prepared url must be an http(s) URL")
+	}
+	if len(s.CodeVersion) > 100 || strings.ContainsAny(s.CodeVersion, " \t\r\n") {
+		return runtime.Limits{}, errors.New("code version must be at most 100 characters without spaces")
+	}
 	lim := fill(s.Limits, r.set.Defaults)
-	n := len(s.Services)
-	if n == 0 {
-		return lim, errors.New("no services")
+	if n := len(s.Services) + len(s.Jobs); n > lim.Pods {
+		return lim, fmt.Errorf("%d services and jobs, at most %d pods", n, lim.Pods)
 	}
-	if n > lim.Pods {
-		return lim, fmt.Errorf("%d services, at most %d pods", n, lim.Pods)
-	}
+	n := sharing(s)
 	sh := shareOf(lim, n)
-	if sh.CPUMilli < 10 || sh.DiskMiB < 64 {
-		return lim, fmt.Errorf("limits too small for %d services: %d millicores and %d MiB disk each", n, sh.CPUMilli, sh.DiskMiB)
+	if n > 0 && (sh.CPUMilli < 10 || sh.DiskMiB < 64) {
+		return lim, fmt.Errorf("limits too small for %d pods: %d millicores and %d MiB disk each", n, sh.CPUMilli, sh.DiskMiB)
 	}
 	seen := map[string]bool{}
 	mem := 0
@@ -158,28 +206,102 @@ func (r *Runtime) validate(s runtime.Spec) (runtime.Limits, error) {
 			return lim, fmt.Errorf("service %s: bad image %q", svc.Name, svc.Image)
 		case strings.TrimSpace(svc.Run) == "":
 			return lim, fmt.Errorf("service %s: empty run", svc.Name)
-		case svc.Port < 1 || svc.Port > 65535:
+		case svc.Port < 0 || svc.Port > 65535:
 			return lim, fmt.Errorf("service %s: port %d out of range", svc.Name, svc.Port)
+		case svc.Port == 0 && svc.ReadyPath != "":
+			return lim, fmt.Errorf("service %s: a ready path needs a port", svc.Name)
+		case svc.PersistentHome && svc.NoCode:
+			return lim, fmt.Errorf("service %s: a persistent home needs the code volume, but the service has no code", svc.Name)
+		case svc.NoCode && svc.Dir != "":
+			return lim, fmt.Errorf("service %s: dir is set but the service has no code", svc.Name)
 		case svc.Dir != "" && (path.IsAbs(svc.Dir) || path.Clean(svc.Dir) != svc.Dir || svc.Dir == ".." || strings.HasPrefix(svc.Dir, "../")):
 			return lim, fmt.Errorf("service %s: dir %q must be a clean relative path inside the repo", svc.Name, svc.Dir)
 		case svc.ReadyPath != "" && !strings.HasPrefix(svc.ReadyPath, "/"):
 			return lim, fmt.Errorf("service %s: ready path %q must start with /", svc.Name, svc.ReadyPath)
-		case svc.ReadySecs < 1:
+		case svc.Port != 0 && svc.ReadySecs < 1:
 			return lim, fmt.Errorf("service %s: ready timeout must be positive", svc.Name)
 		case svc.MemoryMiB < 16:
 			return lim, fmt.Errorf("service %s: memory %d MiB is below 16", svc.Name, svc.MemoryMiB)
 		}
-		for k := range svc.Env {
-			if errs := validation.IsEnvVarName(k); len(errs) > 0 {
-				return lim, fmt.Errorf("service %s: env %q: %s", svc.Name, k, strings.Join(errs, "; "))
-			}
+		if err := envNames(svc.Env); err != nil {
+			return lim, fmt.Errorf("service %s: %w", svc.Name, err)
 		}
 		mem += svc.MemoryMiB
 	}
+	seen = map[string]bool{}
+	noCode := 0
+	for _, j := range s.Jobs {
+		if err := r.validateJob(j, seen); err != nil {
+			return lim, err
+		}
+		if j.NoCode {
+			noCode += j.MemoryMiB
+		} else {
+			mem += j.MemoryMiB
+		}
+	}
+	if noCode > runtime.NoCodeMemoryMiB {
+		return lim, fmt.Errorf("jobs without code need %d MiB, at most %d MiB", noCode, runtime.NoCodeMemoryMiB)
+	}
 	if mem > lim.MemoryMiB {
-		return lim, fmt.Errorf("services need %d MiB, the task limit is %d MiB", mem, lim.MemoryMiB)
+		return lim, fmt.Errorf("services and jobs need %d MiB, the task limit is %d MiB", mem, lim.MemoryMiB)
 	}
 	return lim, nil
+}
+
+// maxJobName keeps Job names, and the pod names made from them, short.
+const maxJobName = 40
+
+func (r *Runtime) validateJob(j runtime.Job, seen map[string]bool) error {
+	if errs := validation.IsDNS1123Label(j.Name); len(errs) > 0 || len(j.Name) > maxJobName {
+		return fmt.Errorf("job %q: must be a DNS label of at most %d characters", j.Name, maxJobName)
+	}
+	if seen[j.Name] {
+		return fmt.Errorf("job %q twice", j.Name)
+	}
+	seen[j.Name] = true
+	switch {
+	case j.Image == "" || strings.ContainsAny(j.Image, " \t\r\n"):
+		return fmt.Errorf("job %s: bad image %q", j.Name, j.Image)
+	case strings.TrimSpace(j.Run) == "":
+		return fmt.Errorf("job %s: empty run", j.Name)
+	case j.MemoryMiB < 16:
+		return fmt.Errorf("job %s: memory %d MiB is below 16", j.Name, j.MemoryMiB)
+	case j.TimeoutSecs < 1:
+		return fmt.Errorf("job %s: timeout must be positive", j.Name)
+	case j.UploadURL != "" && !httpURL(j.UploadURL):
+		return fmt.Errorf("job %s: upload url must be an http(s) URL", j.Name)
+	case j.UploadURL != "" && r.set.ToolImage == "":
+		return fmt.Errorf("job %s: uploads need the runtime's tool image, which is not set", j.Name)
+	case j.UploadURL != "" && j.NoCode:
+		return fmt.Errorf("job %s: an upload needs the code", j.Name)
+	}
+	if err := envNames(j.Env); err != nil {
+		return fmt.Errorf("job %s: %w", j.Name, err)
+	}
+	if err := envNames(j.SecretEnv); err != nil {
+		return fmt.Errorf("job %s: secret %w", j.Name, err)
+	}
+	for k := range j.SecretEnv {
+		if _, ok := j.Env[k]; ok || k == "HOME" {
+			return fmt.Errorf("job %s: %s is both a secret and a plain variable", j.Name, k)
+		}
+	}
+	return nil
+}
+
+func envNames(vars map[string]string) error {
+	for k := range vars {
+		if errs := validation.IsEnvVarName(k); len(errs) > 0 {
+			return fmt.Errorf("env %q: %s", k, strings.Join(errs, "; "))
+		}
+	}
+	return nil
+}
+
+func httpURL(s string) bool {
+	u, err := url.Parse(s)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
 }
 
 // serviceAddress finds a Service's ClusterIP and the port named portName
@@ -217,7 +339,77 @@ func (r *Runtime) apiAddress(ctx context.Context) (hostPort, error) {
 	return a, nil
 }
 
-// Ensure makes the task's namespace match s.
+// isPoolName reports a waiting workspace's namespace name, as made by
+// runtime.PoolNamespace: "sl-<instance>-w" and 31 characters of [a-z2-7].
+// A task's own name never matches: a task id has no "w".
+func isPoolName(instance, ns string) bool {
+	rest, ok := strings.CutPrefix(ns, "sl-"+instance+"-w")
+	if !ok || len(rest) != 31 {
+		return false
+	}
+	return strings.Trim(rest, "abcdefghijklmnopqrstuvwxyz234567") == ""
+}
+
+// checkOwner checks, for a waiting workspace's name, who holds the
+// namespace now. A pool Spec may create it or re-apply it while it carries
+// LabelPool of the same project and no task; a task may take an existing
+// one that carries LabelPool, or re-apply one it already took. A task's own
+// namespace needs no check.
+func (r *Runtime) checkOwner(ctx context.Context, s runtime.Spec) error {
+	if !isPoolName(s.Instance, s.Namespace) {
+		return nil
+	}
+	ns, err := r.c.CoreV1().Namespaces().Get(ctx, s.Namespace, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		if s.Pool != "" {
+			return nil
+		}
+		return errors.New("a task takes only an existing waiting workspace, and this one does not exist")
+	}
+	if err != nil {
+		return fmt.Errorf("get namespace: %w", err)
+	}
+	l := ns.Labels
+	if l[runtime.LabelManagedBy] != runtime.ManagedBy || l[runtime.LabelInstance] != s.Instance {
+		return errors.New("namespace is not this runner's")
+	}
+	switch task, pool := l[runtime.LabelTask], l[runtime.LabelPool]; {
+	case s.Pool != "" && task != "":
+		return fmt.Errorf("waiting workspace was taken by task %s", task)
+	case s.Pool != "" && pool != s.Pool:
+		return fmt.Errorf("waiting workspace belongs to project %q, not %q", pool, s.Pool)
+	case s.TaskID != "" && task != "" && task != s.TaskID:
+		return fmt.Errorf("waiting workspace was taken by task %s", task)
+	case s.TaskID != "" && task == "" && pool == "":
+		return errors.New("namespace is neither a waiting workspace nor this task's")
+	}
+	return nil
+}
+
+// baseLabels are the labels of the namespace and every object in it:
+// LabelPool for a waiting workspace, LabelTask for a task, never both.
+func baseLabels(s runtime.Spec) map[string]string {
+	if s.Pool != "" {
+		return map[string]string{runtime.LabelManagedBy: runtime.ManagedBy, runtime.LabelInstance: s.Instance, runtime.LabelPool: s.Pool}
+	}
+	return labelsFor(s.Instance, s.TaskID)
+}
+
+// selectorLabels select a service's pods. A Deployment's selector cannot
+// change, so in a waiting workspace's namespace it leaves out LabelPool and
+// LabelTask and survives the swap; a task's own namespace keeps the
+// selector it always had.
+func selectorLabels(s runtime.Spec, service string) map[string]string {
+	if !isPoolName(s.Instance, s.Namespace) {
+		return serviceLabels(s.Instance, s.TaskID, service)
+	}
+	return map[string]string{runtime.LabelManagedBy: runtime.ManagedBy, runtime.LabelInstance: s.Instance, runtime.LabelService: service}
+}
+
+// Ensure makes the namespace match s. With TaskID on a waiting workspace
+// it takes it: the namespace's apply, the first write, swaps LabelPool for
+// LabelTask, and every apply after it re-labels its object the same way
+// (server-side apply drops the labels this field manager no longer sets).
 func (r *Runtime) Ensure(ctx context.Context, s runtime.Spec) error {
 	lim, err := r.validate(s)
 	if err != nil {
@@ -227,7 +419,10 @@ func (r *Runtime) Ensure(ctx context.Context, s runtime.Spec) error {
 	if err != nil {
 		return fmt.Errorf("ensure %s: %w", s.Namespace, err)
 	}
-	base := labelsFor(s.Instance, s.TaskID)
+	if err := r.checkOwner(ctx, s); err != nil {
+		return fmt.Errorf("ensure %s: %w", s.Namespace, err)
+	}
+	base := baseLabels(s)
 	cv1 := r.c.CoreV1()
 
 	ns, err := cv1.Namespaces().Apply(ctx, namespaceAC(s.Namespace, base), applyOpts())
@@ -254,20 +449,45 @@ func (r *Runtime) Ensure(ctx context.Context, s runtime.Spec) error {
 	if _, err := r.c.NetworkingV1().NetworkPolicies(s.Namespace).Apply(ctx, networkPolicyAC(s.Namespace, base, r.set), applyOpts()); err != nil {
 		return fmt.Errorf("ensure %s: apply network policy: %w", s.Namespace, err)
 	}
+	if err := r.ensureClaim(ctx, s.Namespace, base, lim); err != nil {
+		return fmt.Errorf("ensure %s: %w", s.Namespace, err)
+	}
 
-	sh := shareOf(lim, len(s.Services))
-	want := map[string]bool{}
+	sh := shareOf(lim, sharing(s))
+	parts := func(memMiB int, code, prepare bool) podParts {
+		return podParts{spec: s, api: api, helper: r.set.HelperImage, sh: sh, memMiB: memMiB, code: code, prepare: prepare}
+	}
+	want, wantSvc := map[string]bool{}, map[string]bool{}
 	for _, svc := range s.Services {
 		want[svc.Name] = true
-		l := serviceLabels(s.Instance, s.TaskID, svc.Name)
-		if _, err := cv1.Services(s.Namespace).Apply(ctx, serviceAC(s.Namespace, l, svc), applyOpts()); err != nil {
-			return fmt.Errorf("ensure %s: apply service %s: %w", s.Namespace, svc.Name, err)
+		l := maps.Clone(base)
+		l[runtime.LabelService] = svc.Name
+		if svc.Port != 0 {
+			wantSvc[svc.Name] = true
+			if _, err := cv1.Services(s.Namespace).Apply(ctx, serviceAC(s.Namespace, l, svc), applyOpts()); err != nil {
+				return fmt.Errorf("ensure %s: apply service %s: %w", s.Namespace, svc.Name, err)
+			}
 		}
-		if _, err := r.c.AppsV1().Deployments(s.Namespace).Apply(ctx, deploymentAC(s.Namespace, l, s, svc, sh, api, r.set.HelperImage), applyOpts()); err != nil {
+		p := parts(svc.MemoryMiB, !svc.NoCode, true)
+		p.svc = &svc
+		dep := deploymentAC(s.Namespace, l, selectorLabels(s, svc.Name), svc, p)
+		if _, err := r.c.AppsV1().Deployments(s.Namespace).Apply(ctx, dep, applyOpts()); err != nil {
 			return fmt.Errorf("ensure %s: apply deployment %s: %w", s.Namespace, svc.Name, err)
 		}
 	}
-	return r.prune(ctx, s, want)
+	if err := r.prune(ctx, s, want, wantSvc); err != nil {
+		return err
+	}
+	if err := r.ensureJobs(ctx, s, func(j runtime.Job) podParts {
+		if j.NoCode {
+			// Outside the task's share: adding it changes no service's pod.
+			return podParts{spec: s, api: api, helper: r.set.HelperImage, sh: noCodeShare, memMiB: j.MemoryMiB}
+		}
+		return parts(j.MemoryMiB, true, j.UploadURL == "")
+	}); err != nil {
+		return fmt.Errorf("ensure %s: %w", s.Namespace, err)
+	}
+	return nil
 }
 
 // bind gives the runner its task rights in ns (see taskRole).
@@ -298,10 +518,12 @@ func untilBound(ctx context.Context, f func() error) error {
 	}
 }
 
-// prune deletes this task's Deployments and Services whose service is no
-// longer in the spec (the config changed).
-func (r *Runtime) prune(ctx context.Context, s runtime.Spec, want map[string]bool) error {
-	opts := metav1.ListOptions{LabelSelector: labels.SelectorFromSet(labelsFor(s.Instance, s.TaskID)).String()}
+// prune deletes the namespace's Deployments whose service is no longer in
+// the spec (the config changed), and Services not in wantSvc (gone, or Port
+// 0). It selects by instance only, so a waiting workspace's objects the
+// taking task does not re-apply go too.
+func (r *Runtime) prune(ctx context.Context, s runtime.Spec, want, wantSvc map[string]bool) error {
+	opts := metav1.ListOptions{LabelSelector: labels.SelectorFromSet(labels.Set{runtime.LabelManagedBy: runtime.ManagedBy, runtime.LabelInstance: s.Instance}).String()}
 	// ponytail: unpaged lists; a task namespace holds at most a few of our
 	// objects (quota and config cap them), page if that ever changes.
 	deps, err := r.c.AppsV1().Deployments(s.Namespace).List(ctx, opts)
@@ -320,7 +542,7 @@ func (r *Runtime) prune(ctx context.Context, s runtime.Spec, want map[string]boo
 		return fmt.Errorf("ensure %s: list services: %w", s.Namespace, err)
 	}
 	for _, sv := range svcs.Items {
-		if name := sv.Labels[runtime.LabelService]; !want[name] {
+		if name := sv.Labels[runtime.LabelService]; !wantSvc[name] {
 			if err := r.c.CoreV1().Services(s.Namespace).Delete(ctx, sv.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
 				return fmt.Errorf("ensure %s: delete old service %s: %w", s.Namespace, sv.Name, err)
 			}
@@ -331,7 +553,7 @@ func (r *Runtime) prune(ctx context.Context, s runtime.Spec, want map[string]boo
 
 // Status reports the namespace's services and their problems.
 func (r *Runtime) Status(ctx context.Context, namespace string) (runtime.Status, error) {
-	st := runtime.Status{Ready: map[string]bool{}, Problems: []string{}, Waiting: []string{}}
+	st := runtime.Status{Ready: map[string]bool{}, Problems: []string{}, Waiting: []string{}, Jobs: map[string]runtime.JobStatus{}}
 	ns, err := r.c.CoreV1().Namespaces().Get(ctx, namespace, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return st, nil
@@ -352,20 +574,37 @@ func (r *Runtime) Status(ctx context.Context, namespace string) (runtime.Status,
 	if err != nil {
 		return st, fmt.Errorf("status %s: list deployments: %w", namespace, err)
 	}
+	pods, err := r.c.CoreV1().Pods(namespace).List(ctx, opts)
+	if err != nil {
+		return st, fmt.Errorf("status %s: list pods: %w", namespace, err)
+	}
+	asleep := map[string]bool{}
 	for _, d := range deps.Items {
 		name := d.Labels[runtime.LabelService]
-		st.Ready[name] = deploymentReady(&d)
+		if d.Spec.Replicas != nil && *d.Spec.Replicas == 0 {
+			// Scaled to zero by Spec.Asleep: not ready, and its pods going
+			// away are no problem.
+			st.Ready[name], asleep[name] = false, true
+			continue
+		}
+		if portless(&d) {
+			st.Ready[name] = appRunning(pods.Items, name)
+		} else {
+			st.Ready[name] = deploymentReady(&d)
+		}
 		for _, c := range d.Status.Conditions {
 			if c.Type == appsv1.DeploymentReplicaFailure && c.Status == corev1.ConditionTrue {
 				st.Problems = append(st.Problems, fmt.Sprintf("%s: %s: %s", name, c.Reason, short(c.Message)))
 			}
 		}
 	}
-	pods, err := r.c.CoreV1().Pods(namespace).List(ctx, opts)
-	if err != nil {
-		return st, fmt.Errorf("status %s: list pods: %w", namespace, err)
+	if st.Jobs, err = r.jobStatuses(ctx, namespace, opts, pods.Items); err != nil {
+		return st, fmt.Errorf("status %s: %w", namespace, err)
 	}
 	for _, p := range pods.Items {
+		if p.Labels[labelJob] == "" && asleep[p.Labels[runtime.LabelService]] {
+			continue
+		}
 		for _, m := range podProblems(&p) {
 			if m.retried {
 				st.Waiting = append(st.Waiting, m.text)
@@ -379,6 +618,33 @@ func (r *Runtime) Status(ctx context.Context, namespace string) (runtime.Status,
 	slices.Sort(st.Waiting)
 	st.Waiting = slices.Compact(st.Waiting)
 	return st, nil
+}
+
+// portless reports a Port 0 service's Deployment: its app container has no
+// ports (deploymentAC).
+func portless(d *appsv1.Deployment) bool {
+	for _, c := range d.Spec.Template.Spec.Containers {
+		if c.Name == "app" {
+			return len(c.Ports) == 0
+		}
+	}
+	return false
+}
+
+// appRunning reports whether a pod of the service, not being deleted, has
+// its app container running and ready.
+func appRunning(pods []corev1.Pod, service string) bool {
+	for _, p := range pods {
+		if p.Labels[runtime.LabelService] != service || p.Labels[labelJob] != "" || p.DeletionTimestamp != nil {
+			continue
+		}
+		for _, c := range p.Status.ContainerStatuses {
+			if c.Name == "app" && c.State.Running != nil && c.Ready {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func deploymentReady(d *appsv1.Deployment) bool {
@@ -416,14 +682,23 @@ func pullProblem(prefix string, w *corev1.ContainerStateWaiting, image string) (
 
 // podProblems turns container states into short messages, such as
 // "web: CrashLoopBackOff: exit 1" or "web: init wait-for-rules: exit 1: ...".
+// A Job's pod ("job <name>: ...") reports only what keeps it from starting:
+// how it ended is its JobStatus.
 func podProblems(p *corev1.Pod) []problem {
 	svc := p.Labels[runtime.LabelService]
+	job := p.Labels[labelJob]
+	if job != "" {
+		svc = "job " + job
+	}
 	var out []problem
 	add := func(s string) { out = append(out, problem{text: s}) }
 	for _, c := range p.Status.InitContainerStatuses {
 		prefix := svc + ": init " + c.Name
 		if pp, ok := pullProblem(prefix+": ", c.State.Waiting, c.Image); ok {
 			out = append(out, pp)
+			continue
+		}
+		if job != "" {
 			continue
 		}
 		t := c.State.Terminated
@@ -438,6 +713,9 @@ func podProblems(p *corev1.Pod) []problem {
 		prefix := svc + ": "
 		if pp, ok := pullProblem(prefix, c.State.Waiting, c.Image); ok {
 			out = append(out, pp)
+			continue
+		}
+		if job != "" {
 			continue
 		}
 		switch w := c.State.Waiting; {
@@ -540,11 +818,16 @@ func (r *Runtime) List(ctx context.Context, instance string) ([]runtime.Found, e
 			return nil, fmt.Errorf("list namespaces: %w", err)
 		}
 		for _, ns := range page.Items {
-			out = append(out, runtime.Found{
+			f := runtime.Found{
 				Namespace: ns.Name,
 				TaskID:    ns.Labels[runtime.LabelTask],
+				Pool:      ns.Labels[runtime.LabelPool],
 				Deleting:  ns.DeletionTimestamp != nil || ns.Status.Phase == corev1.NamespaceTerminating,
-			})
+			}
+			if f.Pool != "" {
+				f.TaskID = ""
+			}
+			out = append(out, f)
 		}
 		if cont = page.Continue; cont == "" {
 			return out, nil

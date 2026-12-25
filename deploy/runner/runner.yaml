@@ -1,7 +1,24 @@
 # The runner: polls the shiplog API, runs previews in "sl-<instance>-" namespaces and serves
-# preview traffic (:8080, through the wildcard Ingress) and code downloads to task pods (:8081).
+# preview traffic (:8080, through the wildcard Ingress), code downloads to task pods (:8081) and
+# the model gateway of coding agents to task pods (:8083).
 # Settings: the shiplog-runner ConfigMap (SHIPLOG_URL, SHIPLOG_PREVIEW_URL, optional limits)
-# and the shiplog-runner Secret (SHIPLOG_RUNNER_TOKEN); see README.md.
+# and the shiplog-runner Secret (SHIPLOG_RUNNER_TOKEN); optionally the shiplog-runner-data
+# Secret (shared Postgres and MinIO logins); see README.md.
+# Milestone 3 settings in the ConfigMap, all optional:
+#   SHIPLOG_MAX_MEMORY_MIB  memory all tasks of this runner may use, in MiB (default 0: no limit
+#                           but SHIPLOG_MAX_TASKS); shiplog hands out no task that would go over it.
+#   SHIPLOG_POSTGRES_IMAGE  image of a task's own Postgres container; must contain {version}
+#                           (default postgres:{version}-bookworm).
+#   SHIPLOG_MINIO_IMAGE     image of a task's own MinIO container
+#                           (default quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z).
+# Milestone 6 settings in the ConfigMap, all optional:
+#   SHIPLOG_REPO_CACHE_MIB  size of the bare repo cache in the data volume, in MiB (default
+#                           4096, at least 256); keep it plus SHIPLOG_CODE_CACHE_MIB below the
+#                           data volume's sizeLimit.
+#   SHIPLOG_POOL_SIZE       waiting workspaces per project (default 1; 0 turns them off; at most 3).
+#   SHIPLOG_POOL_MAX        waiting workspaces in all (default 4; 0 to 20). Each counts
+#                           SHIPLOG_AGENT_MEMORY_MIB against SHIPLOG_MAX_MEMORY_MIB.
+#   SHIPLOG_IMAGE_MAX_AGE   project images older than this are rebuilt (default 168h, at least 1h).
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -34,6 +51,10 @@ spec:
           imagePullPolicy: Always
           envFrom:
             - configMapRef: { name: shiplog-runner }
+            # SHIPLOG_POSTGRES_ADMIN_URL, SHIPLOG_MINIO_URL, SHIPLOG_MINIO_ACCESS_KEY and
+            # SHIPLOG_MINIO_SECRET_KEY; without it, data.postgres and data.minio run as
+            # containers inside each task.
+            - secretRef: { name: shiplog-runner-data, optional: true }
           env:
             - name: SHIPLOG_RUNNER_TOKEN
               valueFrom: { secretKeyRef: { name: shiplog-runner, key: SHIPLOG_RUNNER_TOKEN } }
@@ -45,6 +66,7 @@ spec:
             - { name: proxy, containerPort: 8080 }
             - { name: code, containerPort: 8081 }
             - { name: health, containerPort: 8082 }
+            - { name: gateway, containerPort: 8083 }
           startupProbe:
             httpGet: { path: /livez, port: health }
             periodSeconds: 5
@@ -67,12 +89,17 @@ spec:
             - { name: data, mountPath: /var/lib/shiplog-runner }
             - { name: tmp, mountPath: /tmp }
       volumes:
-        # ponytail: emptyDir code cache; a restart re-downloads code from the API (running
-        # previews keep serving meanwhile). Use a PVC if restarts become frequent. The runner
-        # keeps the cache within SHIPLOG_CODE_CACHE_MIB (default 3072, 6 archives at the API's
-        # 500 MiB cap), below this limit: going over it would evict the pod. Raise both together.
+        # ponytail: emptyDir code cache; a restart re-downloads code from the API and rebuilds
+        # prepared archives (running previews keep serving meanwhile). Use a PVC if restarts
+        # become frequent. The runner keeps code and prepared archives within
+        # SHIPLOG_CODE_CACHE_MIB (default 6144), below this limit: going over it would evict
+        # the pod. Raise both together. The bare repo cache (SHIPLOG_REPO_CACHE_MIB, default
+        # 4096) lives here too, with a fresh empty HOME per git command. It also holds the cleanup ledger (ledger.json): a
+        # restart loses the records not yet reported to shiplog, so their resources show up as
+        # leftovers on /readyz instead of being deleted.
         - name: data
-          emptyDir: { sizeLimit: 4Gi }
+          emptyDir: { sizeLimit: 12Gi }
+
         - name: tmp
           emptyDir: { sizeLimit: 256Mi }
 ---
@@ -87,9 +114,11 @@ spec:
   ports:
     - { name: proxy, port: 8080, targetPort: proxy }
     - { name: code, port: 8081, targetPort: code }
+    - { name: gateway, port: 8083, targetPort: gateway }
 ---
-# Preview traffic and health from anywhere; code downloads only from the runner's task
-# namespaces (each download also needs the task's secret).
+# Preview traffic and health from anywhere; code downloads and the model gateway only from the
+# runner's task namespaces (each download also needs the task's secret, each model request a
+# pass valid for one turn).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -104,4 +133,4 @@ spec:
     - from:
         - namespaceSelector:
             matchLabels: { app.kubernetes.io/managed-by: shiplog-runner }
-      ports: [{ port: 8081 }]
+      ports: [{ port: 8081 }, { port: 8083 }]

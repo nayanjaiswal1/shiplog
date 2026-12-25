@@ -2,6 +2,7 @@ package kubernetes
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -43,8 +44,13 @@ func clusterServices() []k8sruntime.Object {
 
 func newTest(t *testing.T, objs ...k8sruntime.Object) (*Runtime, *fake.Clientset) {
 	t.Helper()
+	return newTestWith(t, Settings{Instance: testInstance, RunnerNamespace: "shiplog-runner", CodePort: 8081}, objs...)
+}
+
+func newTestWith(t *testing.T, set Settings, objs ...k8sruntime.Object) (*Runtime, *fake.Clientset) {
+	t.Helper()
 	c := fake.NewClientset(append(clusterServices(), objs...)...)
-	r, err := New(c, Settings{Instance: testInstance, RunnerNamespace: "shiplog-runner", CodePort: 8081})
+	r, err := New(c, set)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,9 +119,10 @@ func TestEnsureObjects(t *testing.T) {
 	}
 	hasLabels("quota", rq.Labels)
 	for name, want := range map[corev1.ResourceName]string{
-		"limits.memory": "2Gi", "requests.memory": "2Gi", "limits.cpu": "2", "requests.cpu": "2",
-		"limits.ephemeral-storage": "4Gi", "requests.ephemeral-storage": "4Gi",
-		"pods": "20", "services.loadbalancers": "0", "services.nodeports": "0", "persistentvolumeclaims": "0",
+		// The task's limits plus one NoCode Job's headroom (256 MiB, 500m, 4 GiB).
+		"limits.memory": "2304Mi", "requests.memory": "2304Mi", "limits.cpu": "2500m", "requests.cpu": "2500m",
+		"limits.ephemeral-storage": "6Gi", "requests.ephemeral-storage": "6Gi", "requests.storage": "2Gi",
+		"pods": "20", "services.loadbalancers": "0", "services.nodeports": "0", "persistentvolumeclaims": "1",
 	} {
 		if got := rq.Spec.Hard[name]; got.Cmp(q(want)) != 0 {
 			t.Errorf("quota %s = %s, want %s", name, got.String(), want)
@@ -231,12 +238,18 @@ func checkDeployment(t *testing.T, d *appsv1.Deployment, svc runtime.Service) {
 	}
 	vols := map[string]bool{}
 	for _, v := range p.Volumes {
-		if v.EmptyDir == nil || v.EmptyDir.SizeLimit == nil || v.EmptyDir.SizeLimit.IsZero() {
+		switch {
+		case v.Name == "code":
+			if v.PersistentVolumeClaim == nil || v.PersistentVolumeClaim.ClaimName != "code" {
+				t.Errorf("%s: code volume is not the task's claim: %+v", svc.Name, v)
+			}
+		case v.EmptyDir == nil || v.EmptyDir.SizeLimit == nil || v.EmptyDir.SizeLimit.IsZero():
 			t.Errorf("%s: volume %s is not a sized emptyDir", svc.Name, v.Name)
 		}
 		vols[v.Name] = true
 	}
-	if len(vols) != 3 || !vols["code"] || !vols["home"] || !vols["tmp"] {
+	// A persistent home lives on the code volume, not in a home emptyDir.
+	if len(vols) != 3-b2i(svc.PersistentHome) || !vols["code"] || vols["home"] == svc.PersistentHome || !vols["tmp"] {
 		t.Errorf("%s: volumes = %v", svc.Name, vols)
 	}
 	if len(p.InitContainers) != 2 || p.InitContainers[0].Name != "wait-for-rules" || p.InitContainers[1].Name != "code" {
@@ -264,8 +277,21 @@ func checkDeployment(t *testing.T, d *appsv1.Deployment, svc runtime.Service) {
 		t.Errorf("%s: wait-for-rules = %+v", svc.Name, wait)
 	}
 	code := p.InitContainers[1]
-	if !strings.Contains(code.Command[2], "--strip-components=1 -C /code") || !strings.HasPrefix(envOf(code)["CODE_URL"], "http://") {
+	ce := envOf(code)
+	if code.Command[2] != volumeScript || !strings.HasPrefix(ce["CODE_URL"], "http://") || ce["SERVICE"] != svc.Name ||
+		(ce["PERSISTENT_HOME"] == "1") != svc.PersistentHome {
 		t.Errorf("%s: code container = %+v", svc.Name, code)
+	}
+	if h := code.Env[len(code.Env)-1]; h.Name != "HOSTNAME" || h.ValueFrom == nil || h.ValueFrom.FieldRef.FieldPath != "metadata.name" {
+		t.Errorf("%s: code container HOSTNAME = %+v", svc.Name, h)
+	}
+	initMounts := mountsOf(code)
+	wantInit := map[string]string{"/vol": "code|"}
+	if !svc.PersistentHome {
+		wantInit["/pack/home"] = "home|"
+	}
+	if !maps.Equal(initMounts, wantInit) {
+		t.Errorf("%s: code container mounts = %v, want %v", svc.Name, initMounts, wantInit)
 	}
 
 	if len(p.Containers) != 1 {
@@ -277,6 +303,13 @@ func checkDeployment(t *testing.T, d *appsv1.Deployment, svc runtime.Service) {
 	}
 	if want := strings.TrimSuffix("/code/"+svc.Dir, "/"); app.WorkingDir != want {
 		t.Errorf("%s: working dir %q, want %q", svc.Name, app.WorkingDir, want)
+	}
+	wantApp := map[string]string{"/code": "code|code", "/home/sl": "home|", "/tmp": "tmp|"}
+	if svc.PersistentHome {
+		wantApp["/home/sl"] = "code|home/" + svc.Name
+	}
+	if got := mountsOf(app); !maps.Equal(got, wantApp) {
+		t.Errorf("%s: app mounts = %v, want %v", svc.Name, got, wantApp)
 	}
 	e := envOf(app)
 	if e["HOME"] != "/home/sl" {
@@ -291,6 +324,12 @@ func checkDeployment(t *testing.T, d *appsv1.Deployment, svc runtime.Service) {
 		t.Errorf("%s: memory limit %s", svc.Name, got)
 	}
 	rp, sp := app.ReadinessProbe, app.StartupProbe
+	if svc.Port == 0 {
+		if rp != nil || sp != nil || app.LivenessProbe != nil || len(app.Ports) != 0 {
+			t.Errorf("%s: port 0 service has probes or ports: %+v", svc.Name, app)
+		}
+		return
+	}
 	if rp == nil || sp == nil {
 		t.Fatalf("%s: probes missing", svc.Name)
 	}
@@ -304,6 +343,22 @@ func checkDeployment(t *testing.T, d *appsv1.Deployment, svc runtime.Service) {
 	if int(sp.PeriodSeconds*sp.FailureThreshold) < svc.ReadySecs {
 		t.Errorf("%s: startup probe allows %ds, want %ds", svc.Name, sp.PeriodSeconds*sp.FailureThreshold, svc.ReadySecs)
 	}
+}
+
+// mountsOf maps a container's mount paths to "volume|subPath".
+func mountsOf(c corev1.Container) map[string]string {
+	m := map[string]string{}
+	for _, v := range c.VolumeMounts {
+		m[v.MountPath] = v.Name + "|" + v.SubPath
+	}
+	return m
+}
+
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 func envOf(c corev1.Container) map[string]string {
@@ -335,16 +390,35 @@ func TestEnsureRejects(t *testing.T) {
 	for name, change := range map[string]func(*runtime.Spec){
 		"other instance":  func(s *runtime.Spec) { s.Instance = "zz99zz99" },
 		"wrong namespace": func(s *runtime.Spec) { s.Namespace = "default" },
-		"no services":     func(s *runtime.Spec) { s.Services = nil },
-		"dir escapes":     func(s *runtime.Spec) { s.Services[0].Dir = "../etc" },
-		"absolute dir":    func(s *runtime.Spec) { s.Services[0].Dir = "/etc" },
-		"same name":       func(s *runtime.Spec) { s.Services[1].Name = "web" },
-		"bad name":        func(s *runtime.Spec) { s.Services[0].Name = "Web_1" },
-		"memory over":     func(s *runtime.Spec) { s.Services[0].MemoryMiB = 4096 },
-		"bad env":         func(s *runtime.Spec) { s.Services[0].Env = map[string]string{"A=B": "x"} },
-		"code url":        func(s *runtime.Spec) { s.CodeURL = "file:///etc/passwd" },
-		"port":            func(s *runtime.Spec) { s.Services[0].Port = 70000 },
-		"ready path":      func(s *runtime.Spec) { s.Services[0].ReadyPath = "health" },
+		"prepared url":    func(s *runtime.Spec) { s.PreparedURL = "ftp://x/y" },
+		"nocode with dir": func(s *runtime.Spec) { s.Services[1].NoCode = true; s.Services[1].Dir = "x" },
+		"job name long":   func(s *runtime.Spec) { s.Jobs = []runtime.Job{okJob(strings.Repeat("a", 41))} },
+		"job twice":       func(s *runtime.Spec) { s.Jobs = []runtime.Job{okJob("a"), okJob("a")} },
+		"job no run":      func(s *runtime.Spec) { j := okJob("a"); j.Run = " "; s.Jobs = []runtime.Job{j} },
+		"job timeout":     func(s *runtime.Spec) { j := okJob("a"); j.TimeoutSecs = 0; s.Jobs = []runtime.Job{j} },
+		"job memory over": func(s *runtime.Spec) { j := okJob("a"); j.MemoryMiB = 600; s.Jobs = []runtime.Job{j} },
+		"job secret env": func(s *runtime.Spec) {
+			j := okJob("a")
+			j.SecretEnv = map[string]string{"A=B": "x"}
+			s.Jobs = []runtime.Job{j}
+		},
+		"job secret twice": func(s *runtime.Spec) {
+			j := okJob("a")
+			j.Env, j.SecretEnv = map[string]string{"T": "1"}, map[string]string{"T": "2"}
+			s.Jobs = []runtime.Job{j}
+		},
+		"job upload url": func(s *runtime.Spec) { j := okJob("a"); j.UploadURL = "file:///x"; s.Jobs = []runtime.Job{j} },
+		// The test runtime has no tool image.
+		"upload without tool image": func(s *runtime.Spec) { j := okJob("a"); j.UploadURL = "http://r/up"; s.Jobs = []runtime.Job{j} },
+		"dir escapes":               func(s *runtime.Spec) { s.Services[0].Dir = "../etc" },
+		"absolute dir":              func(s *runtime.Spec) { s.Services[0].Dir = "/etc" },
+		"same name":                 func(s *runtime.Spec) { s.Services[1].Name = "web" },
+		"bad name":                  func(s *runtime.Spec) { s.Services[0].Name = "Web_1" },
+		"memory over":               func(s *runtime.Spec) { s.Services[0].MemoryMiB = 4096 },
+		"bad env":                   func(s *runtime.Spec) { s.Services[0].Env = map[string]string{"A=B": "x"} },
+		"code url":                  func(s *runtime.Spec) { s.CodeURL = "file:///etc/passwd" },
+		"port":                      func(s *runtime.Spec) { s.Services[0].Port = 70000 },
+		"ready path":                func(s *runtime.Spec) { s.Services[0].ReadyPath = "health" },
 	} {
 		s := twoServices()
 		change(&s)
@@ -360,6 +434,10 @@ func TestNewRejects(t *testing.T) {
 		"instance":  {Instance: "ABC", RunnerNamespace: "r", CodePort: 8081},
 		"namespace": {Instance: testInstance, RunnerNamespace: "Bad_NS", CodePort: 8081},
 		"port":      {Instance: testInstance, RunnerNamespace: "r", CodePort: 0},
+		"data ns":   {Instance: testInstance, RunnerNamespace: "r", CodePort: 8081, DataNamespace: "Bad_NS"},
+		"tool":      {Instance: testInstance, RunnerNamespace: "r", CodePort: 8081, ToolImage: "a b"},
+		"gateway":   {Instance: testInstance, RunnerNamespace: "r", CodePort: 8081, GatewayPort: 70000},
+		"same port": {Instance: testInstance, RunnerNamespace: "r", CodePort: 8081, GatewayPort: 8081},
 	} {
 		if _, err := New(c, s); err == nil {
 			t.Errorf("%s: accepted", name)

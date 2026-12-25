@@ -1,0 +1,59 @@
+# shiplog's own preview config. Checked only by config.Parse
+# (backend/internal/preview/config/examples_test.go); it has not been run
+# on a cluster yet. SHIPLOG_PUBLIC_URL comes from the preview URL, and the
+# API accepts http only for loopback or *.localhost hosts: the runner's
+# preview URL must be https or *.localhost (the local install's default), not
+# a plain-http nip.io address.
+version: 1
+# no image: the runner's default toolchain image has Go, Bun, git and psql
+
+prepare:
+  run:
+    # kit is private: point git at KIT_READ_TOKEN through the environment,
+    # never a file (docs/tasks/config.md, "Private packages").
+    - >-
+      export GOPRIVATE='github.com/nayanjaiswal1/*' GIT_CONFIG_COUNT=2
+      GIT_CONFIG_KEY_0="url.https://x-access-token:${KIT_READ_TOKEN}@github.com/nayanjaiswal1/.insteadOf"
+      GIT_CONFIG_VALUE_0=https://github.com/nayanjaiswal1/
+      GIT_CONFIG_KEY_1="url.https://x-access-token:${KIT_READ_TOKEN}@github.com/nayanjaiswal1/.insteadOf"
+      GIT_CONFIG_VALUE_1=ssh://git@github.com/nayanjaiswal1/
+    - (cd backend && go mod download)
+    - (cd frontend && bun install --frozen-lockfile)
+  watch: [backend/go.sum, frontend/bun.lock]
+  secrets: [KIT_READ_TOKEN]
+
+services:
+  backend:
+    dir: backend
+    # ponytail: go run builds once per start, so a Go change needs a restart;
+    # add a pinned air in prepare plus backend/.air.toml for live reload.
+    run: go run ./cmd/shiplog serve
+    port: 8080
+    ready: /readyz
+    ready_timeout: 300s               # the first Go build is slow
+    memory: 2048
+    env:
+      SHIPLOG_DATABASE_URL: ${postgres.url}
+      SHIPLOG_ADDR: 0.0.0.0:8080
+      SHIPLOG_PUBLIC_URL: ${preview.url}
+      SHIPLOG_JWT_SECRET: ${random.jwt}
+      SHIPLOG_COOKIE_SECRET: ${random.cookie}
+      SHIPLOG_ENCRYPTION_KEY: ${random.encryption}
+      # A preview has no GitHub App: the API starts in setup mode.
+      SHIPLOG_SETUP_TOKEN: ${random.setup}
+  frontend:
+    dir: frontend
+    run: bun run dev -H 0.0.0.0 -p 3000
+    port: 3000
+    public: true
+    env:
+      BACKEND_URL: ${services.backend.url}
+      # next dev refuses its HMR socket from hosts it does not know;
+      # next.config.ts cuts the URL to its full host name.
+      NEXT_ALLOWED_DEV_ORIGINS: ${preview.url}
+
+data:
+  postgres:
+    version: 17
+    # No migrate: the API applies its migrations when it starts.
+    watch: [backend/internal/store/migrations]   # the template stays empty; this only stops a new one per commit
