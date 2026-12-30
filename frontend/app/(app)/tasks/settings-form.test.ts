@@ -12,6 +12,7 @@ import {
   mapFieldErrors,
   NO_OPINION,
   rebase,
+  runnersFull,
   settingsBody,
   settingsInputSchema,
   settingsSchema,
@@ -280,6 +281,23 @@ describe("hasUsableRunner", () => {
     expect(hasUsableRunner({ items: [shared], install_runners: false })).toBe(false);
     expect(hasUsableRunner({ items: [shared], install_runners: true })).toBe(true);
     expect(hasUsableRunner({ items: [own, shared], install_runners: false })).toBe(true);
+  });
+});
+
+describe("runnersFull", () => {
+  const free = { shared: false, online: true, accepting: true, open_tasks: 0, max_tasks: 1, max_memory_mib: 4096, memory_in_use_mib: 0 };
+  const full = { ...free, open_tasks: 1 };
+  it("is true only when every runner that could take a task is at a limit", () => {
+    expect(runnersFull({ items: [full] })).toBe(true);
+    expect(runnersFull({ items: [{ ...free, max_tasks: 5, memory_in_use_mib: 4096 }] })).toBe(true);
+    expect(runnersFull({ items: [full, free] })).toBe(false);
+    expect(runnersFull({ items: [{ ...free, max_memory_mib: 0, memory_in_use_mib: 9000 }] })).toBe(false);
+  });
+  it("ignores runners that take no tasks", () => {
+    expect(runnersFull({ items: [] })).toBe(false);
+    expect(runnersFull({ items: [{ ...full, online: false }] })).toBe(false);
+    expect(runnersFull({ items: [full, { ...free, accepting: false }] })).toBe(true);
+    expect(runnersFull({ items: [full, { ...free, shared: true }], install_runners: false })).toBe(true);
   });
 });
 

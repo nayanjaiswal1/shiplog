@@ -13,7 +13,7 @@ import { SLUG_PATTERN } from "@/lib/validation";
 import { activeWorkspace, canManage } from "@/lib/workspace";
 import { UUID } from "./ids";
 import { AGENT_NAME, formatMiB, taskTypeLabel } from "./labels";
-import { duplicatePrefill, hasUsableRunner, type DuplicatePrefill } from "./settings-form";
+import { duplicatePrefill, hasUsableRunner, runnersFull, type DuplicatePrefill } from "./settings-form";
 import { StartPreview } from "./start-preview";
 import { ASK_DELETE_TEXT, sleptTooLong } from "./sleep";
 import { RepoRef, TaskStateChip } from "./state";
@@ -113,6 +113,7 @@ export default async function TasksPage({ searchParams }: { searchParams: Promis
   const empty = page.items.length === 0 && !cursor && !filtered;
   // Usable runners (contracts m4 §5.3): the workspace's own, and the install's when it allows them.
   const noRunner = !hasUsableRunner(runners);
+  const waitingForSlot = page.items.some((t) => t.state === "queued") && runnersFull(runners);
   const leftovers = manage ? runners.items.reduce((n, r) => n + (r.leftovers?.length ?? 0), 0) : 0;
   const view = limits.ok ? limits.data : undefined;
   // The page renders the button in one of two places; only one asks for the dialog to open.
@@ -174,6 +175,16 @@ export default async function TasksPage({ searchParams }: { searchParams: Promis
           <span>
             No runner is set up, so new previews cannot start.{" "}
             <Link href="/settings/runners">{canManage(ws) ? "Add a runner" : "See runners"}</Link>
+          </span>
+        </p>
+      ) : null}
+
+      {waitingForSlot ? (
+        <p className="alert-warning mb-4">
+          <TriangleAlert aria-hidden className="mt-0.5 size-4 shrink-0 text-warning" />
+          <span>
+            Queued tasks are waiting because every runner is full. A failed task keeps its slot until you delete it.{" "}
+            <Link href="/tasks?state=failed">See failed tasks</Link>
           </span>
         </p>
       ) : null}

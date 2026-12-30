@@ -2,11 +2,19 @@
 // built from them, the layers a template brings, and the API's 422 field paths mapped back to form fields.
 // openspec/changes/m3/contracts.md §3, §5.1, §7 and openspec/changes/m4/contracts.md §1, §3, §8.
 import { z } from "zod";
-import type { AgentProvider, DataChoice, RunnerPage, SettingSource, TaskDetail, TaskLimitsView, TaskSettingsLayer, TaskTemplate, TaskType } from "@/lib/types";
+import type { AgentProvider, DataChoice, Runner, RunnerPage, SettingSource, TaskDetail, TaskLimitsView, TaskSettingsLayer, TaskTemplate, TaskType } from "@/lib/types";
 
 /** Some listed runner may take the workspace's tasks: its own, or an install runner while the workspace allows them (contracts m4 §5.3). */
 export function hasUsableRunner(runners: Pick<RunnerPage, "items" | "install_runners">): boolean {
   return runners.items.some((r) => !r.shared || runners.install_runners !== false);
+}
+
+type RunnerSlots = Pick<Runner, "shared" | "online" | "accepting" | "open_tasks" | "max_tasks" | "max_memory_mib" | "memory_in_use_mib">;
+
+/** Every usable runner that is online and takes tasks is at its task or memory limit; false when there is none. */
+export function runnersFull(runners: { items: RunnerSlots[]; install_runners?: boolean }): boolean {
+  const taking = runners.items.filter((r) => (!r.shared || runners.install_runners !== false) && r.online && r.accepting);
+  return taking.length > 0 && taking.every((r) => r.open_tasks >= r.max_tasks || (r.max_memory_mib > 0 && r.memory_in_use_mib >= r.max_memory_mib));
 }
 
 // Bounds of plan.Merge (backend/internal/preview/plan/plan.go).
