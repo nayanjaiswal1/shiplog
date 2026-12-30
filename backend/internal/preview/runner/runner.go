@@ -123,8 +123,8 @@ type taskState struct {
 	ensuredGen    int64
 	startedAt     time.Time
 	unpackedAt    time.Time // last seen unpacking its code and packages
-	body          []byte // preview.yml at the commit, read once
-	host          string // preview host with a route in the proxy
+	body          []byte    // preview.yml at the commit, read once
+	host          string    // preview host with a route in the proxy
 	failures      int
 	timerSet      bool
 	stopFetch     context.CancelFunc // ends a running code download (under mu)
