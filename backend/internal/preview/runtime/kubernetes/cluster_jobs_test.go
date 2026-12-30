@@ -41,6 +41,8 @@ class H(http.server.BaseHTTPRequestHandler):
         with tarfile.open(fileobj=io.BytesIO(body), mode="r:gz") as t:
             for m in t.getmembers():
                 print("NAME", m.name, flush=True)
+                if m.isdir() and m.mode & 0o700 != 0o700:
+                    print("READONLY", m.name, flush=True)
         print("TYPE", self.headers.get("Content-Type"), flush=True)
         print("END", flush=True)
 http.server.HTTPServer(("", 8081), H).serve_forever()
@@ -150,7 +152,7 @@ func TestClusterJobs(t *testing.T) {
 	}
 	uploadJob := runtime.Job{
 		Name: "prep", Image: DefaultHelperImage, MemoryMiB: 128, TimeoutSecs: 300, UploadURL: uploadURL,
-		Run: `echo new > /code/new.txt; echo changed > /code/index.html; mkdir -p "$HOME/.cache"; echo c > "$HOME/.cache/x"`,
+		Run: `echo new > /code/new.txt; echo changed > /code/index.html; mkdir -p "$HOME/.cache"; echo c > "$HOME/.cache/x"; mkdir -p "$HOME/go/mod"; echo m > "$HOME/go/mod/m"; chmod 555 "$HOME/go/mod"`,
 	}
 	spec.Jobs = []runtime.Job{secretJob, failJob, uploadJob}
 	for range 2 {
@@ -199,7 +201,7 @@ func TestClusterJobs(t *testing.T) {
 			names[strings.TrimSuffix(n, "/")] = true
 		}
 	}
-	if !names["code/new.txt"] || !names["home/.cache/x"] || names["code/index.html"] || !strings.Contains(logs, "TYPE application/gzip") {
+	if !names["code/new.txt"] || !names["home/.cache/x"] || !names["home/go/mod/m"] || strings.Contains(logs, "READONLY") || names["code/index.html"] || !strings.Contains(logs, "TYPE application/gzip") {
 		t.Errorf("upload archive:\n%s", logs)
 	}
 
