@@ -186,10 +186,11 @@ func (r *Runtime) validate(s runtime.Spec) (runtime.Limits, error) {
 	if n := len(s.Services) + len(s.Jobs); n > lim.Pods {
 		return lim, fmt.Errorf("%d services and jobs, at most %d pods", n, lim.Pods)
 	}
-	n := sharing(s)
-	sh := shareOf(lim, n)
-	if n > 0 && (sh.CPUMilli < 10 || sh.DiskMiB < 64) {
-		return lim, fmt.Errorf("limits too small for %d pods: %d millicores and %d MiB disk each", n, sh.CPUMilli, sh.DiskMiB)
+	if n := len(s.Services) + len(s.Jobs); n > 0 {
+		code, data := shares(lim, s)
+		if cpu, disk := min(code.CPUMilli, data.CPUMilli), min(code.DiskMiB, data.DiskMiB); cpu < 10 || disk < 64 {
+			return lim, fmt.Errorf("limits too small for %d pods: %d millicores and %d MiB disk each", n, cpu, disk)
+		}
 	}
 	seen := map[string]bool{}
 	mem := 0
@@ -453,9 +454,9 @@ func (r *Runtime) Ensure(ctx context.Context, s runtime.Spec) error {
 		return fmt.Errorf("ensure %s: %w", s.Namespace, err)
 	}
 
-	sh := shareOf(lim, sharing(s))
+	codeShare, dataShare := shares(lim, s)
 	parts := func(memMiB int, code, prepare bool) podParts {
-		return podParts{spec: s, api: api, helper: r.set.HelperImage, sh: sh, memMiB: memMiB, code: code, prepare: prepare}
+		return podParts{spec: s, api: api, helper: r.set.HelperImage, sh: codeShare, memMiB: memMiB, code: code, prepare: prepare}
 	}
 	want, wantSvc := map[string]bool{}, map[string]bool{}
 	for _, svc := range s.Services {
@@ -470,6 +471,9 @@ func (r *Runtime) Ensure(ctx context.Context, s runtime.Spec) error {
 		}
 		p := parts(svc.MemoryMiB, !svc.NoCode, true)
 		p.svc = &svc
+		if svc.NoCode {
+			p.sh = dataShare
+		}
 		dep := deploymentAC(s.Namespace, l, selectorLabels(s, svc.Name), svc, p)
 		if _, err := r.c.AppsV1().Deployments(s.Namespace).Apply(ctx, dep, applyOpts()); err != nil {
 			return fmt.Errorf("ensure %s: apply deployment %s: %w", s.Namespace, svc.Name, err)

@@ -513,3 +513,43 @@ func TestEnsureCodeVersion(t *testing.T) {
 		t.Error("a code version with a space was taken")
 	}
 }
+
+// A data container's data lives in its pod, so its pod must not change when
+// a Job or more services join it: Recreate would restart it empty.
+func TestDataContainerSurvivesNewPods(t *testing.T) {
+	r, c := jobsTest(t)
+	ctx := context.Background()
+	full := jobSpec()
+	template := func(s runtime.Spec) corev1.PodTemplateSpec {
+		t.Helper()
+		if err := r.Ensure(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+		d, err := c.AppsV1().Deployments(s.Namespace).Get(ctx, "redis", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d.Spec.Template
+	}
+	alone, withJobs, withServices := full, full, full
+	alone.Services, alone.Jobs = full.Services[1:], nil
+	withJobs.Services = full.Services[1:]
+	withServices.Jobs = nil
+	want := template(alone)
+	for name, s := range map[string]runtime.Spec{"jobs": withJobs, "services": withServices, "both": full} {
+		if !reflect.DeepEqual(want, template(s)) {
+			t.Errorf("adding %s changed the data container's pod", name)
+		}
+	}
+}
+
+// The parts of the pods add up to at most the task's limits.
+func TestSharesFitLimits(t *testing.T) {
+	lim := runtime.Limits{CPUMilli: 4000, DiskMiB: 10240}
+	data := runtime.Service{NoCode: true}
+	s := runtime.Spec{Services: []runtime.Service{{}, {}, {}, data, data, data}, Jobs: []runtime.Job{{}, {NoCode: true}}}
+	code, d := shares(lim, s)
+	if cpu, disk := 4*code.CPUMilli+3*d.CPUMilli, 4*code.DiskMiB+3*d.DiskMiB; cpu > lim.CPUMilli || disk > ephemeralMiB(lim) || code.CPUMilli < 400 {
+		t.Errorf("shares = %+v, %+v: %d millicores, %d MiB", code, d, cpu, disk)
+	}
+}

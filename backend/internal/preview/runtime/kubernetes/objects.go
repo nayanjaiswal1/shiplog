@@ -167,20 +167,38 @@ func roleBindingAC(ns string, labels map[string]string, runnerNS string) *rbacv1
 }
 
 // noCodeShare is the CPU and disk of a NoCode Job's pod (the push Job): a
-// bundle of up to 500 MiB and the repo made from it fit its home and tmp
-// (a quarter each).
+// bundle of up to 500 MiB and the repo made from it fit its home and tmp.
 var noCodeShare = share{CPUMilli: 500, DiskMiB: 4096}
 
-// sharing is how many pods split the task's limits: all but NoCode Jobs,
-// which run in the quota's headroom.
-func sharing(s runtime.Spec) int {
-	n := len(s.Services)
+// dataParts: a NoCode service (a data container) gets 1/dataParts of the
+// limits, whatever runs beside it. Its data lives in its pod, so a share
+// that moved with the number of pods would restart it and lose the data.
+// ponytail: a fixed split; a task has at most three (Postgres, MinIO,
+// Redis), so at least 5/8 of the limits is left for the code.
+const dataParts = 8
+
+// shares splits the limits: data is a NoCode service's fixed part, code
+// what each other pod gets of the rest. NoCode Jobs are not counted: they
+// run in the quota's headroom.
+func shares(lim runtime.Limits, s runtime.Spec) (code, data share) {
+	total := share{CPUMilli: lim.CPUMilli, DiskMiB: ephemeralMiB(lim)}
+	data = share{CPUMilli: total.CPUMilli / dataParts, DiskMiB: total.DiskMiB / dataParts}
+	n := 0
+	for _, svc := range s.Services {
+		if svc.NoCode {
+			total.CPUMilli -= data.CPUMilli
+			total.DiskMiB -= data.DiskMiB
+		} else {
+			n++
+		}
+	}
 	for _, j := range s.Jobs {
 		if !j.NoCode {
 			n++
 		}
 	}
-	return n
+	n = max(n, 1)
+	return share{CPUMilli: total.CPUMilli / n, DiskMiB: total.DiskMiB / n}, data
 }
 
 // quotaAC is the namespace's quota: the task's limits plus the headroom of
@@ -334,17 +352,11 @@ func waitForRulesContainer(image string, api hostPort, tries, memMiB, cpuMilli, 
 }
 
 // share is one pod's part of the namespace limits; validate makes sure
-// every part is large enough.
+// every part is large enough. The disk part is of the ephemeral half, the
+// code volume holds the other.
 type share struct {
 	CPUMilli int
 	DiskMiB  int
-}
-
-// shareOf splits the limits over the task's pods (services and Jobs); the
-// disk split is the ephemeral half, the code volume holds the other.
-func shareOf(lim runtime.Limits, pods int) share {
-	pods = max(pods, 1)
-	return share{CPUMilli: lim.CPUMilli / pods, DiskMiB: ephemeralMiB(lim) / pods}
 }
 
 func mount(volume, at string) *corev1ac.VolumeMountApplyConfiguration {
@@ -394,16 +406,18 @@ func (p podParts) initMem() int { return min(initMemoryMiB, p.memMiB) }
 
 // podSpec is the hardened pod with its volumes and init containers
 // (wait-for-rules, then code when the pod has code); callers add the rest.
+// Each emptyDir may take the pod's whole disk share: the kubelet counts
+// them all against the pod's ephemeral-storage limit, the same share.
 func (p podParts) podSpec() *corev1ac.PodSpecApplyConfiguration {
 	inits := []*corev1ac.ContainerApplyConfiguration{
 		waitForRulesContainer(p.helper, p.api, waitTriesTask, p.initMem(), p.initCPU(), p.sh.DiskMiB),
 	}
 	vols := []*corev1ac.VolumeApplyConfiguration{
-		corev1ac.Volume().WithName("tmp").WithEmptyDir(corev1ac.EmptyDirVolumeSource().WithSizeLimit(mib(p.sh.DiskMiB / 4))),
+		corev1ac.Volume().WithName("tmp").WithEmptyDir(corev1ac.EmptyDirVolumeSource().WithSizeLimit(mib(p.sh.DiskMiB))),
 	}
 	if p.svc == nil || !p.svc.PersistentHome {
 		vols = append([]*corev1ac.VolumeApplyConfiguration{
-			corev1ac.Volume().WithName("home").WithEmptyDir(corev1ac.EmptyDirVolumeSource().WithSizeLimit(mib(p.sh.DiskMiB / 4))),
+			corev1ac.Volume().WithName("home").WithEmptyDir(corev1ac.EmptyDirVolumeSource().WithSizeLimit(mib(p.sh.DiskMiB))),
 		}, vols...)
 	}
 	if p.code && p.svc != nil {
@@ -426,7 +440,7 @@ func (p podParts) podSpec() *corev1ac.PodSpecApplyConfiguration {
 			WithVolumeMounts(mounts...).
 			WithResources(resources(p.initMem(), p.initCPU(), min(50, p.initCPU()), p.sh.DiskMiB, min(64, p.sh.DiskMiB)))))
 		vols = append([]*corev1ac.VolumeApplyConfiguration{
-			corev1ac.Volume().WithName("code").WithEmptyDir(corev1ac.EmptyDirVolumeSource().WithSizeLimit(mib(p.sh.DiskMiB / 2))),
+			corev1ac.Volume().WithName("code").WithEmptyDir(corev1ac.EmptyDirVolumeSource().WithSizeLimit(mib(p.sh.DiskMiB))),
 		}, vols...)
 	}
 	return hardenedPod(corev1ac.PodSpec()).WithInitContainers(inits...).WithVolumes(vols...)
