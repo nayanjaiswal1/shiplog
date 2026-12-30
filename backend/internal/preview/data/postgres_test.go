@@ -168,6 +168,11 @@ func TestPostgresTaskLifecycle(t *testing.T) {
 	}
 	mustExec(t, tc, `CREATE TABLE items (id int PRIMARY KEY, secret text DEFAULT encode(gen_random_bytes(4), 'hex'))`)
 	mustExec(t, tc, `INSERT INTO items (id) VALUES (1)`)
+	// Migrations may make a role and grant to it; copies keep the grant.
+	role := "slt_" + randHex(16)
+	t.Cleanup(func() { _, _ = pg.pool.Exec(context.Background(), "DROP ROLE IF EXISTS "+role) })
+	mustExec(t, tc, "CREATE ROLE "+role+" NOLOGIN")
+	mustExec(t, tc, "GRANT SELECT ON items TO "+role)
 	for range 2 {
 		if err := pg.FinishTemplate(ctx, tpl); err != nil {
 			t.Fatalf("FinishTemplate: %v", err)
@@ -216,6 +221,14 @@ func TestPostgresTaskLifecycle(t *testing.T) {
 	}
 	if tblOwner != v1.User {
 		t.Fatalf("copied table owner = %q, want %q", tblOwner, v1.User)
+	}
+	var granted, createRole bool
+	if err := c1.QueryRow(ctx, `SELECT has_table_privilege($1, 'items', 'SELECT'), (SELECT bool_or(rolcreaterole) FROM pg_roles WHERE rolname IN ($2, $3))`,
+		role, v1.User, tpl).Scan(&granted, &createRole); err != nil {
+		t.Fatal(err)
+	}
+	if !granted || createRole {
+		t.Fatalf("grant in the copy = %v, task or finished template login may create roles = %v", granted, createRole)
 	}
 	mustExec(t, c1, `ALTER TABLE items ADD COLUMN note text`)
 	mustExec(t, c1, `INSERT INTO items (id, note) VALUES (2, 'x')`)
