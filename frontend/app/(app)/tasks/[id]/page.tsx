@@ -11,11 +11,12 @@ import { SegmentedTabs } from "@nayanjaiswal1/kit/ui/segmented-tabs";
 import { Button } from "@nayanjaiswal1/kit/ui/button";
 import { DeleteButton } from "@/components/delete-button";
 import { RelativeTime } from "@/components/relative-time";
-import type { AgentKey, Page, TaskChanges, TaskDetail, TaskEvent, TaskSummary } from "@/lib/types";
+import type { AgentKey, Page, RunnerPage, TaskChanges, TaskDetail, TaskEvent, TaskSummary } from "@/lib/types";
 import { deleteTask } from "../actions";
 import { UUID } from "../ids";
 import { usableKeys } from "../../settings/coding-agents/rules";
 import { missingSecretNames } from "../../projects/[slug]/secrets/names";
+import { runnersFull } from "../settings-form";
 import { ASK_DELETE_TEXT, openable, waking } from "../sleep";
 import { RepoRef, TaskStateChip } from "../state";
 import { forkWaiting, prChipLabel, prHeaderTitle } from "../pull-request";
@@ -52,6 +53,9 @@ export default async function TaskPage({ params, searchParams }: Props) {
   const asleep = task.state === "asleep" && !deleting;
   const wakingUp = waking(task.state, task.detail);
   const missingSecrets = task.state === "failed" && task.project ? missingSecretNames(task.detail) : [];
+  // Why a queued task waits. A failure only leaves the plain "Queued".
+  const runners = task.state === "queued" ? await apiTry<RunnerPage>("/api/runners") : null;
+  const full = Boolean(runners?.ok && runners.data && runnersFull(runners.data));
   const approval = task.state === "needs_approval" && task.config && !task.config.approved ? task.config : null;
   const canChat = task.can_message && !deleting && !closed;
   const pr = task.pull_request;
@@ -142,7 +146,7 @@ export default async function TaskPage({ params, searchParams }: Props) {
             task.title
           )
         }
-        badge={<TaskStateChip state={task.state} detail={task.detail} />}
+        badge={<TaskStateChip state={task.state} detail={task.detail} runnersFull={full} />}
         icon={<span className="font-mono text-xl text-muted-foreground tabular-nums sm:text-2xl">#{task.number}</span>}
         meta={
           <p className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">

@@ -13,9 +13,12 @@ const STATE: Record<TaskState, { label: string; className: string }> = {
   closed: { label: "Closed", className: "chip-muted" },
 };
 
-/** Task state as a dot plus a word, never colour alone. detail: an asleep task waking up says so. */
-export function TaskStateChip({ state, detail = "" }: { state: TaskState; detail?: string }) {
-  const s = STATE[state];
+/**
+ * Task state as a dot plus a word, never colour alone. detail: an asleep task waking up says so.
+ * runnersFull: a queued task says it waits for a slot.
+ */
+export function TaskStateChip({ state, detail = "", runnersFull = false }: { state: TaskState; detail?: string; runnersFull?: boolean }) {
+  const s = state === "queued" && runnersFull ? { label: "Waiting for a slot", className: "chip-warning" } : STATE[state];
   const up = waking(state, detail);
   return (
     <span className={`chip ${up ? "chip-primary" : s.className}`}>
