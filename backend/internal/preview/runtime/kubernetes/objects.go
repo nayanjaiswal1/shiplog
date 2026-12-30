@@ -109,6 +109,8 @@ wget -q -O - "$CODE_URL" | tar xzf - --strip-components=1 -C ` + codeDir + `
 // A failed tar (no pipefail in sh) leaves a truncated gzip, which the
 // runner's check refuses. ponytail: a file name with a newline breaks the
 // line-based lists; the runner's check then refuses or misses that file.
+// Folders get u+rwx: Go's module cache is read-only, and busybox tar cannot
+// unpack files into a read-only folder, nor rm empty one.
 const uploadScript = `set -e
 export LC_ALL=C
 curl -fsS "$CODE_URL" | tar tzf - > /tmp/code-names
@@ -117,6 +119,7 @@ cd ` + packDir + `/code
 find . ! -type d | sed 's|^\./||' | sort -u > /tmp/all-files
 comm -23 /tmp/all-files /tmp/code-files | sed 's|^|code/|' > /tmp/pack-list
 echo home >> /tmp/pack-list
+find ` + packDir + `/home -type d ! -perm -u=rwx -exec chmod u+rwx {} +
 tar czf - -C ` + packDir + ` -T /tmp/pack-list | curl -fsS -X POST -T - -H 'Content-Type: application/gzip' "$UPLOAD_URL"
 `
 
