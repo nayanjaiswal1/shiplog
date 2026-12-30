@@ -37,8 +37,8 @@ func ephemeralMiB(lim runtime.Limits) int { return lim.DiskMiB - claimMiB(lim) }
 // prepared archive's home/ once. ponytail: a pod killed while holding the
 // lock leaves it; delete the task to recover. Upgrade: lock with a timestamp.
 const volumeScript = `set -eu
-prep() { # unpack the 1b prepared archive (top folders code/ and home/) into $1
-  rm -rf "$1" && mkdir -p "$1" && wget -q -O - "$PREPARED_URL" | tar xzf - -C "$1"
+prep() { # unpack the 1b prepared archive (top folders code/ and home/) into $1, but for the folder $2
+  rm -rf "$1" && mkdir -p "$1" && wget -q -O - "$PREPARED_URL" | tar xzf - -C "$1" --exclude "$2"
 }
 ready() {
   [ -f /vol/.code-ready ] && { [ -z "${CODE_VERSION:-}" ] || [ "$(cat /vol/.code-ready)" = "$CODE_VERSION" ]; }
@@ -49,20 +49,20 @@ if ! ready; then
     rm -f /vol/.code-ready
     rm -rf /vol/code && mkdir /vol/code
     if [ -n "${PREPARED_URL:-}" ]; then
-      prep /vol/.prep-code
+      prep /vol/.prep-code home
       if [ -d /vol/.prep-code/code ]; then cp -a /vol/.prep-code/code/. /vol/code/; fi
       rm -rf /vol/.prep-code
     fi
     wget -q -O - "$CODE_URL" | tar xzf - --strip-components=1 -C /vol/code
     printf '%s' "${CODE_VERSION:-}" > /vol/.code-ready && rmdir /vol/.code-lock
   else
-    i=0; while ! ready; do i=$((i+1)); if [ $i -gt 600 ]; then echo "code: another pod holds the lock for 10 minutes" >&2; exit 1; fi; sleep 1; done
+    i=0; while ! ready; do i=$((i+1)); if [ $i -gt 1800 ]; then echo "code: another pod holds the lock for 30 minutes" >&2; exit 1; fi; sleep 1; done
   fi
 fi
 if [ "${PERSISTENT_HOME:-}" = 1 ]; then h="/vol/home/$SERVICE"; else h=/pack/home; fi
 mkdir -p "$h"
 if [ -n "${PREPARED_URL:-}" ] && [ ! -f "$h/.shiplog-home-ready" ]; then
-  prep "/vol/.prep-$HOSTNAME"
+  prep "/vol/.prep-$HOSTNAME" code
   if [ -d "/vol/.prep-$HOSTNAME/home" ]; then cp -a "/vol/.prep-$HOSTNAME/home/." "$h/"; fi
   rm -rf "/vol/.prep-$HOSTNAME"
 fi
@@ -162,7 +162,7 @@ func (p podParts) volumeContainer() *corev1ac.ContainerApplyConfiguration {
 		WithCommand("sh", "-c", volumeScript).
 		WithEnv(envs...).
 		WithVolumeMounts(mounts...).
-		WithResources(resources(p.initMem(), p.initCPU(), min(50, p.initCPU()), p.sh.DiskMiB, min(64, p.sh.DiskMiB))))
+		WithResources(p.unpackResources()))
 }
 
 // serviceMounts are the app container's volumes: the code volume's "code"

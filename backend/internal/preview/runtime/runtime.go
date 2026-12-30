@@ -145,6 +145,9 @@ type Status struct {
 	// a registry refused once ("web: ImagePullBackOff: node:22"); they matter
 	// only when a service is still not ready after its ready_timeout.
 	Waiting []string
+	// Unpacking: a service's pod still fetches and unpacks its code and
+	// packages; its ready_timeout has not begun.
+	Unpacking bool
 	// Jobs are the task's Jobs by name; a Job that is still running has a
 	// zero JobStatus, one that does not exist has no entry.
 	Jobs map[string]JobStatus

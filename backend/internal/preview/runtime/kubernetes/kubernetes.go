@@ -609,6 +609,7 @@ func (r *Runtime) Status(ctx context.Context, namespace string) (runtime.Status,
 		if p.Labels[labelJob] == "" && asleep[p.Labels[runtime.LabelService]] {
 			continue
 		}
+		st.Unpacking = st.Unpacking || p.Labels[labelJob] == "" && p.DeletionTimestamp == nil && unpacking(&p)
 		for _, m := range podProblems(&p) {
 			if m.retried {
 				st.Waiting = append(st.Waiting, m.text)
@@ -622,6 +623,13 @@ func (r *Runtime) Status(ctx context.Context, namespace string) (runtime.Status,
 	slices.Sort(st.Waiting)
 	st.Waiting = slices.Compact(st.Waiting)
 	return st, nil
+}
+
+// unpacking reports a pod whose code init container runs.
+func unpacking(p *corev1.Pod) bool {
+	return slices.ContainsFunc(p.Status.InitContainerStatuses, func(c corev1.ContainerStatus) bool {
+		return c.Name == "code" && c.State.Running != nil
+	})
 }
 
 // portless reports a Port 0 service's Deployment: its app container has no

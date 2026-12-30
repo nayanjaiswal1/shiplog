@@ -235,6 +235,7 @@ func (f *fakeAPI) last() runnerapi.StateReport {
 // fakeRuntime is an in-memory runtime.Runtime. Every Job in a namespace's
 // last Spec exists, with the status set in jobs (zero: running).
 type fakeRuntime struct {
+	unpacking bool
 	mu        sync.Mutex
 	ensured   []runtime.Spec
 	last      map[string]runtime.Spec // by namespace
@@ -289,7 +290,7 @@ func (f *fakeRuntime) Status(_ context.Context, ns string) (runtime.Status, erro
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.statuses++
-	st := runtime.Status{Exists: f.exists[ns], Ready: map[string]bool{"web": f.ready}, Problems: f.problems, Jobs: map[string]runtime.JobStatus{}}
+	st := runtime.Status{Exists: f.exists[ns], Ready: map[string]bool{"web": f.ready}, Problems: f.problems, Unpacking: f.unpacking, Jobs: map[string]runtime.JobStatus{}}
 	for _, s := range f.last[ns].Services {
 		// Asleep scales every service but NoCode ones to zero.
 		st.Ready[s.Name] = f.ready && !f.notReady[s.Name] && (!f.last[ns].Asleep || s.NoCode)
@@ -510,6 +511,22 @@ func TestNotReadyInTimeFails(t *testing.T) {
 	if _, ok := r.opt.Routes.Lookup(host); ok {
 		t.Fatal("route kept for a failed task")
 	}
+}
+
+// Unpacking gigabytes of packages does not use up ready_timeout.
+func TestUnpackingHoldsReadyTimeout(t *testing.T) {
+	r, api, rt := setup(t, repo(t, goodYAML))
+	rt.unpacking = true
+	r.handle(testCtx(t), runnerapi.PollResponse{Instance: inst, Tasks: []runnerapi.Task{pollTask(runnerapi.StateQueued, runnerapi.DesiredRunning, 1, hash(goodYAML))}})
+	eventually(t, "starting", func() bool { s := api.states(); return len(s) > 0 && s[len(s)-1] == "starting" })
+	time.Sleep(1500 * time.Millisecond) // the service has 1s
+	if s := api.last().State; s != "starting" {
+		t.Fatalf("%s while unpacking", s)
+	}
+	rt.mu.Lock()
+	rt.unpacking = false
+	rt.mu.Unlock()
+	eventually(t, "failed", func() bool { return api.last().State == "failed" })
 }
 
 func TestFailedConfig(t *testing.T) {

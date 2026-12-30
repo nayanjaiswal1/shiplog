@@ -438,12 +438,19 @@ func (p podParts) podSpec() *corev1ac.PodSpecApplyConfiguration {
 			WithCommand("sh", "-c", codeScript).
 			WithEnv(envs...).
 			WithVolumeMounts(mounts...).
-			WithResources(resources(p.initMem(), p.initCPU(), min(50, p.initCPU()), p.sh.DiskMiB, min(64, p.sh.DiskMiB)))))
+			WithResources(p.unpackResources())))
 		vols = append([]*corev1ac.VolumeApplyConfiguration{
 			corev1ac.Volume().WithName("code").WithEmptyDir(corev1ac.EmptyDirVolumeSource().WithSizeLimit(mib(p.sh.DiskMiB))),
 		}, vols...)
 	}
 	return hardenedPod(corev1ac.PodSpec()).WithInitContainers(inits...).WithVolumes(vols...)
+}
+
+// unpackResources are the code init container's: gigabytes of packages to
+// unpack, so it gets the pod's whole CPU share and room for the page cache. It ends before the main
+// container starts, so that adds nothing to the pod's limits.
+func (p podParts) unpackResources() *corev1ac.ResourceRequirementsApplyConfiguration {
+	return resources(min(512, p.memMiB), p.sh.CPUMilli, min(50, p.sh.CPUMilli), p.sh.DiskMiB, min(64, p.sh.DiskMiB))
 }
 
 // mainResources are the limits of a container running the project's

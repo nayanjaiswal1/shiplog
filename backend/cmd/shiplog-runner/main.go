@@ -300,7 +300,7 @@ func run() error {
 		// No read or write timeout on the proxy: WebSockets and dev-server
 		// streams stay open.
 		{Addr: s.proxyAddr, Handler: proxy.New(routes, strings.HasPrefix(s.previewURL, "https://")), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute},
-		{Addr: s.codeAddr, Handler: r.CodeHandler(), ReadHeaderTimeout: 10 * time.Second, WriteTimeout: 10 * time.Minute},
+		{Addr: s.codeAddr, Handler: r.CodeHandler(), ReadHeaderTimeout: 10 * time.Second, WriteTimeout: 30 * time.Minute},
 		{Addr: s.healthAddr, Handler: r.HealthHandler(), ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second},
 		// No write timeout: model answers stream for minutes.
 		{Addr: s.gatewayAddr, Handler: gw, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute},
