@@ -26,6 +26,7 @@ Answer with the YAML file only: no prose, no explanation, no code fence.
 | `prepare.run` | no | List of install commands (at most 20), run once and kept, such as `npm ci` or `go mod download`. |
 | `prepare.watch` | no | Repo files whose change needs a new install, such as lock files. |
 | `prepare.secrets` | no | Names of project secrets given to `prepare` only (for private packages). |
+| `prepare.private_repos` | no | Private GitHub repos (`owner/name`, same owner as this repo) its packages come from; `prepare` can then read them with git. Prefer it to a token in `prepare.secrets`. |
 | `services.<name>` | yes, 1 to 8 | `<name>`: lowercase letters, digits and dashes, starting with a letter. |
 | `services.<name>.run` | yes | The command that keeps running, with live reload. |
 | `services.<name>.port` | yes | The port it listens on inside the container. |

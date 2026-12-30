@@ -22,7 +22,7 @@ const MaxPrepared = 2 << 30
 // upload is the prepared archive a task's running prepare Job may send.
 type upload struct {
 	path    string            // where the archive goes once checked
-	secrets map[string]string // prepare.secrets given to the Job, by name
+	secrets map[string]string // prepare.secrets and repo tokens given to the Job, by name
 
 	mu      sync.Mutex
 	busy    bool

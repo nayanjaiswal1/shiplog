@@ -33,7 +33,7 @@ An AI agent runs commands that nobody checked first, on code that may contain hi
 | Escape to the host | Non-root, no capabilities, no new privileges, default seccomp, no Docker socket, no Kubernetes token, no host folders | Test lists the container's settings |
 | The runner damages other apps in the cluster | A narrow role, plus an admission policy that limits it to its own namespaces | Test tries to change another namespace |
 | Reaching the local network, other apps or cloud metadata | Outgoing rules; the preview does not start without them | Test connects from inside |
-| Stealing a GitHub token | It is never in a task container. Work leaves as a git bundle made without a token; a clean throwaway Job with no code and no code volume pushes it. The push token is only in that Job's Secret, never logged, in an event or on disk. | Runner test: the push Job has no code and the token only in its Secret. Cluster test searches environment, files and process list |
+| Stealing a GitHub token | It is never in a task container, but for read-only tokens of the repos an admin approved in `prepare.private_repos`, which only the base branch's `prepare` gets. Work leaves as a git bundle made without a token; a clean throwaway Job with no code and no code volume pushes it. The push token is only in that Job's Secret, never logged, in an event or on disk. | Runner test: the push Job has no code and the token only in its Secret. Cluster test searches environment, files and process list |
 | Tricking git into running a program with the token | The token is never used with the agent's `.git` folder. The push Job fetches the bundle into a fresh repo, with no hooks, `GIT_CONFIG_NOSYSTEM=1` and a fresh `HOME`. | Push script test with a hostile hook and `core.fsmonitor`; cluster test with a hostile hook |
 | A forged history in the bundle | The bundle's root must be `shiplog-base`. Only its first-parent commits are replayed, as diffs, onto the base commit fetched from GitHub. | Push script test |
 | Someone else fetches the bundle | Served only at a URL with a secret derived for that push; deleted when the push ends | Runner test |
@@ -120,6 +120,7 @@ Rules for the CLI login:
 | Secret | Created | Removed |
 |---|---|---|
 | Clone token | by the API for each fetch into the runner's bare repo cache: one repo, Contents read; in the runner's memory only, given to git through its environment (never argv, a file, a log or a task container) | expires within an hour; dropped after the fetch |
+| Private repo token | by the API when a base-branch `prepare` starts, for each repo in the approved `prepare.private_repos`: one repo, Contents read; in that Job's Secret and environment only | expires within an hour; the Job and its Secret are deleted when it ends |
 | Push token | by the API for each push: one repo, Contents write, at most one hour; only in the push Job's Secret | revoked when the push ends; the Job and its Secret are deleted |
 | PR token | by the API for PR calls: one repo, Pull requests only; kept in the API's memory | unused 5 minutes before it expires |
 | Workspace bundle | for each push, in the runner's cache (no token in it) | deleted when the push ends |

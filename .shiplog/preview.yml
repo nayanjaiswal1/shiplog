@@ -9,18 +9,10 @@ version: 1
 
 prepare:
   run:
-    # kit is private: point git at KIT_READ_TOKEN through the environment,
-    # never a file (docs/tasks/config.md, "Private packages").
-    - >-
-      export GOPRIVATE='github.com/nayanjaiswal1/*' GIT_CONFIG_COUNT=2
-      GIT_CONFIG_KEY_0="url.https://x-access-token:${KIT_READ_TOKEN}@github.com/nayanjaiswal1/.insteadOf"
-      GIT_CONFIG_VALUE_0=https://github.com/nayanjaiswal1/
-      GIT_CONFIG_KEY_1="url.https://x-access-token:${KIT_READ_TOKEN}@github.com/nayanjaiswal1/.insteadOf"
-      GIT_CONFIG_VALUE_1=ssh://git@github.com/nayanjaiswal1/
     - (cd backend && go mod download)
     - (cd frontend && bun install --frozen-lockfile)
   watch: [backend/go.sum, frontend/bun.lock]
-  secrets: [KIT_READ_TOKEN]
+  private_repos: [nayanjaiswal1/kit]
 
 services:
   backend:

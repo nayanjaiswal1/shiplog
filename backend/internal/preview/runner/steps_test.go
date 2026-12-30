@@ -341,7 +341,7 @@ func TestPoisonedCache(t *testing.T) {
 		defer api.mu.Unlock()
 		for _, rep := range api.byTask[taskID] {
 			for _, e := range rep.Events {
-				if e.Message == "Installing packages; prepare.secrets are given only to previews of main" {
+				if e.Message == "Installing packages; prepare.secrets and private_repos are given only to previews of main" {
 					return true
 				}
 			}

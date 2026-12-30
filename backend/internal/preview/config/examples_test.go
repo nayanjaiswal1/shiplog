@@ -63,10 +63,10 @@ func TestNotesSampleConfig(t *testing.T) {
 
 func TestShiplogOwnConfig(t *testing.T) {
 	c := parseFile(t, "../../../../.shiplog/preview.yml")
-	if c.Prepare == nil || !slices.Equal(c.Prepare.Secrets, []string{"KIT_READ_TOKEN"}) {
+	if c.Prepare == nil || !slices.Equal(c.Prepare.PrivateRepos, []string{"nayanjaiswal1/kit"}) {
 		t.Fatalf("prepare %+v", c.Prepare)
 	}
-	if got := strings.Join(c.SecretNames(), ","); got != "KIT_READ_TOKEN" {
+	if got := strings.Join(c.SecretNames(), ","); got != "" {
 		t.Fatalf("secret names %q", got)
 	}
 	if got := publicServices(c); !slices.Equal(got, []string{"frontend"}) {

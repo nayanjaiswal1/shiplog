@@ -103,6 +103,23 @@ func (c *Client) Secrets(ctx context.Context, taskID string, req runnerapi.Secre
 	return out, nil
 }
 
+// RepoTokens asks for read-only tokens for the approved config's
+// prepare.private_repos.
+func (c *Client) RepoTokens(ctx context.Context, taskID string, req runnerapi.RepoTokensRequest) (runnerapi.RepoTokens, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	var out runnerapi.RepoTokens
+	res, err := c.do(ctx, http.MethodPost, taskPath(runnerapi.PathRepoTokens, taskID), req)
+	if err != nil {
+		return out, fmt.Errorf("private repo tokens: %w", err)
+	}
+	defer res.Body.Close()
+	if err := json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&out); err != nil {
+		return out, fmt.Errorf("private repo tokens: decode answer: %w", err)
+	}
+	return out, nil
+}
+
 func taskPath(p, id string) string { return strings.Replace(p, "{id}", url.PathEscape(id), 1) }
 
 // do sends one request and returns the response only for a 2xx status.

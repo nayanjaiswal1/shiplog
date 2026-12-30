@@ -18,6 +18,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/nayanjaiswal1/shiplog/backend/internal/manifest"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/runnerapi"
 )
 
@@ -39,6 +40,7 @@ const (
 	maxReadyPathLen = 1024
 	maxPrepareRuns  = 20
 	maxPrepareSecr  = 20
+	maxPrivateRepos = 10
 	maxWatch        = 50
 	maxSeedFiles    = 50
 )
@@ -471,6 +473,27 @@ func (p *parser) prepare(f field) *Prepare {
 			out.Secrets = p.unique(e.val.Line, k, list, func(n string) string {
 				if !runnerapi.ValidSecretName(n) {
 					return "is not a valid secret name: A-Z, 0-9 and _, starting with a letter (max 100)"
+				}
+				return ""
+			})
+		case "private_repos":
+			list, ok := p.strs(e, k, false)
+			if !ok {
+				continue
+			}
+			if len(list) > maxPrivateRepos {
+				p.fail(e.val.Line, k, "at most %d repos, got %d", maxPrivateRepos, len(list))
+				continue
+			}
+			seen := map[string]bool{}
+			out.PrivateRepos = p.unique(e.val.Line, k, list, func(n string) string {
+				if !manifest.ValidRepo(n) || strings.HasSuffix(strings.ToLower(n), ".git") {
+					return "is not a repo: use owner/name"
+				}
+				if l := strings.ToLower(n); seen[l] {
+					return "is listed twice"
+				} else {
+					seen[l] = true
 				}
 				return ""
 			})

@@ -47,6 +47,10 @@ type Prepare struct {
 	Run     []string // shell commands, run in order from the repo root
 	Watch   []string // clean repo paths (files or folders) whose content keys the image
 	Secrets []string // project secret names given to prepare only, sorted
+	// PrivateRepos are other repos ("owner/name", as spelled in the file)
+	// prepare may read: shiplog's GitHub App mints a read-only token for
+	// each, so no token is stored. Sorted.
+	PrivateRepos []string
 }
 
 // Data are the task's own data services.
