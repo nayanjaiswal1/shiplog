@@ -98,7 +98,7 @@ export default async function TaskPage({ params, searchParams }: Props) {
       </div>
       {task.events.length === 0 ? (
         <EmptyState icon={<History />} title={task.runner ? "No events yet" : "Waiting for a runner"}>
-          {task.runner ? "The runner reports each step here as it works." : "The task starts as soon as one of the workspace's runners picks it up."}
+          {task.runner ? "The runner reports each step here as it works." : "The task starts as soon as one of the workspace's runners has a free slot. A failed task keeps its slot until you delete it."}
         </EmptyState>
       ) : (
         <ol className="timeline px-4 py-3" aria-live="polite">
