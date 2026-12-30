@@ -21,7 +21,7 @@ const memory = (n: number | null) => (n === null ? "no limit" : formatMiB(n));
 function UsageLines({ usage, limits }: { usage: TaskUsage; limits: TaskLimits | Omit<TaskLimits, "max_queued"> }) {
   return (
     <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1.5 text-sm tabular-nums">
-      <dt className="text-muted-foreground">Running</dt>
+      <dt className="text-muted-foreground">Slots in use</dt>
       <dd>
         {usage.running} of {count(limits.max_running)}
       </dd>
@@ -124,7 +124,7 @@ export default async function TaskLimitsPage({ searchParams }: { searchParams: P
               <thead>
                 <tr>
                   <th scope="col">Person</th>
-                  <th scope="col">Running</th>
+                  <th scope="col">Slots in use</th>
                   <th scope="col">Memory</th>
                   <th scope="col">Queued</th>
                   <th scope="col">Changed</th>
@@ -141,7 +141,7 @@ export default async function TaskLimitsPage({ searchParams }: { searchParams: P
                     <td className="min-w-0">
                       <span className="truncate font-medium">@{p.user.login}</span>
                     </td>
-                    <td data-label="Running" className="tabular-nums">
+                    <td data-label="Slots in use" className="tabular-nums">
                       {p.usage.running} of {count(p.limits.max_running)}
                     </td>
                     <td data-label="Memory" className="tabular-nums">

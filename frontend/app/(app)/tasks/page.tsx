@@ -113,7 +113,8 @@ export default async function TasksPage({ searchParams }: { searchParams: Promis
   const empty = page.items.length === 0 && !cursor && !filtered;
   // Usable runners (contracts m4 §5.3): the workspace's own, and the install's when it allows them.
   const noRunner = !hasUsableRunner(runners);
-  const waitingForSlot = page.items.some((t) => t.state === "queued") && runnersFull(runners);
+  const full = runnersFull(runners);
+  const waitingForSlot = full && page.items.some((t) => t.state === "queued");
   const leftovers = manage ? runners.items.reduce((n, r) => n + (r.leftovers?.length ?? 0), 0) : 0;
   const view = limits.ok ? limits.data : undefined;
   // The page renders the button in one of two places; only one asks for the dialog to open.
@@ -140,7 +141,7 @@ export default async function TasksPage({ searchParams }: { searchParams: Promis
         meta={
           view ? (
             <p className="text-sm text-muted-foreground tabular-nums">
-              {view.usage.running} running · {formatMiB(view.usage.memory_mib)} of{" "}
+              {view.usage.running} {view.usage.running === 1 ? "slot" : "slots"} in use · {formatMiB(view.usage.memory_mib)} of{" "}
               {view.workspace.max_memory_mib === null ? "no limit" : formatMiB(view.workspace.max_memory_mib)}
               {" · "}
               <Link href="/settings/limits">Task limits</Link>
@@ -282,7 +283,7 @@ export default async function TasksPage({ searchParams }: { searchParams: Promis
                   </td>
                   <td data-label="State">
                     <span className="flex flex-col items-end gap-1 sm:items-start">
-                      <TaskStateChip state={t.state} detail={t.detail} />
+                      <TaskStateChip state={t.state} detail={t.detail} runnersFull={full} />
                       {sleptTooLong(t, now) ? (
                         <span className="chip chip-warning" title={ASK_DELETE_TEXT}>
                           <Moon aria-hidden className="size-3" />
