@@ -149,7 +149,7 @@ func (s *Service) changeSecret(ctx context.Context, cur workspaces.Current, user
 		return err
 	}
 	if _, err := tx.Exec(ctx,
-		`UPDATE tasks SET generation = nextval('task_generation_seq'), updated_at = now() WHERE project_id = $1 AND state <> 'closed'`,
+		`UPDATE tasks SET `+wakeTask+` WHERE project_id = $1 AND state <> 'closed'`,
 		projectID); err != nil {
 		return fmt.Errorf("tasks: wake tasks: %w", err)
 	}

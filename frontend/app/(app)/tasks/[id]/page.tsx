@@ -102,7 +102,7 @@ export default async function TaskPage({ params, searchParams }: Props) {
       </div>
       {task.events.length === 0 ? (
         <EmptyState icon={<History />} title={task.runner ? "No events yet" : "Waiting for a runner"}>
-          {task.runner ? "The runner reports each step here as it works." : "The task starts as soon as one of the workspace's runners has a free slot. A failed task keeps its slot until you delete it."}
+          {task.runner ? "The runner reports each step here as it works." : "The task starts as soon as one of the workspace's runners has a free slot."}
         </EmptyState>
       ) : (
         <ol className="timeline px-4 py-3" aria-live="polite">
@@ -327,7 +327,10 @@ export default async function TaskPage({ params, searchParams }: Props) {
                 </p>
               ) : (
                 <p className="text-muted-foreground">
-                  Not picked up yet. <Link href="/settings/runners">See runners</Link>
+                  {task.state === "failed"
+                    ? "It failed before it was ready, so its slot was freed. It queues again by itself when you change the project's secrets."
+                    : "Not picked up yet."}{" "}
+                  <Link href="/settings/runners">See runners</Link>
                 </p>
               )}
             </div>

@@ -697,6 +697,12 @@ func (s *Service) checkQueue(ctx context.Context, q querier, workspaceID, userID
 // queuedTask is "a person's task waiting for a runner" (contracts m3 §5.4).
 const queuedTask = `kind = 'task' AND state = 'queued' AND desired = 'running' AND runner_id IS NULL`
 
+// wakeTask is the SET list that makes a task's runner look at it again. A
+// failed task that gave its slot back has no runner: it queues again.
+const wakeTask = `generation = nextval('task_generation_seq'), updated_at = now(),
+	detail = CASE WHEN state = 'failed' AND runner_id IS NULL THEN '' ELSE detail END,
+	state = CASE WHEN state = 'failed' AND runner_id IS NULL THEN 'queued' ELSE state END`
+
 // backendUsers is the SQL condition "task ut uses the backend <id>": a
 // UI-only task that is not closed and still wanted.
 func backendUsers(id string) string {
@@ -1035,7 +1041,7 @@ func (s *Service) Approve(ctx context.Context, cur workspaces.Current, userID, s
 		return fmt.Errorf("tasks: approve: %w", err)
 	}
 	if _, err := tx.Exec(ctx,
-		`UPDATE tasks SET generation = nextval('task_generation_seq'), updated_at = now() WHERE project_id = $1 AND state <> 'closed'`,
+		`UPDATE tasks SET `+wakeTask+` WHERE project_id = $1 AND state <> 'closed'`,
 		p.ID); err != nil {
 		return fmt.Errorf("tasks: wake tasks: %w", err)
 	}

@@ -723,7 +723,9 @@ func (s *Service) runnerTasks(ctx context.Context, runnerID string) ([]runnerapi
 		        COALESCE((SELECT array_agg(c.sha256 ORDER BY c.sha256) FROM preview_configs c
 		                  WHERE c.project_id = t.project_id AND c.approved_at IS NOT NULL), '{}'),
 		        t.kind, t.settings, COALESCE(t.backend_task_id::text, ''), t.pr_fork, tp.id, tp.status, tp.branch, t.pushed_sha = '',
-		        t.namespace
+		        t.namespace,
+		        t.state = 'failed' AND t.ready_at IS NULL AND t.kind <> 'backend'
+		          AND NOT EXISTS (SELECT 1 FROM task_messages m WHERE m.task_id = t.id AND m.status <> 'queued')
 		 FROM tasks t
 		 LEFT JOIN task_pushes tp ON tp.task_id = t.id AND tp.status IN ('queued', 'running') AND t.desired = 'running'
 		 WHERE t.runner_id = $1 AND t.state <> 'closed' ORDER BY t.created_at, t.id`, runnerID)
@@ -744,7 +746,7 @@ func (s *Service) runnerTasks(ctx context.Context, runnerID string) ([]runnerapi
 		if err := r.Scan(&x.t.ID, &x.t.Number, &x.t.Generation, &x.t.Desired, &x.t.State, &x.t.Repo, &x.t.Ref, &x.t.Commit,
 			&x.t.Project, &x.t.BaseBranch, &x.t.PreviewHost, &x.enc, &x.t.ApprovedConfigs,
 			&x.t.Kind, &x.t.Settings, &x.t.BackendID, &x.t.Fork, &x.pushID, &x.pushStatus, &x.pushBranch, &x.newBranch,
-			&x.t.Namespace); err != nil {
+			&x.t.Namespace, &x.t.Release); err != nil {
 			return x, err
 		}
 		if x.pushID != nil {
@@ -845,6 +847,9 @@ func (s *Service) Report(ctx context.Context, c caller, taskID string, rep runne
 		return fmt.Errorf("tasks: begin report: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	if rep.ReleasedGen != 0 && rep.State != runnerapi.StateFailed {
+		return badReport("only a failed task is released")
+	}
 	var state, desired, namespace string
 	var projectID *string
 	var hasPR bool
@@ -906,9 +911,19 @@ func (s *Service) Report(ctx context.Context, c caller, taskID string, rep runne
 		        closed_at = CASE WHEN $2 = 'closed' THEN now() ELSE closed_at END,
 		        choices = COALESCE($5::jsonb, choices), disk_used_mib = COALESCE($6::int, disk_used_mib),
 		        asleep_since = CASE WHEN $2 = 'asleep' THEN COALESCE(asleep_since, now()) END,
-		        namespace = CASE WHEN $7 = '' THEN namespace ELSE $7 END
+		        namespace = CASE WHEN $7 = '' THEN namespace ELSE $7 END,
+		        ready_at = CASE WHEN $2 = 'ready' THEN COALESCE(ready_at, now()) ELSE ready_at END
 		 WHERE id = $1`, taskID, rep.State, rep.Detail, cfgSHA, choices, disk, rep.Namespace); err != nil {
 		return fmt.Errorf("tasks: update state: %w", err)
+	}
+	if rep.ReleasedGen != 0 && state == runnerapi.StateFailed {
+		if _, err := tx.Exec(ctx,
+			`UPDATE tasks SET runner_id = NULL, namespace = '',
+			        detail = CASE WHEN generation > $2 THEN '' ELSE detail END,
+			        state = CASE WHEN generation > $2 THEN 'queued' ELSE state END
+			 WHERE id = $1 AND ready_at IS NULL`, taskID, rep.ReleasedGen); err != nil {
+			return fmt.Errorf("tasks: release: %w", err)
+		}
 	}
 	// Sleeping and waking keep the link working: the comment stays "live".
 	wake := state == runnerapi.StateAsleep && rep.State == runnerapi.StateReady

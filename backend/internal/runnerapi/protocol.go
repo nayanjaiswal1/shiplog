@@ -152,6 +152,10 @@ type Task struct {
 	// Milestone 6. Namespace is the one the runner reported for the task
 	// (an adopted waiting workspace); "" = runtime.Namespace(instance, ID).
 	Namespace string `json:"namespace"`
+	// Release: the task failed before it was ever ready. The runner removes
+	// what it made for it and reports StateReport.ReleasedGen, which takes
+	// the task off the runner and frees its slot.
+	Release bool `json:"release"`
 }
 
 // StateReport is sent by the runner whenever a task's state changes or it
@@ -173,6 +177,10 @@ type StateReport struct {
 	// stores it only while the task's stored one is "" or the same, and
 	// only before the task's first StateStarting (400 otherwise).
 	Namespace string `json:"namespace,omitempty"`
+	// ReleasedGen, with StateFailed, is the generation of a Release task
+	// whose namespace and data are gone (0 = not released). A task changed
+	// since then goes back to the queue at once.
+	ReleasedGen int64 `json:"released_gen,omitempty"`
 }
 
 // Config is a preview.yml body and its sha256 (hex).

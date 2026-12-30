@@ -163,6 +163,10 @@ type taskState struct {
 	idleFrom      time.Time  // the idle clock starts here (ready, woken)
 	begunAt       time.Time  // this runner started it (the ready event's time)
 	refresh       *refresh   // the project image's refresh Job, nil when none
+
+	releasing  bool  // failed before it was ever ready: remove it all, then give the slot back
+	releaseGen int64 // the generation that failed
+	released   bool  // the API took the task back (under Runner.mu)
 }
 
 // live reports a state whose preview runs or sleeps.
@@ -643,6 +647,8 @@ func (r *Runner) handle(ctx context.Context, resp runnerapi.PollResponse) {
 	r.mu.Lock()
 	for id, ts := range r.states {
 		nt, ok := next[id]
+		// Released, and claimed again before a poll without it: a new start.
+		ok = ok && !(ts.released && nt.State == runnerapi.StateQueued)
 		if (!ok || nt.Desired == runnerapi.DesiredDeleted) && ts.stopFetch != nil {
 			ts.stopFetch() // no use finishing a download nobody wants
 		}
@@ -781,6 +787,12 @@ func (r *Runner) reconcile(ctx context.Context, t task, ts *taskState) {
 		return
 	}
 	if blocked {
+		return
+	}
+	// Once begun, a release ends even when the task changes meanwhile: the
+	// API then queues it again.
+	if ts.releasing || (t.Release && ts.state == runnerapi.StateFailed && ts.doneGen == t.Generation) {
+		r.release(ctx, rt, t, ts, inst, ns)
 		return
 	}
 	if (ts.state == runnerapi.StateFailed || ts.state == runnerapi.StateNeedsApproval) && ts.doneGen == t.Generation {
@@ -1032,9 +1044,51 @@ func (r *Runner) reconcileDelete(ctx context.Context, rt runtime.Runtime, t task
 			return
 		}
 	}
+	if !r.remove(ctx, rt, t, ts, inst, ns, func(detail string) {
+		r.setState(ctx, t, ts, runnerapi.StateDeleting, cut(detail), "", nil)
+	}) {
+		return
+	}
+	if !r.setState(ctx, t, ts, runnerapi.StateClosed, "", "Preview removed", nil) {
+		r.after(ctx, r.retryAfter, t.ID, ts)
+	}
+}
+
+// release removes everything of a task that failed before it was ever ready
+// and gives its slot back; the API keeps the task and its error.
+func (r *Runner) release(ctx context.Context, rt runtime.Runtime, t task, ts *taskState, inst, ns string) {
+	r.mu.Lock()
+	released := ts.released
+	r.mu.Unlock()
+	if released {
+		return // until a poll without the task
+	}
+	if !ts.releasing {
+		ts.releasing, ts.releaseGen = true, t.Generation
+	}
+	if !r.remove(ctx, rt, t, ts, inst, ns, func(string) {}) {
+		return
+	}
+	if err := r.opt.API.Report(ctx, t.ID, runnerapi.StateReport{State: runnerapi.StateFailed, Detail: ts.detail, ReleasedGen: ts.releaseGen,
+		Events: []runnerapi.Event{{At: time.Now().UTC(), Level: "info", Message: "Removed its containers and freed its slot"}}}); err != nil {
+		if ctx.Err() == nil {
+			r.log.Warn("release a failed task", "task", t.ID, "error", err)
+		}
+		r.after(ctx, r.retryAfter, t.ID, ts)
+		return
+	}
+	r.mu.Lock()
+	ts.released = true
+	r.mu.Unlock()
+}
+
+// remove deletes the task's namespace, data and cached code, and reports
+// whether all of it is gone; when not, it comes back by itself. problem gets
+// what holds it after maxFailures.
+func (r *Runner) remove(ctx context.Context, rt runtime.Runtime, t task, ts *taskState, inst, ns string, problem func(detail string)) bool {
 	if r.turnBusy(t.ID) {
 		r.after(ctx, r.deleteRecheck, t.ID, ts) // the turn is stopped before the namespace goes
-		return
+		return false
 	}
 	nsEntry, nsListed := r.ledger.get(t.ID, runnerapi.ResourceNamespace, ns)
 	nsListed = nsListed && nsEntry.State != runnerapi.ResourceDeleted
@@ -1042,7 +1096,7 @@ func (r *Runner) reconcileDelete(ctx context.Context, rt runtime.Runtime, t task
 		if err := r.record(t, runnerapi.ResourceNamespace, ns, false, runnerapi.ResourceDeleting); err != nil {
 			r.log.Warn("record a delete in the cleanup ledger", "task", t.ID, "error", err)
 			r.after(ctx, r.deleteRecheck, t.ID, ts)
-			return
+			return false
 		}
 	}
 	gone, err := rt.Delete(ctx, ns)
@@ -1054,32 +1108,32 @@ func (r *Runner) reconcileDelete(ctx context.Context, rt runtime.Runtime, t task
 		ts.failures++
 		if ts.failures >= maxFailures {
 			// Show what holds it; keep trying.
-			r.setState(ctx, t, ts, runnerapi.StateDeleting, cut("could not delete namespace "+ns+": "+err.Error()), "", nil)
+			problem("could not delete namespace " + ns + ": " + err.Error())
 		}
 		r.after(ctx, r.deleteRecheck, t.ID, ts)
-		return
+		return false
 	}
 	if !ts.dataGone {
 		if err := r.deleteData(ctx, t, ts, inst); err != nil {
 			r.log.Warn("delete the task's data", "task", t.ID, "error", err)
 			ts.failures++
 			if ts.failures >= maxFailures {
-				r.setState(ctx, t, ts, runnerapi.StateDeleting, cut("could not delete "+err.Error()), "", nil)
+				problem("could not delete " + err.Error())
 			}
 			r.after(ctx, r.deleteRecheck, t.ID, ts)
-			return
+			return false
 		}
 		ts.dataGone, ts.failures = true, 0
 	}
 	if !gone {
 		r.after(ctx, r.deleteRecheck, t.ID, ts)
-		return
+		return false
 	}
 	if nsListed {
 		if err := r.record(t, runnerapi.ResourceNamespace, ns, false, runnerapi.ResourceDeleted); err != nil {
 			r.log.Warn("record a delete in the cleanup ledger", "task", t.ID, "error", err)
 			r.after(ctx, r.deleteRecheck, t.ID, ts)
-			return
+			return false
 		}
 	}
 	if err := r.cache.remove(t.ID); err != nil {
@@ -1088,9 +1142,7 @@ func (r *Runner) reconcileDelete(ctx context.Context, rt runtime.Runtime, t task
 	r.mu.Lock()
 	r.forget(t.ID)
 	r.mu.Unlock()
-	if !r.setState(ctx, t, ts, runnerapi.StateClosed, "", "Preview removed", nil) {
-		r.after(ctx, r.retryAfter, t.ID, ts)
-	}
+	return true
 }
 
 func (r *Runner) dropRoute(ts *taskState) {

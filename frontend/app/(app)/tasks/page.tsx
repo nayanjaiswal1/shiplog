@@ -184,7 +184,7 @@ export default async function TasksPage({ searchParams }: { searchParams: Promis
         <p className="alert-warning mb-4">
           <TriangleAlert aria-hidden className="mt-0.5 size-4 shrink-0 text-warning" />
           <span>
-            Queued tasks are waiting because every runner is full. A failed task keeps its slot until you delete it.{" "}
+            Queued tasks are waiting because every runner is full. A preview that failed after it was ready keeps its slot until you delete it.{" "}
             <Link href="/tasks?state=failed">See failed tasks</Link>
           </span>
         </p>

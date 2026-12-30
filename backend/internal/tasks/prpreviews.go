@@ -240,7 +240,7 @@ func (s *Service) syncPreview(ctx context.Context, tx pgx.Tx, workspaceID, proje
 		return enqueueComment(ctx, tx, id)
 	}
 	if _, err := tx.Exec(ctx,
-		`UPDATE tasks SET commit_sha = $2, pr_head_sha = $2, generation = nextval('task_generation_seq'), updated_at = now()
+		`UPDATE tasks SET commit_sha = $2, pr_head_sha = $2, `+wakeTask+`
 		 WHERE id = $1`, id, pr.HeadSHA); err != nil {
 		return fmt.Errorf("move pr preview: %w", err)
 	}
@@ -316,7 +316,7 @@ func (s *Service) ApproveCommit(ctx context.Context, cur workspaces.Current, use
 	}
 	if _, err := tx.Exec(ctx,
 		`UPDATE tasks SET commit_sha = pr_head_sha, pr_approved_sha = pr_head_sha, pr_approved_by = $2,
-		        generation = nextval('task_generation_seq'), updated_at = now() WHERE id = $1`, id, userID); err != nil {
+		        `+wakeTask+` WHERE id = $1`, id, userID); err != nil {
 		return fmt.Errorf("tasks: approve commit: %w", err)
 	}
 	if err := enqueueComment(ctx, tx, id); err != nil {
