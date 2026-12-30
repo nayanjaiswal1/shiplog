@@ -176,7 +176,9 @@ func (p *PG) BeginTemplate(ctx context.Context, name string, extensions []string
 	}
 	password := hex.EncodeToString(buf)
 	id := ident(name)
-	if err := p.execFormatted(ctx, `SELECT format('CREATE ROLE %s LOGIN PASSWORD %L', $1::text, $2::text)`, id, password); err != nil {
+	// CREATEROLE until FinishTemplate: migrations may make the roles they grant
+	// to. The server is the task's own container, so they reach no other task.
+	if err := p.execFormatted(ctx, `SELECT format('CREATE ROLE %s LOGIN CREATEROLE PASSWORD %L', $1::text, $2::text)`, id, password); err != nil {
 		return config.PostgresValues{}, fmt.Errorf("create template role %s: %w", name, err)
 	}
 	if err := p.createClosed(ctx, name, ""); err != nil {
@@ -246,7 +248,7 @@ func (p *PG) FinishTemplate(ctx context.Context, name string) error {
 		return err
 	}
 	id := ident(name)
-	if _, err := p.pool.Exec(ctx, "ALTER ROLE "+id+" NOLOGIN PASSWORD NULL"); err != nil {
+	if _, err := p.pool.Exec(ctx, "ALTER ROLE "+id+" NOLOGIN NOCREATEROLE PASSWORD NULL"); err != nil {
 		return fmt.Errorf("lock template role %s: %w", name, err)
 	}
 	if _, err := p.pool.Exec(ctx, `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
