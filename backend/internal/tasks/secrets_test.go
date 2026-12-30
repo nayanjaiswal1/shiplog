@@ -2,6 +2,7 @@ package tasks
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -13,6 +14,8 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/nayanjaiswal1/kit/db/dbtest"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/gitprovider"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/gitprovider/gitprovidertest"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/runnerapi"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/workspaces"
 )
@@ -197,6 +200,79 @@ func TestRunnerSecrets(t *testing.T) {
 	if _, err := ask(a, sha, "API_KEY"); !errors.As(err, &conflict) {
 		t.Fatalf("deleted task: %v", err)
 	}
+}
+
+func TestRunnerRepoTokens(t *testing.T) {
+	const yml = "version: 1\nprepare:\n  run: x\n  private_repos: [Acme/Kit]\nservices:\n  web: {run: x, port: 1, public: true}\n"
+	e := setup(t)
+	a, token := e.runner(t, e.owner, "a")
+	b, _ := e.runner(t, e.owner, "b")
+	id := e.create(t, e.owner, e.alice, "")
+	e.poll(t, a, 1)
+	ask := func(c caller, sha string) (runnerapi.RepoTokens, error) {
+		return e.s.RunnerRepoTokens(e.ctx, c, id, runnerapi.RepoTokensRequest{ConfigSHA256: sha})
+	}
+	var conflict errConflict
+	refused := func(name, want string, err error) {
+		t.Helper()
+		if !errors.As(err, &conflict) || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	unapproved := config(yml)
+	if err := e.s.Report(e.ctx, a, id, runnerapi.StateReport{State: "needs_approval", Config: unapproved}); err != nil {
+		t.Fatal(err)
+	}
+	fake := e.withGit(t)
+	_, err := ask(a, unapproved.SHA256)
+	refused("unapproved", "not approved", err)
+
+	sha := e.approved(t, a, id, yml)
+	if _, err := ask(b, sha); !errors.Is(err, ErrNotFound) {
+		t.Errorf("other runner: %v", err)
+	}
+	// The installation is another account's: its own repo named kit must
+	// not stand in for acme's.
+	dbtest.Exec(t, e.pool, `UPDATE workspaces SET github_account = 'mallory' WHERE id = $1`, e.team)
+	_, err = ask(a, sha)
+	refused("other account", "cannot read Acme/Kit", err)
+	dbtest.Exec(t, e.pool, `UPDATE workspaces SET github_account = 'acme' WHERE id = $1`, e.team)
+	_, err = ask(a, sha)
+	refused("not in the installation", "cannot read Acme/Kit", err)
+	if len(fake.Tokens()) != 0 {
+		t.Fatalf("tokens minted: %v", fake.Tokens())
+	}
+
+	fake = gitprovidertest.NewFake("acme/kit")
+	e.s.opts.Git = func(context.Context, string) (gitprovider.Provider, error) { return fake, nil }
+	got, err := ask(a, sha)
+	if err != nil || len(got.Tokens) != 1 || got.Tokens[0].Repo != "Acme/Kit" || !strings.HasPrefix(got.Tokens[0].Token, "fake-read-token-") {
+		t.Fatalf("tokens: %+v %v", got, err)
+	}
+
+	r := chi.NewRouter()
+	e.s.RunnerRoutes(r)
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+	req, _ := http.NewRequest("POST", srv.URL+strings.Replace(runnerapi.PathRepoTokens, "{id}", id, 1), strings.NewReader(`{"config_sha256":"`+sha+`"}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set(runnerapi.VersionHeader, runnerapi.Major)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("http: %d", resp.StatusCode)
+	}
+
+	dbtest.Exec(t, e.pool, `UPDATE tasks SET pr_fork = true WHERE id = $1`, id)
+	_, err = ask(a, sha)
+	refused("fork", "fork PR", err)
+	dbtest.Exec(t, e.pool, `UPDATE tasks SET pr_fork = false WHERE id = $1`, id)
+	e.s.opts.Git = func(context.Context, string) (gitprovider.Provider, error) { return nil, gitprovider.ErrNoApp }
+	_, err = ask(a, sha)
+	refused("no app", "GitHub App", err)
 }
 
 func TestRunnerSecretsNoProject(t *testing.T) {

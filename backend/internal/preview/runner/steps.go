@@ -273,7 +273,7 @@ func (r *Runner) keys(t task, cfg *config.Config, image string, pgContainer bool
 	if p := cfg.Prepare; p != nil {
 		in := data.PrepareInput{ProjectID: t.Project, Repo: t.Repo, Ref: t.Ref, TaskID: own, Image: image, Run: p.Run, Watched: prepSums}
 		if shared {
-			in.Secrets = p.Secrets
+			in.Secrets, in.PrivateRepos = p.Secrets, p.PrivateRepos
 		}
 		if len(p.Watch) == 0 {
 			in.Commit = t.Commit
@@ -481,16 +481,20 @@ func (r *Runner) prepare(ctx context.Context, rt runtime.Runtime, t task, ts *ta
 	path := r.cache.preparedPath(t.ID, k.prepare, k.shared)
 	lock, name := "p:"+k.prepare, "prepare-"+k.prepare[:12]
 	given := map[string]string{}
+	var repos []string
 	if k.shared {
+		if !t.Fork {
+			repos = cfg.Prepare.PrivateRepos
+		}
 		for _, n := range cfg.Prepare.Secrets {
 			given[n] = ts.gen.secrets[n]
 		}
 	}
-	job := func(mem int) runtime.Job {
+	job := func(mem int, env map[string]string) runtime.Job {
 		return runtime.Job{
 			Name: name, Image: image,
 			Run:       "set -e\n" + strings.Join(cfg.Prepare.Run, "\n"),
-			SecretEnv: given,
+			SecretEnv: env,
 			UploadURL: r.opt.CodeBase + "/prepared/" + t.ID + "/" + runnerapi.Derive(t.key, "prepare-upload"),
 			MemoryMiB: mem, TimeoutSecs: prepareTimeout,
 		}
@@ -507,7 +511,7 @@ func (r *Runner) prepare(ctx context.Context, rt runtime.Runtime, t task, ts *ta
 		} else if ts.gen.image == "" {
 			ts.gen.image = "reused"
 			if k.shared {
-				r.planRefresh(t, ts, k.prepare, path, job(0), given)
+				r.planRefresh(t, ts, k.prepare, path, job(0, given), given, repos)
 			}
 		}
 		r.unlock(lock, t.ID)
@@ -519,12 +523,27 @@ func (r *Runner) prepare(ctx context.Context, rt runtime.Runtime, t task, ts *ta
 		r.after(ctx, r.startRecheck, t.ID, ts)
 		return false
 	}
+	var accessErr error
 	res, msg, err := r.runJob(ctx, rt, t, ts, base, st, name, func() runtime.Job {
+		env, secrets, err := r.repoAccess(ctx, t, ts, repos, given)
+		if err != nil {
+			accessErr = err
+			return runtime.Job{}
+		}
 		r.mu.Lock()
-		r.uploads[t.ID] = &upload{path: path, secrets: given}
+		r.uploads[t.ID] = &upload{path: path, secrets: secrets}
 		r.mu.Unlock()
-		return job(r.jobMemory(ts))
+		return job(r.jobMemory(ts), env)
 	})
+	if accessErr != nil {
+		r.unlock(lock, t.ID)
+		if msg, ok := refused(accessErr); ok {
+			r.fail(ctx, t, ts, msg)
+		} else {
+			r.passing(ctx, t, ts, accessErr)
+		}
+		return false
+	}
 	if err != nil {
 		r.passing(ctx, t, ts, fmt.Errorf("run prepare: %w", err))
 		return false
@@ -532,12 +551,12 @@ func (r *Runner) prepare(ctx context.Context, rt runtime.Runtime, t task, ts *ta
 	switch res {
 	case jobWaiting:
 		event := ""
-		if !k.shared && cfg.Prepare != nil && len(cfg.Prepare.Secrets) > 0 {
+		if !k.shared && len(cfg.Prepare.Secrets)+len(cfg.Prepare.PrivateRepos) > 0 {
 			base := t.BaseBranch
 			if base == "" {
 				base = "the base branch"
 			}
-			event = "Installing packages; prepare.secrets are given only to previews of " + base
+			event = "Installing packages; prepare.secrets and private_repos are given only to previews of " + base
 		}
 		r.reportStep(ctx, t, ts, "Installing packages", event)
 		r.after(ctx, r.startRecheck, t.ID, ts)

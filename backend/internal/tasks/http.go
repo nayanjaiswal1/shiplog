@@ -541,6 +541,7 @@ func (s *Service) RunnerRoutes(r chi.Router) {
 	r.Post(runnerapi.PathState, s.handleState)
 	r.Get(runnerapi.PathCode, s.handleCode)
 	r.Post(runnerapi.PathSecrets, s.handleRunnerSecrets)
+	r.Post(runnerapi.PathRepoTokens, s.handleRunnerRepoTokens)
 	r.Post(runnerapi.PathAgentKey, s.handleRunnerAgentKey)
 	r.Post(runnerapi.PathMessage, s.handleRunnerMessage)
 	r.Post(runnerapi.PathUsage, s.handleRunnerUsage)

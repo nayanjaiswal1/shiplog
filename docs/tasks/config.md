@@ -18,6 +18,7 @@ Status: draft. This is the format milestone 1 will build. It lives in the projec
 | `prepare.run` | no | Install commands. Run once, saved in the project image, which is also rebuilt in the background when it is older than the runner's `SHIPLOG_IMAGE_MAX_AGE` (7 days). |
 | `prepare.watch` | no | Files that cause a new project image when they change on the base branch. Without it, every new commit does. |
 | `prepare.secrets` | no | Secrets available only during `prepare` |
+| `prepare.private_repos` | no | Up to 10 other repos (`owner/name`) `prepare` may read through shiplog's GitHub App; see [Private packages](#private-packages-prepareprivate_repos) |
 | `services.<name>.dir` | no | Folder to run in; default is the repo root |
 | `services.<name>.run` | yes | Command that keeps running, with live reload |
 | `services.<name>.port` | yes | Port inside the container |
@@ -85,7 +86,7 @@ prepare:
     - go install github.com/air-verse/air@latest   # pin the version in the real file
     - cd frontend && bun install --frozen-lockfile
   watch: [backend/go.sum, frontend/bun.lock]
-  secrets: [KIT_READ_TOKEN]           # kit is private; see "Private packages" below
+  private_repos: [nayanjaiswal1/kit]   # kit is private; see "Private packages" below
 
 services:
   backend:
@@ -150,25 +151,23 @@ types:
 | Postgres version | The shared server in `deploy/data` runs 17 (owner decision of 2026-12-23); the `dv` preview uses 17 | Which one production uses |
 | `pg_stat_statements` | Can be created on any server | Reading from it needs a server start-up setting; turn that on in the shared server |
 
-### Private packages: `KIT_READ_TOKEN`
+### Private packages: `prepare.private_repos`
 
-kit (`github.com/nayanjaiswal1/kit`) stays private (owner decision of 2026-12-23). MindForge previews read it through the project secret `KIT_READ_TOKEN`:
+kit (`github.com/nayanjaiswal1/kit`) stays private (owner decision of 2026-12-23). A config names the private repos its packages come from, and nobody creates or stores a token:
 
-1. Make a fine-grained GitHub token with an expiry, for the repo `nayanjaiswal1/kit` only, with read-only Contents.
-2. An admin adds it on the MindForge project's Secrets page as `KIT_READ_TOKEN`.
-3. The config lists it in `prepare.secrets`. `prepare` gets it as the environment variable `KIT_READ_TOKEN`, and its commands point git at it through git's environment, not a file:
-
-```sh
-export GOPRIVATE='github.com/nayanjaiswal1/*' GIT_CONFIG_COUNT=2 \
-  GIT_CONFIG_KEY_0="url.https://x-access-token:${KIT_READ_TOKEN}@github.com/nayanjaiswal1/.insteadOf" \
-  GIT_CONFIG_VALUE_0=https://github.com/nayanjaiswal1/ \
-  GIT_CONFIG_KEY_1="url.https://x-access-token:${KIT_READ_TOKEN}@github.com/nayanjaiswal1/.insteadOf" \
-  GIT_CONFIG_VALUE_1=ssh://git@github.com/nayanjaiswal1/
+```yaml
+prepare:
+  run:
+    - (cd backend && go mod download)
+    - (cd frontend && bun install --frozen-lockfile)
+  private_repos: [nayanjaiswal1/kit]
 ```
 
-- Do not use `git config --global`: it writes the token into `~/.gitconfig`, which is part of the prepared result, and the upload check refuses a result that contains a secret.
-- Only `prepare` of the base branch gets it. Services, the agent, other branches and image layers never do; they reuse the prepared result.
-- PR previews (milestone 5) have their own `prepare` without `prepare.secrets`, so a MindForge PR preview cannot download kit and fails at `prepare`.
+- It needs shiplog's GitHub App, linked to the workspace and installed on each repo listed. An installation covers one account, so every repo has the workspace's GitHub account as owner. Otherwise the preview fails and says which repo cannot be read.
+- Write `owner/name` with the same capitals as in the package files: git compares addresses exactly.
+- When `prepare` starts, shiplog makes one token per repo: Contents read, that repo only, at most an hour. git gets it in its environment for that repo's `https://`, `ssh://git@` and `git@` addresses, and `GOPRIVATE` is set. A command that sets `GIT_CONFIG_COUNT` or `GOPRIVATE` itself replaces these.
+- An admin approves the list with the rest of the file. Only `prepare` of the base branch gets the tokens. Services, the agent, other branches, PR previews and image layers never do; other branches fail at `prepare` if they need the repo. The upload check refuses a result that contains a token.
+- A private package from anywhere else still uses a project secret in `prepare.secrets`. Give it to git through git's environment, never `git config --global`, which writes it into `~/.gitconfig`.
 - CI reads kit with the `KIT_DEPLOY_KEY` deploy key instead (`.github/workflows/ci.yml`).
 
 ## Example: smallest possible

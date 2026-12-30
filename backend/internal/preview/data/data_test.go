@@ -56,6 +56,7 @@ func TestPrepareKeyChangesWithInputs(t *testing.T) {
 	for name, change := range map[string]func(*PrepareInput){
 		"commit (no watch)": func(in *PrepareInput) { in.Commit = "c2" },
 		"task (not shared)": func(in *PrepareInput) { in.TaskID = "t" },
+		"private repos":     func(in *PrepareInput) { in.PrivateRepos = []string{"o/kit"} },
 		"secrets":           func(in *PrepareInput) { in.Secrets = []string{"KIT_READ_TOKEN"} },
 		"watched":           func(in *PrepareInput) { in.Watched = map[string]string{"bun.lock": "9"} },
 	} {

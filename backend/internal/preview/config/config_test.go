@@ -371,6 +371,10 @@ func TestParseOneBErrors(t *testing.T) {
 		{"watch text", head + "prepare:\n  run: x\n  watch: go.sum\n", "prepare.watch: must be a list"},
 		{"watch too many", head + "prepare:\n  run: x\n  watch: [" + strings.Repeat("a, ", 50) + "a]\n", "must list 1 to 50 paths, got 51"},
 		{"secret bad name", head + "prepare:\n  run: x\n  secrets: [lower]\n", `prepare.secrets: "lower" is not a valid secret name`},
+		{"private repo bad", head + "prepare:\n  run: x\n  private_repos: [kit]\n", `prepare.private_repos: "kit" is not a repo`},
+		{"private repo url", head + "prepare:\n  run: x\n  private_repos: [acme/kit.git]\n", `"acme/kit.git" is not a repo`},
+		{"private repo twice", head + "prepare:\n  run: x\n  private_repos: [acme/kit, Acme/Kit]\n", `"Acme/Kit" is listed twice`},
+		{"private repos too many", head + "prepare:\n  run: x\n  private_repos: [" + strings.Repeat("a/b, ", 10) + "a/b]\n", "at most 10 repos, got 11"},
 		{"secret twice", head + "prepare:\n  run: x\n  secrets: [A, A]\n", `"A" is listed twice`},
 		{"secrets too many", head + "prepare:\n  run: x\n  secrets: [" + strings.Repeat("A, ", 20) + "A]\n", "at most 20 secrets, got 21"},
 
@@ -506,7 +510,7 @@ func TestMindForgeExample(t *testing.T) {
 	if c.Data.Redis == nil || c.Data.Redis.Version != 7 || c.Data.MinIO == nil || c.Data.MinIO.Seed != "" {
 		t.Fatalf("redis %+v minio %+v", c.Data.Redis, c.Data.MinIO)
 	}
-	if got := strings.Join(c.SecretNames(), ","); got != "KIT_READ_TOKEN" {
+	if got := strings.Join(c.SecretNames(), ","); got != "" || strings.Join(c.Prepare.PrivateRepos, ",") != "nayanjaiswal1/kit" {
 		t.Fatalf("secret names %q", got)
 	}
 	env, err := c.Env(Values{

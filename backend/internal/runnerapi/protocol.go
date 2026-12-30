@@ -33,6 +33,8 @@ const (
 	PathCode  = "/api/runner/tasks/{id}/code"  // GET → application/gzip tar of the task's commit
 	// PathSecrets: POST SecretsRequest → SecretsResponse (milestone 1b).
 	PathSecrets = "/api/runner/tasks/{id}/secrets"
+	// PathRepoTokens: POST RepoTokensRequest → RepoTokens.
+	PathRepoTokens = "/api/runner/tasks/{id}/repo-tokens"
 )
 
 // Desired states, set by users through the API.
@@ -239,6 +241,25 @@ type SecretsRequest struct {
 type SecretsResponse struct {
 	Values  map[string]string `json:"values"`
 	Missing []string          `json:"missing"`
+}
+
+// RepoTokensRequest asks for read-only tokens for the repos in the approved
+// config's prepare.private_repos. The API answers 409 as for SecretsRequest,
+// and when shiplog's GitHub App cannot read one of them (the message names it).
+type RepoTokensRequest struct {
+	ConfigSHA256 string `json:"config_sha256"`
+}
+
+// RepoTokens holds one token per repo, in the config's order; never null.
+type RepoTokens struct {
+	Tokens []RepoToken `json:"tokens"`
+}
+
+// RepoToken can only read Repo, for at most an hour. The runner gives it to
+// the prepare Job of a base-branch preview only, in its environment.
+type RepoToken struct {
+	Repo string `json:"repo"` // as spelled in the config
+	CloneToken
 }
 
 // Bounds of project secrets, shared by the user API and the runner.

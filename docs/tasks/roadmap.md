@@ -17,7 +17,7 @@ No dates: milestone 1 is there to find out how hard the rest is.
 
 **Owner decisions still open:**
 
-- ~~Make `kit` public, with its history, under Apache-2.0?~~ Decided 2026-12-23: kit stays private. MindForge previews read it with the `KIT_READ_TOKEN` project secret ([config.md](config.md#private-packages-kit_read_token)).
+- ~~Make `kit` public, with its history, under Apache-2.0?~~ Decided 2026-12-23: kit stays private. Previews read it through shiplog's GitHub App ([config.md](config.md#private-packages-prepareprivate_repos)).
 - ~~Licence for shiplog~~ Decided 2026-12-23: Apache-2.0 ([`LICENSE`](../../LICENSE)). Still open: a fresh public history or the existing one ([open-source.md](../open-source.md#decisions-for-the-owner)).
 
 **Agreed on 2026-12-22:** AI keys stay encrypted in shiplog and in the runner's memory. The agent gets only a pass for its own task and provider, through the gateway. Keys can be paused, limited, replaced and deleted, with effect on the next request. Subscription logins are allowed but warned about, and an admin can turn them off. Details: [security.md](security.md#5-model-credentials).
@@ -34,7 +34,7 @@ No dates: milestone 1 is there to find out how hard the rest is.
 
 **Open decisions (owner):**
 
-- ~~Licence and visibility of kit~~ Decided 2026-12-23: kit stays private; MindForge uses the `KIT_READ_TOKEN` project secret (`prepare.secrets`).
+- ~~Licence and visibility of kit~~ Decided 2026-12-23: kit stays private; MindForge names it in `prepare.private_repos`.
 - ~~Toolchain image registry and owner~~ Decided 2026-12-23: `ghcr.io/nayanjaiswal1/shiplog-toolchain`, tags `:main` and `:sha-<short>`, built by CI on main; `SHIPLOG_DEFAULT_IMAGE` stays `ghcr.io/nayanjaiswal1/shiplog-toolchain:main`. Package visibility is still the owner's.
 - Installing `deploy/data` on the real cluster (Postgres and MinIO admin Secrets `shiplog-data-postgres`, `shiplog-data-minio`, runner Secret `shiplog-runner-data`), the PVC sizes (20 Gi each) and the storage class: owner action, tasks 7.1 to 7.3.
 - ~~Which MinIO release tag to pin~~ Decided 2026-12-23: keep `RELEASE.2025-04-22T22-12-26Z`, the last community image, cluster-internal only ([deploy/data](../../deploy/data/README.md#minio-image)). Still open: whether its licence (AGPL) is acceptable for this deployment.

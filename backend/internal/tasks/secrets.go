@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/nayanjaiswal1/kit/httputil"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/gitprovider"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/manifest"
 	previewconfig "github.com/nayanjaiswal1/shiplog/backend/internal/preview/config"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/projects"
@@ -193,37 +194,9 @@ func (s *Service) RunnerSecrets(ctx context.Context, c caller, taskID string, re
 	if err := validateSecretsRequest(req); err != nil {
 		return none, err
 	}
-	var desired, state string
-	var projectID *string
-	var fork bool
-	err := s.pool.QueryRow(ctx,
-		`SELECT desired, state, project_id::text, pr_fork FROM tasks WHERE id = $1 AND runner_id = $2`, taskID, c.ID,
-	).Scan(&desired, &state, &projectID, &fork)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return none, ErrNotFound
-	}
+	projectID, cfg, err := s.approvedConfig(ctx, c, taskID, req.ConfigSHA256)
 	if err != nil {
-		return none, fmt.Errorf("tasks: load for secrets: %w", err)
-	}
-	if fork {
-		return none, errConflict{"a fork PR preview gets no project secrets"}
-	}
-	if desired != runnerapi.DesiredRunning || state == runnerapi.StateClosed || projectID == nil {
-		return none, errConflict{"secrets are given only to a running task that has a project"}
-	}
-	var body string
-	err = s.pool.QueryRow(ctx,
-		`SELECT body FROM preview_configs WHERE project_id = $1 AND sha256 = $2 AND approved_at IS NOT NULL`,
-		*projectID, req.ConfigSHA256).Scan(&body)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return none, errConflict{"config_sha256 is not approved for the task's project"}
-	}
-	if err != nil {
-		return none, fmt.Errorf("tasks: load config for secrets: %w", err)
-	}
-	cfg, err := previewconfig.Parse([]byte(body))
-	if err != nil {
-		return none, errConflict{"the approved config does not parse; fix preview.yml"}
+		return none, err
 	}
 	named := cfg.SecretNames()
 	for _, n := range req.Names {
@@ -232,7 +205,7 @@ func (s *Service) RunnerSecrets(ctx context.Context, c caller, taskID string, re
 		}
 	}
 	rows, err := s.pool.Query(ctx,
-		`SELECT name, value_enc FROM project_secrets WHERE project_id = $1 AND name = ANY($2)`, *projectID, req.Names)
+		`SELECT name, value_enc FROM project_secrets WHERE project_id = $1 AND name = ANY($2)`, projectID, req.Names)
 	if err != nil {
 		return none, fmt.Errorf("tasks: load secrets: %w", err)
 	}
@@ -263,6 +236,94 @@ func (s *Service) RunnerSecrets(ctx context.Context, c caller, taskID string, re
 	}
 	slices.Sort(resp.Missing)
 	return resp, nil
+}
+
+// approvedConfig returns the project and parsed preview.yml of a running
+// task of the runner. The file must be approved by hash; a fork PR preview
+// is refused (errConflict), so it gets neither secrets nor repo tokens.
+func (s *Service) approvedConfig(ctx context.Context, c caller, taskID, sha string) (string, *previewconfig.Config, error) {
+	var desired, state string
+	var projectID *string
+	var fork bool
+	err := s.pool.QueryRow(ctx,
+		`SELECT desired, state, project_id::text, pr_fork FROM tasks WHERE id = $1 AND runner_id = $2`, taskID, c.ID,
+	).Scan(&desired, &state, &projectID, &fork)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil, ErrNotFound
+	}
+	if err != nil {
+		return "", nil, fmt.Errorf("tasks: load for secrets: %w", err)
+	}
+	if fork {
+		return "", nil, errConflict{"a fork PR preview gets no project secrets"}
+	}
+	if desired != runnerapi.DesiredRunning || state == runnerapi.StateClosed || projectID == nil {
+		return "", nil, errConflict{"secrets are given only to a running task that has a project"}
+	}
+	var body string
+	err = s.pool.QueryRow(ctx,
+		`SELECT body FROM preview_configs WHERE project_id = $1 AND sha256 = $2 AND approved_at IS NOT NULL`,
+		*projectID, sha).Scan(&body)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil, errConflict{"config_sha256 is not approved for the task's project"}
+	}
+	if err != nil {
+		return "", nil, fmt.Errorf("tasks: load config for secrets: %w", err)
+	}
+	cfg, err := previewconfig.Parse([]byte(body))
+	if err != nil {
+		return "", nil, errConflict{"the approved config does not parse; fix preview.yml"}
+	}
+	return *projectID, cfg, nil
+}
+
+// RunnerRepoTokens mints a read-only token for each repo in the approved
+// config's prepare.private_repos. Tokens are never logged or stored.
+func (s *Service) RunnerRepoTokens(ctx context.Context, c caller, taskID string, req runnerapi.RepoTokensRequest) (runnerapi.RepoTokens, error) {
+	none := runnerapi.RepoTokens{Tokens: []runnerapi.RepoToken{}}
+	if !sha256RE.MatchString(req.ConfigSHA256) {
+		return none, badReport("config_sha256 must be 64 lower-case hex characters")
+	}
+	projectID, cfg, err := s.approvedConfig(ctx, c, taskID, req.ConfigSHA256)
+	if err != nil {
+		return none, err
+	}
+	if cfg.Prepare == nil || len(cfg.Prepare.PrivateRepos) == 0 {
+		return none, nil
+	}
+	var workspaceID, account string
+	if err := s.pool.QueryRow(ctx,
+		`SELECT w.id::text, w.github_account FROM projects p JOIN workspaces w ON w.id = p.workspace_id WHERE p.id = $1`,
+		projectID).Scan(&workspaceID, &account); err != nil {
+		return none, fmt.Errorf("tasks: load workspace for repo tokens: %w", err)
+	}
+	prov, err := s.provider(ctx, workspaceID)
+	if errors.Is(err, gitprovider.ErrNoApp) {
+		return none, errConflict{"prepare.private_repos needs shiplog's GitHub App: install it on " +
+			strings.Join(cfg.Prepare.PrivateRepos, ", ") + " and link it to this workspace, then start the preview again"}
+	}
+	if err != nil {
+		return none, err
+	}
+	out := none
+	for _, repo := range cfg.Prepare.PrivateRepos {
+		cannot := errConflict{"shiplog's GitHub App cannot read " + repo + " (prepare.private_repos): add the repo to the App's installation on GitHub, then start the preview again"}
+		// An installation covers one account, and GitHub picks the repo by
+		// name alone: another owner's repo must not become ours of that name.
+		if owner, _, _ := strings.Cut(repo, "/"); !strings.EqualFold(owner, account) {
+			return none, cannot
+		}
+		tok, err := prov.CloneToken(ctx, strings.ToLower(repo))
+		if errors.Is(err, gitprovider.ErrPermission) || errors.Is(err, gitprovider.ErrNotFound) {
+			return none, cannot
+		}
+		if err != nil {
+			return none, fmt.Errorf("tasks: token for private repo %s: %w", repo, err)
+		}
+		out.Tokens = append(out.Tokens, runnerapi.RepoToken{Repo: repo,
+			CloneToken: runnerapi.CloneToken{Token: tok.Token, ExpiresAt: tok.ExpiresAt, Username: tok.Username, Remote: tok.Remote}})
+	}
+	return out, nil
 }
 
 // HTTP handlers.
@@ -359,6 +420,23 @@ func (s *Service) handleRunnerSecrets(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp, err := s.RunnerSecrets(r.Context(), runnerFrom(r.Context()), id, req)
+	if err != nil {
+		writeRunnerErr(w, err)
+		return
+	}
+	writeBare(w, http.StatusOK, resp)
+}
+
+func (s *Service) handleRunnerRepoTokens(w http.ResponseWriter, r *http.Request) {
+	id, ok := idParam(w, r)
+	if !ok {
+		return
+	}
+	var req runnerapi.RepoTokensRequest
+	if !decodeStrict(w, r, &req) {
+		return
+	}
+	resp, err := s.RunnerRepoTokens(r.Context(), runnerFrom(r.Context()), id, req)
 	if err != nil {
 		writeRunnerErr(w, err)
 		return

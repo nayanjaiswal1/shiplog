@@ -60,6 +60,7 @@ type refresh struct {
 	key, name, path string
 	job             runtime.Job
 	secrets         map[string]string
+	repos           []string // private_repos; their tokens are minted at the start
 	project         string
 	started         bool
 }
@@ -67,7 +68,7 @@ type refresh struct {
 // planRefresh notes, for a task that got the shared archive at path, a
 // refresh when the archive is older than ImageMaxAge. job is the prepare
 // Job that would build it; it runs once the task is ready (refreshImage).
-func (r *Runner) planRefresh(t task, ts *taskState, key, path string, job runtime.Job, secrets map[string]string) {
+func (r *Runner) planRefresh(t task, ts *taskState, key, path string, job runtime.Job, secrets map[string]string, repos []string) {
 	m, ok := readMeta(path)
 	if !ok {
 		// An archive from before milestone 6: its age is unknown, count
@@ -84,7 +85,7 @@ func (r *Runner) planRefresh(t task, ts *taskState, key, path string, job runtim
 		return
 	}
 	job.Name = "prepare-" + key[:12] + "-r"
-	ts.refresh = &refresh{key: key, name: job.Name, path: path, job: job, secrets: secrets, project: t.Project}
+	ts.refresh = &refresh{key: key, name: job.Name, path: path, job: job, secrets: secrets, repos: repos, project: t.Project}
 }
 
 // refreshImage starts a ready task's planned refresh and ends it when its
@@ -112,6 +113,13 @@ func (r *Runner) refreshImage(ctx context.Context, rt runtime.Runtime, t task, t
 			ts.refresh = nil
 			return
 		}
+		env, secrets, err := r.repoAccess(ctx, t, ts, rf.repos, rf.secrets)
+		if err != nil {
+			r.log.Warn("start a project image refresh", "task", t.ID, "error", err)
+			r.endRefresh(ctx, rt, t, ts, base, false)
+			return
+		}
+		rf.job.SecretEnv, rf.secrets = env, secrets
 		r.mu.Lock()
 		r.refreshing[rf.key] = t.ID
 		r.uploads[t.ID] = &upload{path: rf.path, secrets: rf.secrets}

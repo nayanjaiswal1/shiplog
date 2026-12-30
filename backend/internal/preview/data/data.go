@@ -70,15 +70,17 @@ func TaskIDFromHex(h string) string {
 // empty. TaskID is set when the ref is not Shared, so no other task reuses
 // the result; Secrets is then empty, because none are given.
 type PrepareInput struct {
-	ProjectID string            `json:"project"`
-	Repo      string            `json:"repo"`
-	Ref       string            `json:"ref"` // caches are not shared between branches
-	TaskID    string            `json:"task"`
-	Image     string            `json:"image"`
-	Run       []string          `json:"run"`
-	Secrets   []string          `json:"secrets"`
-	Commit    string            `json:"commit"`
-	Watched   map[string]string `json:"watched"`
+	ProjectID string   `json:"project"`
+	Repo      string   `json:"repo"`
+	Ref       string   `json:"ref"` // caches are not shared between branches
+	TaskID    string   `json:"task"`
+	Image     string   `json:"image"`
+	Run       []string `json:"run"`
+	Secrets   []string `json:"secrets"`
+	// PrivateRepos is left out when empty, so older keys stay the same.
+	PrivateRepos []string          `json:"private_repos,omitempty"`
+	Commit       string            `json:"commit"`
+	Watched      map[string]string `json:"watched"`
 }
 
 // TemplateInput is everything that changes a database template. Commit is

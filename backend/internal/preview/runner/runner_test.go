@@ -92,7 +92,8 @@ type fakeAPI struct {
 	mu      sync.Mutex
 	reports []runnerapi.StateReport // of taskID
 	byTask  map[string][]runnerapi.StateReport
-	secrets map[string]string // project secrets
+	secrets map[string]string           // project secrets
+	repoTok func(w http.ResponseWriter) // answers PathRepoTokens
 	code    []byte
 	polls   []runnerapi.PollRequest
 	tasks   []runnerapi.Task
@@ -165,6 +166,8 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		f.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(res)
+	case strings.Replace(runnerapi.PathRepoTokens, "{id}", r.PathValue("id"), 1):
+		f.repoTok(w)
 	case strings.Replace(runnerapi.PathCode, "{id}", r.PathValue("id"), 1):
 		f.mu.Lock()
 		gate, codeErr := f.gate, f.codeErr
