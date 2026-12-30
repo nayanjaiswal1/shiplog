@@ -436,7 +436,7 @@ func (s *Service) manageKey(ctx context.Context, q querier, cur workspaces.Curre
 // runners see the change at once. The caller holds lockGenerations.
 func wakeKeyTasks(ctx context.Context, tx pgx.Tx, keyID string) error {
 	if _, err := tx.Exec(ctx,
-		`UPDATE tasks SET generation = nextval('task_generation_seq'), updated_at = now()
+		`UPDATE tasks SET `+wakeTask+`
 		 WHERE agent_key_id = $1 AND state <> 'closed'`, keyID); err != nil {
 		return fmt.Errorf("tasks: wake key tasks: %w", err)
 	}

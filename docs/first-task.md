@@ -119,6 +119,7 @@ minutes. Later tasks of the same project start from the kept result.
 ## When something goes wrong
 
 - A failed task says why on its page; a missing secret links to the project's secrets.
+- A task that fails before its preview was ever ready frees its slot for the next one. Changing the project's secrets, approving its config or messaging it queues it again.
 - The local install: [install.md, Troubleshooting](install.md#troubleshooting).
 - Still stuck: open a bug report, with secrets removed from anything you paste. A security problem
   goes through [SECURITY.md](../SECURITY.md), not an issue.

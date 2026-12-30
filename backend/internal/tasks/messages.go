@@ -172,9 +172,11 @@ func startAgent(ctx context.Context, tx pgx.Tx, workspaceID, userID, taskID stri
 	if err != nil {
 		return 0, err
 	}
-	sql := `UPDATE tasks SET agent = $2, agent_model = $3, agent_key_id = $4, updated_at = now()`
+	sql := `UPDATE tasks SET agent = $2, agent_model = $3, agent_key_id = $4, `
 	if wake {
-		sql += `, generation = nextval('task_generation_seq')`
+		sql += wakeTask
+	} else {
+		sql += `updated_at = now()`
 	}
 	if _, err := tx.Exec(ctx, sql+` WHERE id = $1`, taskID, agent, k.model, k.id); err != nil {
 		return 0, fmt.Errorf("tasks: set agent: %w", err)
@@ -383,7 +385,7 @@ func (s *Service) Stop(ctx context.Context, cur workspaces.Current, userID, id s
 		return fmt.Errorf("tasks: stop messages: %w", err)
 	}
 	if _, err := tx.Exec(ctx,
-		`UPDATE tasks SET generation = nextval('task_generation_seq'), updated_at = now() WHERE id = $1 AND state <> 'closed'`, id); err != nil {
+		`UPDATE tasks SET `+wakeTask+` WHERE id = $1 AND state <> 'closed'`, id); err != nil {
 		return fmt.Errorf("tasks: wake stopped task: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
