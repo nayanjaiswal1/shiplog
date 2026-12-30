@@ -40,7 +40,8 @@ func (r *Runner) dataContainers(t task, cfg *config.Config, p *taskPlan) []runti
 		out = append(out, runtime.Service{
 			Name: pgService, Image: strings.ReplaceAll(r.opt.PostgresImage, "{version}", strconv.Itoa(pg.Version)),
 			NoCode: true, Port: pgPort, MemoryMiB: pgMemoryMiB, ReadySecs: dataReadySecs,
-			Run: "exec docker-entrypoint.sh postgres -c listen_addresses='*'",
+			// Its data shares the pod's small disk with the WAL (1 GB by default).
+			Run: "exec docker-entrypoint.sh postgres -c listen_addresses='*' -c max_wal_size=128MB -c min_wal_size=32MB",
 			Env: map[string]string{"PGDATA": "/tmp/pgdata", "POSTGRES_PASSWORD": runnerapi.Derive(t.key, "postgres-admin")},
 		})
 	}
