@@ -618,6 +618,16 @@ func TestStatus(t *testing.T) {
 		t.Errorf("waiting = %v, want %v", st.Waiting, w)
 	}
 
+	if st.Unpacking {
+		t.Error("unpacking without a running code container")
+	}
+	fetching := corev1.ContainerStatus{Name: "code", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}
+	r, _ = newTest(t, managedNS(ns, testInstance, testTask), deployment("web", 0, 1),
+		pod("web-1", "web", corev1.PodStatus{InitContainerStatuses: []corev1.ContainerStatus{fetching}}))
+	if st, err := r.Status(ctx, ns); err != nil || !st.Unpacking {
+		t.Errorf("unpacking: %+v, %v", st, err)
+	}
+
 	terminating := managedNS(ns, testInstance, testTask)
 	terminating.Status.Phase = corev1.NamespaceTerminating
 	r, _ = newTest(t, terminating)

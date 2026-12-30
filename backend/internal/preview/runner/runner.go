@@ -122,6 +122,7 @@ type taskState struct {
 	doneGen       int64  // generation that ended in failed or needs_approval
 	ensuredGen    int64
 	startedAt     time.Time
+	unpackedAt    time.Time // last seen unpacking its code and packages
 	body          []byte // preview.yml at the commit, read once
 	host          string // preview host with a route in the proxy
 	failures      int
@@ -1000,6 +1001,13 @@ func (r *Runner) reconcile(ctx context.Context, t task, ts *taskState) {
 			r.after(ctx, r.startRecheck, t.ID, ts)
 		}
 	}
+	if st.Unpacking && time.Since(ts.startedAt) < unpackTimeout {
+		ts.unpackedAt = time.Now()
+	}
+	began := ts.startedAt // ready_timeout is for the service's own start
+	if ts.unpackedAt.After(began) {
+		began = ts.unpackedAt
+	}
 	var late []string
 	waiting := false
 	for _, s := range spec.Services {
@@ -1010,7 +1018,7 @@ func (r *Runner) reconcile(ctx context.Context, t task, ts *taskState) {
 		// (a missing image) fails the task instead of leaving its
 		// messages queued without a word.
 		waiting = waiting || s.Name != agentService
-		if time.Since(ts.startedAt) > time.Duration(s.ReadySecs)*time.Second {
+		if time.Since(began) > time.Duration(s.ReadySecs)*time.Second {
 			late = append(late, fmt.Sprintf("%s: not ready after %ds", s.Name, s.ReadySecs))
 		}
 	}

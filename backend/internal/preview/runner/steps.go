@@ -33,6 +33,8 @@ const (
 	redisMemoryMiB = 128
 	redisPort      = 6379
 	redisReadySecs = 60
+	// unpackTimeout bounds how long unpacking holds back ready_timeout.
+	unpackTimeout = 30 * time.Minute
 )
 
 // keys of one generation of a task, computed once from its code archive.
