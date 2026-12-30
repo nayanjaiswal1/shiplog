@@ -447,10 +447,10 @@ func (p podParts) podSpec() *corev1ac.PodSpecApplyConfiguration {
 }
 
 // unpackResources are the code init container's: gigabytes of packages to
-// unpack, so it gets the pod's whole CPU share. It ends before the main
+// unpack, so it gets the pod's whole CPU share and room for the page cache. It ends before the main
 // container starts, so that adds nothing to the pod's limits.
 func (p podParts) unpackResources() *corev1ac.ResourceRequirementsApplyConfiguration {
-	return resources(p.initMem(), p.sh.CPUMilli, min(50, p.sh.CPUMilli), p.sh.DiskMiB, min(64, p.sh.DiskMiB))
+	return resources(min(512, p.memMiB), p.sh.CPUMilli, min(50, p.sh.CPUMilli), p.sh.DiskMiB, min(64, p.sh.DiskMiB))
 }
 
 // mainResources are the limits of a container running the project's
