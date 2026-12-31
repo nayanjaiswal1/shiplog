@@ -46,6 +46,7 @@ services:
     ready_timeout: 1s
     env:
       PUBLIC_URL: ${preview.url}
+      ALLOWED_HOST: ${preview.host}
 `
 
 type entry struct {
@@ -487,7 +488,8 @@ func TestApprovedToReady(t *testing.T) {
 	if s.Namespace != ns || s.Instance != inst || s.TaskID != taskID ||
 		s.CodeURL != "http://shiplog-runner.shiplog-runner.svc:8081/code/"+taskID+"/"+runnerapi.Derive(key, "code") ||
 		len(s.Services) != 1 || s.Services[0].Image != "node:22-alpine" || s.Services[0].ReadySecs != 1 ||
-		s.Services[0].Env["PUBLIC_URL"] != "https://"+host+".preview.example.com" || s.Limits.MemoryMiB != 4096 {
+		s.Services[0].Env["PUBLIC_URL"] != "https://"+host+".preview.example.com" ||
+		s.Services[0].Env["ALLOWED_HOST"] != host+".preview.example.com" || s.Limits.MemoryMiB != 4096 {
 		t.Fatalf("spec %+v", s)
 	}
 	route, ok := r.opt.Routes.Lookup(host)
