@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -136,9 +137,14 @@ func (r *Runner) steps(ctx context.Context, rt runtime.Runtime, t task, ts *task
 		g.keys = k
 	}
 	k := g.keys
+	link, err := url.Parse(strings.ReplaceAll(r.opt.PreviewURL, "{host}", t.PreviewHost))
+	if err != nil {
+		r.fail(ctx, t, ts, err.Error())
+		return config.Values{}, false
+	}
 	vals := config.Values{
-		PreviewURL:  strings.ReplaceAll(r.opt.PreviewURL, "{host}", t.PreviewHost),
-		PreviewHost: t.PreviewHost,
+		PreviewURL:  link.String(),
+		PreviewHost: link.Hostname(), // the full name: dev servers check the browser's host against it
 		Key:         t.key,
 		Secrets:     g.secrets,
 	}
