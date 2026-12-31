@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -89,8 +90,25 @@ func TestMinIOTaskLogins(t *testing.T) {
 	if _, err := tc.PutObject(ctx, v2.Bucket, "x.txt", bytes.NewReader([]byte("x")), 1, minio.PutObjectOptions{}); err == nil {
 		t.Fatal("task 1 wrote into task 2's bucket")
 	}
-	if _, err := tc.ListBuckets(ctx); err == nil {
-		t.Fatal("task login listed all buckets")
+	extra := v1.Bucket + "-private"
+	if err := tc.MakeBucket(ctx, extra, minio.MakeBucketOptions{}); err != nil {
+		t.Fatalf("task login cannot make %s: %v", extra, err)
+	}
+	if _, err := tc.PutObject(ctx, extra, "x.txt", bytes.NewReader([]byte("x")), 1, minio.PutObjectOptions{}); err != nil {
+		t.Fatalf("task login cannot write %s: %v", extra, err)
+	}
+	if err := tc.MakeBucket(ctx, v2.Bucket+"-private", minio.MakeBucketOptions{}); err == nil {
+		t.Fatal("task 1 made a bucket under task 2's name")
+	}
+	// MinIO answers with the buckets the login may use, not with an error.
+	seen, err := tc.ListBuckets(ctx)
+	if err != nil {
+		t.Fatalf("task login ListBuckets: %v", err)
+	}
+	for _, b := range seen {
+		if !strings.HasPrefix(b.Name, v1.Bucket) {
+			t.Fatalf("task 1 sees bucket %s", b.Name)
+		}
 	}
 
 	tasks, keys, err := s.List(ctx, instance)
@@ -109,6 +127,9 @@ func TestMinIOTaskLogins(t *testing.T) {
 		if err := s.DeleteTask(ctx, instance, id1); err != nil {
 			t.Fatalf("DeleteTask: %v", err)
 		}
+	}
+	if ok, err := s.mc.BucketExists(ctx, extra); err != nil || ok {
+		t.Fatalf("%s after delete: exists %v, %v", extra, ok, err)
 	}
 	if err := s.DeleteTask(ctx, instance, id2); err != nil {
 		t.Fatalf("DeleteTask 2: %v", err)

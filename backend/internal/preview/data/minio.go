@@ -56,14 +56,16 @@ func NewMinIO(endpoint, accessKey, secretKey string, secure bool) (*S3, error) {
 }
 
 // bucketPolicy is the canned policy of a task login: everything on its own
-// bucket and its objects, nothing else.
+// bucket and on buckets named "<bucket>-…", which an app that needs several
+// makes itself; nothing else. The task hex has a fixed length, so no other
+// task's bucket can start with that name.
 func bucketPolicy(bucket string) []byte {
 	doc := map[string]any{
 		"Version": "2012-10-17",
 		"Statement": []map[string]any{{
 			"Effect":   "Allow",
 			"Action":   []string{"s3:*"},
-			"Resource": []string{"arn:aws:s3:::" + bucket, "arn:aws:s3:::" + bucket + "/*"},
+			"Resource": []string{"arn:aws:s3:::" + bucket, "arn:aws:s3:::" + bucket + "/*", "arn:aws:s3:::" + bucket + "-*"},
 		}},
 	}
 	b, _ := json.Marshal(doc) // strings only; always encodes
@@ -158,16 +160,26 @@ func (s *S3) DeleteTask(ctx context.Context, instance, taskID string) error {
 		return err
 	}
 	bucket, user := TaskBucket(instance, taskID), TaskAccessKey(instance, taskID)
-	exists, err := s.mc.BucketExists(ctx, bucket)
+	all, err := s.mc.ListBuckets(ctx)
 	if err != nil {
-		return fmt.Errorf("find bucket %s: %w", bucket, err)
+		return fmt.Errorf("list buckets: %w", err)
 	}
-	if exists {
-		if err := s.emptyBucket(ctx, bucket); err != nil {
+	var own []string
+	for _, b := range all {
+		if b.Name == bucket || strings.HasPrefix(b.Name, bucket+"-") {
+			own = append(own, b.Name)
+		}
+	}
+	// The task's own bucket sorts first and goes last: List finds a task by
+	// it, so a failed delete is still retried.
+	slices.Sort(own)
+	slices.Reverse(own)
+	for _, name := range own {
+		if err := s.emptyBucket(ctx, name); err != nil {
 			return err
 		}
-		if err := s.mc.RemoveBucket(ctx, bucket); err != nil && minio.ToErrorResponse(err).Code != "NoSuchBucket" {
-			return fmt.Errorf("remove bucket %s: %w", bucket, err)
+		if err := s.mc.RemoveBucket(ctx, name); err != nil && minio.ToErrorResponse(err).Code != "NoSuchBucket" {
+			return fmt.Errorf("remove bucket %s: %w", name, err)
 		}
 	}
 	if err := s.adm.RemoveUser(ctx, user); err != nil && madmin.ToErrorResponse(err).Code != "XMinioAdminNoSuchUser" {

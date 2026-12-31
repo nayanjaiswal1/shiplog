@@ -44,7 +44,7 @@ A key marked **not supported yet** is refused with that message and its line num
 |---|---|
 | `${postgres.url}`, `.host`, `.port`, `.user`, `.password`, `.database` | the task's database |
 | `${redis.url}`, `${redis.prefix}` | the task's Redis |
-| `${minio.endpoint}`, `.bucket`, `.access_key`, `.secret_key` | the task's bucket |
+| `${minio.endpoint}`, `.bucket`, `.access_key`, `.secret_key` | the task's bucket; the login may also make and use buckets named `<bucket>-…` |
 | `${services.<name>.url}` | address of another service, inside the network |
 | `${preview.url}`, `${preview.host}` | the public link |
 | `${secrets.<NAME>}` | a value an admin entered |
