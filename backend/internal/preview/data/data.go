@@ -175,7 +175,7 @@ type Postgres interface {
 type MinIO interface {
 	// Check runs at runner start: the admin login works.
 	Check(ctx context.Context) error
-	// EnsureTask creates the task's bucket, a policy for that bucket only,
+	// EnsureTask creates the task's bucket, a policy for it and "<bucket>-…" only,
 	// and the task's login (secret given) with that policy. seeded is true
 	// once MarkSeeded ran for the bucket, so seed files are copied until
 	// one copy completes, whatever failed or restarted in between.
@@ -185,7 +185,7 @@ type MinIO interface {
 	// MarkSeeded records on a task bucket (a bucket tag, not an object)
 	// that its seed is complete.
 	MarkSeeded(ctx context.Context, bucket string) error
-	// DeleteTask empties and removes the bucket, then the login and policy.
+	// DeleteTask empties and removes those buckets, then the login and policy.
 	DeleteTask(ctx context.Context, instance, taskID string) error
 	// List returns the task ids of this instance that still have a bucket,
 	// and the access keys of this instance's logins (which carry only the

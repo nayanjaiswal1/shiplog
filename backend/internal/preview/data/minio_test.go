@@ -25,8 +25,8 @@ func TestBucketPolicy(t *testing.T) {
 	if st.Effect != "Allow" || !slices.Equal(st.Action, []string{"s3:*"}) {
 		t.Fatalf("statement = %+v", st)
 	}
-	if !slices.Equal(st.Resource, []string{"arn:aws:s3:::sl-abc-0123", "arn:aws:s3:::sl-abc-0123/*"}) {
-		t.Fatalf("resources = %v; want the bucket and its objects only", st.Resource)
+	if !slices.Equal(st.Resource, []string{"arn:aws:s3:::sl-abc-0123", "arn:aws:s3:::sl-abc-0123/*", "arn:aws:s3:::sl-abc-0123-*"}) {
+		t.Fatalf("resources = %v; want the bucket, its objects and <bucket>-* only", st.Resource)
 	}
 }
 
