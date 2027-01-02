@@ -23,17 +23,45 @@ import (
 type Route struct {
 	Address string // "host:port" of the public service, from runtime.Address
 	Key     []byte // the task's preview key; checks tickets and cookies
+	// Asleep (milestone 6): the preview's services are scaled to zero.
+	// Nothing is forwarded; a wake request calls the table's wake hook.
+	Asleep bool
 }
 
 // Table maps a preview host (first DNS label) to its route. The runner loop
-// puts a route when a task is starting or ready and removes it otherwise.
+// puts a route when a task is starting, ready or asleep and removes it
+// otherwise. It also keeps when each host was last visited.
 type Table struct {
-	mu sync.RWMutex
-	m  map[string]Route
+	mu     sync.RWMutex
+	m      map[string]Route
+	visits map[string]time.Time
+	wake   func(host string)
 }
 
 // NewTable returns an empty table.
-func NewTable() *Table { return &Table{m: map[string]Route{}} }
+func NewTable() *Table { return &Table{m: map[string]Route{}, visits: map[string]time.Time{}} }
+
+// SetWake sets the hook a wake request of an asleep route calls (with the
+// host); it must not block.
+func (t *Table) SetWake(f func(host string)) {
+	t.mu.Lock()
+	t.wake = f
+	t.mu.Unlock()
+}
+
+// Visit records a visit of host now (milestone 6 idle clock).
+func (t *Table) Visit(host string) {
+	t.mu.Lock()
+	t.visits[host] = time.Now()
+	t.mu.Unlock()
+}
+
+// LastVisit is when host was last visited; zero when never.
+func (t *Table) LastVisit(host string) time.Time {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.visits[host]
+}
 
 // Put adds or replaces the route of host.
 func (t *Table) Put(host string, r Route) {
@@ -42,11 +70,19 @@ func (t *Table) Put(host string, r Route) {
 	t.mu.Unlock()
 }
 
-// Remove drops host; removing a missing host is a no-op.
+// Remove drops host and its last visit; removing a missing host is a
+// no-op.
 func (t *Table) Remove(host string) {
 	t.mu.Lock()
 	delete(t.m, host)
+	delete(t.visits, host)
 	t.mu.Unlock()
+}
+
+func (t *Table) wakeHook() func(string) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.wake
 }
 
 // Lookup returns the route of host.
@@ -141,7 +177,44 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		page(w, http.StatusForbidden, "Link expired", expiredMsg)
 		return
 	}
+	live := liveReload(r)
+	if route.Asleep {
+		// A background tab's reconnect loop must not keep a forgotten
+		// preview up: only a page load wakes it.
+		if !live && (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+			(r.Header.Get("Sec-Fetch-Mode") == "" || r.Header.Get("Sec-Fetch-Mode") == "navigate") {
+			if wake := p.table.wakeHook(); wake != nil {
+				wake(label)
+			}
+			w.Header().Set("Retry-After", "3")
+			pageHead(w, http.StatusServiceUnavailable, "Waking up",
+				"This preview was asleep and is starting again. This page reloads by itself.", `<meta http-equiv="refresh" content="3">`)
+			return
+		}
+		page(w, http.StatusServiceUnavailable, "This preview is asleep", "Open it in a browser tab to wake it.")
+		return
+	}
+	if !live {
+		p.table.Visit(label)
+	}
 	p.rp.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), addrKey{}, route.Address)))
+}
+
+// liveReload reports a request that neither counts as a visit nor wakes a
+// preview: WebSocket upgrades and dev-server live-reload streams and pings.
+func liveReload(r *http.Request) bool {
+	if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		return true
+	}
+	for _, v := range r.Header.Values("Accept") {
+		for _, part := range strings.Split(v, ",") {
+			mt, _, _ := strings.Cut(strings.TrimSpace(part), ";")
+			if mt = strings.ToLower(strings.TrimSpace(mt)); mt == "text/event-stream" || mt == "text/x-vite-ping" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func hasGoodCookie(r *http.Request, key []byte, label string, now time.Time) bool {
@@ -211,7 +284,11 @@ func filterSetCookie(h http.Header, host string) {
 }
 
 // page writes a small self-contained HTML error page.
-func page(w http.ResponseWriter, status int, title, msg string) {
+func page(w http.ResponseWriter, status int, title, msg string) { pageHead(w, status, title, msg, "") }
+
+// pageHead is page with extra trusted markup in <head> (no script: the
+// CSP allows none).
+func pageHead(w http.ResponseWriter, status int, title, msg, head string) {
 	h := w.Header()
 	h.Set("Content-Type", "text/html; charset=utf-8")
 	h.Set("Cache-Control", "no-store")
@@ -220,7 +297,7 @@ func page(w http.ResponseWriter, status int, title, msg string) {
 	w.WriteHeader(status)
 	t := html.EscapeString(title)
 	_, _ = w.Write([]byte(`<!doctype html><html lang="en"><head><meta charset="utf-8">` +
-		`<meta name="viewport" content="width=device-width,initial-scale=1"><title>` + t + `</title>` +
+		`<meta name="viewport" content="width=device-width,initial-scale=1"><title>` + t + `</title>` + head +
 		`<style>:root{color-scheme:light dark}body{font:16px/1.5 system-ui,sans-serif;max-width:32rem;margin:15vh auto;padding:0 16px}` +
 		`small{opacity:.6}</style></head><body><h1>` + t + `</h1><p>` + html.EscapeString(msg) + `</p>` +
 		`<small>shiplog preview · ` + strconv.Itoa(status) + `</small></body></html>`))

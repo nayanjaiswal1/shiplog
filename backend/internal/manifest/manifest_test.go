@@ -8,8 +8,8 @@ import (
 func TestParseValid(t *testing.T) {
 	ps, err := Parse("shiplog.yml", strings.NewReader(`
 projects:
-  mindforge:
-    repos: [nayanjaiswal1/lms]
+  notes:
+    repos: [acme/notes]
     components: { backend: "backend/**", frontend: "frontend/**" }
     overrides:
       tests: ["e2e/**"]
@@ -21,7 +21,7 @@ projects:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(ps) != 2 || ps[0].Slug != "mindforge" || ps[0].Name != "mindforge" || ps[1].Name != "Other Product" {
+	if len(ps) != 2 || ps[0].Slug != "notes" || ps[0].Name != "notes" || ps[1].Name != "Other Product" {
 		t.Fatalf("unexpected %+v", ps)
 	}
 	if ps[0].Components["backend"] != "backend/**" || ps[0].Overrides.Features["accounts"] != "auth" || len(ps[1].Repos) != 2 {

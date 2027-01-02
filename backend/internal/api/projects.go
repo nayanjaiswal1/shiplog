@@ -46,6 +46,7 @@ func (h *Handler) Routes(r chi.Router) {
 		r.Delete("/repos/{repoID}", h.removeRepo)
 		r.Post("/sync", h.sync)
 		r.Get("/compare", h.compare)
+		r.Get("/changes", h.changes)
 		r.Route("/qa", h.qaRoutes)
 		r.Route("/release-notes", h.notesRoutes)
 	})
@@ -325,4 +326,21 @@ func (h *Handler) compare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httputil.WriteJSON(w, http.StatusOK, res)
+}
+
+func (h *Handler) changes(w http.ResponseWriter, r *http.Request) {
+	p, _, ok := h.project(w, r)
+	if !ok {
+		return
+	}
+	items, next, err := h.Reports.Changes(r.Context(), p, r.URL.Query().Get("cursor"))
+	if errors.Is(err, report.ErrInput) {
+		httputil.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err != nil {
+		serverError(w, "list changes", err)
+		return
+	}
+	httputil.WriteJSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": next})
 }

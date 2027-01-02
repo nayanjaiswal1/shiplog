@@ -9,6 +9,29 @@ permissions:
   contents: read
 
 jobs:
+  # Public hygiene: no secrets in the history and no personal details in the tree. Needs no
+  # secrets and no kit, so a contributor's pull request can pass it.
+  hygiene:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the secret scan reads every commit
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache: false # gitleaks is not in backend/go.sum
+      - name: Secret scan (gitleaks)
+        run: go run github.com/zricethezav/gitleaks/v8@v8.30.1 git --redact --config .gitleaks.toml .
+      - name: Personal-details scan
+        # This file and the m8 contract quote the pattern itself.
+        run: |
+          if git grep -nIiE 'sadhaklab|ideapad|[A-Za-z]:\\Users\\|/home/nayan|100\.88\.31\.' -- . ':!.github/workflows/ci.yml' ':!openspec/changes/m8/contracts.md'; then
+            echo "personal details found (lines above)"; exit 1
+          fi
+
   backend:
     runs-on: ubuntu-latest
     defaults:
@@ -16,7 +39,7 @@ jobs:
         working-directory: backend
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:17.7-bookworm
         env:
           POSTGRES_USER: shiplog
           POSTGRES_HOST_AUTH_METHOD: trust # no password: reachable only inside the runner
@@ -120,8 +143,79 @@ jobs:
           kubectl get pods -A -o wide
           kubectl get events -A --sort-by=.lastTimestamp | tail -100
 
+  # The one-command local install (deploy/local, docs/install.md) end to end: images built
+  # from this commit, setup mode, the runner's isolation check from inside k3s, the admission
+  # policy, a second run changing nothing, and an uninstall leaving nothing behind.
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      COMPOSE: docker compose -f deploy/local/compose.yaml
+      KUBECONFIG: deploy/local/kubeconfig
+    steps:
+      - uses: actions/checkout@v4
+      # Private shared kit (github.com/nayanjaiswal1/kit): its read-only key builds the images.
+      - id: kit
+        uses: nayanjaiswal1/kit/.github/actions/access@c783446abed46ca4e18f78ea793b9e448a15ba85 # main
+        with:
+          deploy-key: ${{ secrets.KIT_DEPLOY_KEY }}
+      # check-policy.sh splits $as on purpose (SC2086, info): checked from warnings up.
+      - name: shellcheck
+        run: |
+          shellcheck deploy/local/*.sh
+          shellcheck -S warning deploy/runner/check-policy.sh
+      - name: Install
+        env:
+          SHIPLOG_BUILD_SSH: ${{ steps.kit.outputs.key-file }}
+        run: deploy/local/install.sh --build --yes
+      - name: The API is in setup mode
+        run: |
+          out=$(curl -fsS http://127.0.0.1:3000/api/setup)
+          echo "$out"
+          grep -q '"mode":"setup"' <<<"$out"
+      - name: The runner reports isolation ok
+        run: |
+          q="SELECT checks->'isolation'->>'status' FROM runners WHERE name = 'local' AND workspace_id IS NULL"
+          for _ in $(seq 36); do
+            s=$($COMPOSE exec -T postgres psql -U shiplog -d shiplog -tAc "$q")
+            echo "isolation: ${s:-not reported}"
+            [ "$s" = ok ] && exit 0
+            sleep 5
+          done
+          exit 1
+      - name: Admission policy keeps the runner inside its namespaces
+        run: |
+          inst=$(kubectl -n shiplog-runner get configmap shiplog-runner-instance -o jsonpath='{.data.instance}')
+          deploy/runner/check-policy.sh "$inst"
+      - name: A second install changes nothing
+        run: |
+          before=$(sha256sum deploy/local/.env)
+          deploy/local/install.sh --yes
+          [ "$(sha256sum deploy/local/.env)" = "$before" ] || { echo ".env changed"; exit 1; }
+          n=$($COMPOSE exec -T postgres psql -U shiplog -d shiplog -tAc "SELECT count(*) FROM runners")
+          [ "$n" = 1 ] || { echo "$n runners"; exit 1; }
+          kubectl -n shiplog-runner rollout status deploy/shiplog-runner --timeout=180s
+      - name: State on failure
+        if: failure()
+        run: |
+          $COMPOSE ps -a || true
+          $COMPOSE logs --no-color --tail=300 || true
+          kubectl get pods -A -o wide || true
+          kubectl get events -A --sort-by=.lastTimestamp | tail -100 || true
+          kubectl -n shiplog-runner logs deploy/shiplog-runner --tail=300 || true
+      - name: Uninstall leaves nothing behind
+        run: |
+          deploy/local/uninstall.sh --purge --yes
+          left=$(
+            docker ps -aq --filter label=com.docker.compose.project=shiplog
+            docker volume ls -q --filter label=com.docker.compose.project=shiplog
+            docker network ls -q --filter label=com.docker.compose.project=shiplog
+          )
+          [ -z "$left" ] || { echo "left behind: $left"; exit 1; }
+          [ ! -e deploy/local/.env ] && [ ! -e deploy/local/kubeconfig ]
+
   # Production images. Pull requests build them (the Dockerfiles stay deployable);
-  # main pushes them to GHCR as :main and :sha-<commit>.
+  # main pushes them to GHCR as :main and :sha-<short>, the first 7 characters of the commit.
   images:
     runs-on: ubuntu-latest
     permissions:
@@ -134,8 +228,13 @@ jobs:
           - { component: backend, context: backend, target: "" }
           - { component: frontend, context: frontend, target: "" }
           - { component: runner, context: backend, target: runner }
+          # Default image of task services and Jobs (SHIPLOG_DEFAULT_IMAGE), runner's ToolImage.
+          - { component: toolchain, context: deploy/toolchain, target: "" }
     steps:
       - uses: actions/checkout@v4
+      # Short commit for the :sha-<short> tag; the same 7 characters in every job.
+      - id: sha
+        run: echo "short=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
       - id: kit
         uses: nayanjaiswal1/kit/.github/actions/access@c783446abed46ca4e18f78ea793b9e448a15ba85 # main
         with:
@@ -156,6 +255,51 @@ jobs:
           push: ${{ github.event_name == 'push' }}
           tags: |
             ghcr.io/${{ github.repository_owner }}/shiplog-${{ matrix.component }}:main
-            ghcr.io/${{ github.repository_owner }}/shiplog-${{ matrix.component }}:sha-${{ github.sha }}
+            ghcr.io/${{ github.repository_owner }}/shiplog-${{ matrix.component }}:sha-${{ steps.sha.outputs.short }}
+          cache-from: type=gha,scope=${{ matrix.component }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.component }}
+
+  # Images built on the toolchain image, after it: on main from the toolchain of the same
+  # commit, on pull requests from :main.
+  images-on-toolchain:
+    needs: images
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Agent container of coding tasks (SHIPLOG_AGENT_IMAGE): toolchain plus pinned Claude Code and Codex.
+          - { component: agent, context: deploy/agent }
+    steps:
+      - uses: actions/checkout@v4
+      # Short commit for the :sha-<short> tag; the same 7 characters in every job.
+      - id: sha
+        run: echo "short=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+      # A pull request builds its own base image: GHCR has one only after a push to main, and a
+      # change to the toolchain is tested together with the images on top of it.
+      - if: github.event_name == 'pull_request'
+        run: |
+          docker build -t shiplog-toolchain:pr deploy/toolchain
+          docker build --build-arg BASE=shiplog-toolchain:pr ${{ matrix.context }}
+      - if: github.event_name == 'push'
+        uses: docker/setup-buildx-action@v3
+      - if: github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - if: github.event_name == 'push'
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          build-args: BASE=ghcr.io/${{ github.repository_owner }}/shiplog-toolchain:sha-${{ steps.sha.outputs.short }}
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/shiplog-${{ matrix.component }}:main
+            ghcr.io/${{ github.repository_owner }}/shiplog-${{ matrix.component }}:sha-${{ steps.sha.outputs.short }}
           cache-from: type=gha,scope=${{ matrix.component }}
           cache-to: type=gha,mode=max,scope=${{ matrix.component }}

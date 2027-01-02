@@ -1,4 +1,6 @@
-# In-cluster Postgres for the box.
+# In-cluster Postgres for the single k3s machine.
+# Moving an existing volume from the earlier postgres:17-alpine image: run REINDEX DATABASE shiplog
+# once after the switch (musl and glibc sort text differently, so text indexes need rebuilding).
 apiVersion: v1
 kind: Service
 metadata: { name: postgres }
@@ -19,7 +21,7 @@ spec:
     spec:
       containers:
         - name: postgres
-          image: postgres:17-alpine
+          image: postgres:17.7-bookworm
           env:
             - { name: POSTGRES_USER, value: shiplog }
             - { name: POSTGRES_DB, value: shiplog }
@@ -41,7 +43,7 @@ spec:
         storageClassName: local-path
         resources: { requests: { storage: 5Gi } }
 ---
-# Nightly pg_dump at 03:30 (fms runs at 03:00), keeps the newest 7 dumps.
+# Nightly pg_dump at 03:30, keeps the newest 7 dumps.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata: { name: postgres-backups }
@@ -66,7 +68,7 @@ spec:
           restartPolicy: Never
           containers:
             - name: backup
-              image: postgres:17-alpine
+              image: postgres:17.7-bookworm
               env:
                 - { name: PGHOST, value: postgres }
                 - { name: PGUSER, value: shiplog }

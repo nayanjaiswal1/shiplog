@@ -5,7 +5,7 @@ description: Mandatory pre-flight and post-flight checklist for ANY code change 
 
 # ai-bug-guard
 
-Derived from ~200 entries in `C:\Users\jaisw\bugfix-log.md`. Run PRE before writing code, POST before saying "done". Only apply the lines relevant to the change; skip the rest silently. Report a violation only if found.
+Derived from ~200 entries in a bugfix log of past AI-code bugs. Run PRE before writing code, POST before saying "done". Only apply the lines relevant to the change; skip the rest silently. Report a violation only if found.
 
 ## PRE (before writing)
 1. **Reuse search (top bug, ~25%)** - grep the repo for an existing helper/component/type/constant doing the same thing (decodeJSON, claims, balance math, tabs, icons, cursor codecs, column lists). Reuse it. If the same logic now exists twice, hoist it to one shared place in this change. Don't leave "helper is unexported" style comments - export it.
@@ -27,7 +27,7 @@ Derived from ~200 entries in `C:\Users\jaisw\bugfix-log.md`. Run PRE before writ
 13. **Tests must fail when behavior breaks**, test the real function (not a copy), and never touch real data.
 14. **Prune** - delete what you replaced: dead code, unused imports/exports, old module left beside the new one. No stubs, no TODOs, no flag parsed but unused. Go: `deadcode -test ./...`; frontend: `bun x knip` - check nothing you touched is listed.
 15. **Dedupe check** - re-grep for the logic you just wrote; if it exists elsewhere, merge.
-16. **Log** - after a confirmed fix/refactor, append to `C:\Users\jaisw\bugfix-log.md` per global rules (UTF-8 explicitly, never edit old entries). If the bug fits a class above, name the class so counts stay exact.
+16. **Log** - after a confirmed fix/refactor, append to your bugfix log, if you keep one (UTF-8 explicitly, never edit old entries). If the bug fits a class above, name the class so counts stay exact.
 
 ## Output
 End with one line: `ai-bug-guard: <checks that mattered / violations fixed / not verified>`.

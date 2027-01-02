@@ -1,0 +1,15 @@
+# Secret scan for the CI job "hygiene": gitleaks' default rules plus an allowlist for test files
+# whose made-up values look like keys. Add a path here only for a fake value, with a comment.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Made-up test values that look like keys"
+paths = [
+  # Runner cache report test: image keys are the fixed hex string "0123456789ab".
+  '''^backend/internal/runnerapi/m6_test\.go$''',
+  # Tasks cache test: the same fixed "0123456789ab" image keys.
+  '''^backend/internal/tasks/m6_test\.go$''',
+  # Vault rotation test (in git history only; the file is gone from the tree): keys "0123456789abcdef...-old/-new".
+  '''^backend/pkg/secrets/secrets_test\.go$''',
+]

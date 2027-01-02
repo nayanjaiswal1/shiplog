@@ -37,6 +37,7 @@ type event struct {
 		FullName string `json:"full_name"`
 	} `json:"repository"`
 	PullRequest struct {
+		Number int  `json:"number"`
 		Merged bool `json:"merged"`
 	} `json:"pull_request"`
 	Ref        string `json:"ref"`
@@ -99,7 +100,7 @@ func (h *Webhook) apply(ctx context.Context, tx pgx.Tx, name string, ev event) e
 		return h.WS.InstallationEvent(ctx, tx, ev.Action, inst)
 	case "installation_repositories":
 		for _, r := range ev.ReposAdded {
-			if err := touchAndQueue(ctx, tx, inst, r.FullName, []Resource{All}); err != nil {
+			if err := touchAndQueue(ctx, tx, inst, r.FullName, []Resource{All}, 0); err != nil {
 				return err
 			}
 		}
@@ -113,12 +114,22 @@ func (h *Webhook) apply(ctx context.Context, tx pgx.Tx, name string, ev event) e
 	if inst <= 0 || repo == "" {
 		return nil
 	}
-	return touchAndQueue(ctx, tx, inst, repo, route(name, ev.Action, ev.PullRequest.Merged, ev.Ref, ev.RefType))
+	pr := 0
+	if name == "pull_request" && slices.Contains(prPreviewActions, ev.Action) {
+		pr = ev.PullRequest.Number
+	}
+	return touchAndQueue(ctx, tx, inst, repo, route(name, ev.Action, ev.PullRequest.Merged, ev.Ref, ev.RefType), pr)
 }
 
+// prPreviewActions are the pull_request actions that can change a PR's
+// preview (contracts m5 §3.3).
+var prPreviewActions = []string{"opened", "reopened", "synchronize", "closed", "labeled", "unlabeled", "edited",
+	"ready_for_review", "converted_to_draft"}
+
 // touchAndQueue records that repo had an event and queues its refreshes, in
-// the projects of the workspaces linked to installation inst.
-func touchAndQueue(ctx context.Context, tx pgx.Tx, inst int64, repo string, res []Resource) error {
+// the projects of the workspaces linked to installation inst, and with pr >
+// 0 a sync of that PR's preview.
+func touchAndQueue(ctx context.Context, tx pgx.Tx, inst int64, repo string, res []Resource, pr int) error {
 	tag, err := tx.Exec(ctx,
 		`UPDATE repos r SET event_at = now() FROM projects p, workspaces w
 		 WHERE r.project_id = p.id AND w.id = p.workspace_id AND w.github_installation_id = $1
@@ -130,6 +141,9 @@ func touchAndQueue(ctx context.Context, tx pgx.Tx, inst int64, repo string, res 
 		if err := EnqueueRepo(ctx, tx, inst, repo, x); err != nil {
 			return err
 		}
+	}
+	if pr > 0 {
+		return EnqueuePRPreview(ctx, tx, inst, repo, pr)
 	}
 	return nil
 }

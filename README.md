@@ -1,61 +1,78 @@
 # shiplog
 
-One place to see what was built, fixed, tested, documented and released, across every repo of every project, derived automatically from GitHub.
+shiplog does two things for the GitHub repos of a project:
 
-Replaces the separate sources of truth teams usually keep: release notes, product docs, a test-management tool (e.g. TestRail) and scattered automation results.
+- **Release tracking.** It reads pull requests, tags, issues and CI runs from GitHub and shows
+  what was built, fixed, tested and released between two versions. An MCP server lets your own
+  AI tool (Claude, Cursor, Copilot) turn those facts into release notes, docs and test cases.
+- **Tasks.** You write a prompt; a coding agent (Claude Code or Codex) edits the project in an
+  isolated container on Kubernetes, and you watch a live preview of the running app change.
+  When you like the result, shiplog pushes a branch and opens a pull request with the preview link.
 
-- **Facts come from code.** PRs, tags, issues and CI runs are read from GitHub and classified/linked deterministically.
-- **Prose comes from your own AI.** shiplog ships an MCP server; Claude, Cursor or Copilot turn the facts into release notes, docs and test cases.
-- **GitHub stays the source of truth.** shiplog syncs it into Postgres; outputs are written back as Releases, PRs, issues and repo files.
-- **A UI for everyone else.** Compare versions, test board, run screen, release readiness.
+GitHub stays the source of truth. Your code, keys and data stay on your machine or cluster,
+apart from what goes to GitHub and to the model provider you choose.
 
-Status: MVP (auth, projects, GitHub sync, compare, MCP read tools). See [docs/design.md](docs/design.md) and the [discussion log](docs/discussion-log.md). Work is tracked in issues by milestone.
+![Comparing two releases of a project](docs/screenshots/compare-features-desktop-light.png)
 
-## Screens
+More screens at desktop and mobile width, light and dark: [docs/screenshots](docs/screenshots).
 
-| Compare | Project |
-|---|---|
-| ![Compare two releases](docs/screenshots/compare-features-desktop-light.png) | ![Project with release timeline](docs/screenshots/project-desktop-dark.png) |
+## Status
 
-Every screen at desktop and mobile width, light and dark: [docs/screenshots](docs/screenshots). Design notes: [docs/design-language.md](docs/design-language.md).
+Pre-release. Nothing is published yet, and two things stop a stranger from running it today:
 
-## Run it locally
+- The shared library `kit` (`github.com/nayanjaiswal1/kit`) is private, so the code cannot be
+  built without read access to it.
+- The container images on GHCR are not public, so the installer cannot pull them without
+  `docker login ghcr.io` and access.
 
-Needs Go 1.26+, Bun 1.4+, Docker (for Postgres) and the GitHub CLI.
+Until that changes, installing needs access the maintainer gives. The one-command install and the
+guided GitHub setup exist, but have not yet been proven on Docker Desktop or with a stranger's
+GitHub account. Progress: [open-source checklist](docs/open-source.md) and
+[roadmap](docs/tasks/roadmap.md).
 
-```sh
-make db            # throwaway Postgres "shiplog-pg" on 127.0.0.1:55432
-make env           # writes backend/.env with fresh secrets (never commit it)
-make dev-backend   # API on 127.0.0.1:8080, runs migrations on start
-make dev-frontend  # web UI on http://localhost:3000
-make test          # Go tests (DB tests use the same Postgres) + frontend tests
-make db-rm         # remove the Postgres container
-```
+## Install
 
-To host it (images, Kubernetes manifests, GitHub OAuth/App setup, every env var): [docs/hosting.md](docs/hosting.md).
-
-### Sign-in
-
-- **Local:** with `SHIPLOG_DEV=1`, no OAuth app configured and the API bound to localhost, the login page offers "Sign in with local gh CLI" (uses `gh auth token`).
-- **GitHub OAuth:** create an OAuth app at GitHub → Settings → Developer settings → OAuth Apps with callback URL `http://localhost:3000/api/auth/github/callback`, then set `SHIPLOG_GITHUB_CLIENT_ID` and `SHIPLOG_GITHUB_CLIENT_SECRET` in `backend/.env`. shiplog asks for the `repo`, `read:user` and `read:org` scopes. Configuring OAuth turns the local login off.
-- **GitHub App (optional, for teams):** register an app, then set `SHIPLOG_GITHUB_APP_ID`, `_SLUG`, `_PRIVATE_KEY` and `_WEBHOOK_SECRET` (see `.env.example` for the Setup URL, webhook and permissions). Installing it on an org creates a team workspace that syncs with installation tokens; members see only the projects whose repos they can read on GitHub.
-
-### Projects
-
-Create a project in the UI, add repos (`owner/name`), press **Sync now**, then **Compare** two version tags. Projects can also be imported from a `shiplog.yml` (see `shiplog.example.yml`; validate with `go run ./cmd/shiplog check ../shiplog.yml` from `backend/`).
-
-### MCP
-
-Create a token under **MCP access**, then for Claude Code:
+One command runs shiplog with its preview runner in Docker on your machine. It needs Docker with
+at least 6 GiB of memory and Docker Compose 2.20 or later, and listens on `127.0.0.1` only.
 
 ```sh
-claude mcp add --transport http shiplog http://localhost:3000/mcp --header "Authorization: Bearer <token>"
+deploy/local/install.sh            # add --build to build the images from this checkout
 ```
 
-Tools: `list_projects`, `compare_releases`, `get_change`, `feature_status`, `find_gaps`, `release_notes`. Prompts: `release-notes`, `what-changed`, `retest-plan`, `feature-doc`, `test-cases-from-pr`.
+It prints a link to a setup page that creates your own GitHub App. Requirements, flags, upgrades
+and uninstall: [docs/install.md](docs/install.md). To run it on a server or your own cluster:
+[docs/hosting.md](docs/hosting.md).
 
-### Layout
+## Your first task
 
-- `backend/pkg/` generic packages (sessions, OAuth, DB + migrations, HTTP helpers, MCP transport). No shiplog imports.
-- `backend/internal/` shiplog: config, GitHub client, sync, classify/link/compare, MCP tools, API.
-- `frontend/shared/` reusable UI, API client and auth shell. No shiplog imports.
+[docs/first-task.md](docs/first-task.md) walks through it, screen by screen: create the GitHub
+App, add a model key, pick a repo, let shiplog draft and you approve its
+[`.shiplog/preview.yml`](docs/tasks/config.md), write a prompt, open the preview, then push and
+open a pull request.
+
+No project of your own to try? Copy the small notes app in [examples/notes](examples/notes/README.md)
+into a new repo and start there.
+
+## Security
+
+Coding agents run in restricted containers that hold no model key or GitHub token and cannot reach
+private networks, but containers share the machine's kernel, so this stops mistakes and ordinary
+misuse, not a skilled attacker with a kernel exploit, and the agent can still send out the code and
+test data it works on. Use it with people you trust, keep real customer data out of seeds, and read
+[SECURITY.md](SECURITY.md) for the full limits and how to report a problem privately.
+
+Full design: [docs/tasks/security.md](docs/tasks/security.md).
+
+## Documentation
+
+All docs are Markdown in this repo: [docs/README.md](docs/README.md) is the index.
+
+## Contributing
+
+Developer setup, layout, coding rules and how to send a pull request:
+[CONTRIBUTING.md](CONTRIBUTING.md). Everyone taking part follows the
+[code of conduct](CODE_OF_CONDUCT.md).
+
+## Licence
+
+[Apache-2.0](LICENSE).

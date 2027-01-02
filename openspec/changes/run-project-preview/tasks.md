@@ -2,12 +2,12 @@
 
 Do not start until the proposal is approved. Each numbered group is one PR. A box is ticked only after its check was run.
 
-## 0. Try the risky parts first (throwaway, in `shiplog-test` on the ideapad)
+## 0. Try the risky parts first (throwaway, in `shiplog-test` on a test k3s machine)
 - [x] 0.1 Create the namespace with a 4 GB limit and network rules
 - [x] 0.2 From a pod: public internet works; the server, local network, Tailscale, Kubernetes API and other apps are blocked, also in the pod's first second
 - [x] 0.2b Prove that a waiting first container closes the half-second gap found in 0.2
 - [ ] 0.3 Start MindForge by hand; sign in; note start time, memory and missing settings
-- [ ] 0.4 Write the admission policy that keeps the runner in its own namespaces, and test it on a throwaway cluster, not on the ideapad
+- [ ] 0.4 Write the admission policy that keeps the runner in its own namespaces, and test it on a throwaway cluster, not on the test k3s machine
 - [ ] 0.5 Delete the namespace and confirm that nothing is left
 - [ ] 0.6 Go or no-go with the owner; correct the design and the MindForge example
 

@@ -47,7 +47,7 @@ List high-risk behaviours and check whether a test would **fail** if each one br
 - Error paths: does the handler return the right status and leave no partial writes?
 
 ### 4. Bug history cross-check (sonnet subagent)
-Read `C:\Users\jaisw\bugfix-log.md` (only entries for this project) plus any project docs of known bug patterns (e.g. `docs/ai-pattern-learnings.md`). For each fixed bug, find the regression test that would catch it coming back. Report every bug that has none. This is the highest-value gap list.
+Read your bugfix log, if you keep one (only entries for this project), plus any project docs of known bug patterns (e.g. `docs/ai-pattern-learnings.md`). For each fixed bug, find the regression test that would catch it coming back. Report every bug that has none. This is the highest-value gap list.
 
 ### 5. Optional mutation check
 Only if the user asks, and only on 1–3 critical packages named in step 3:

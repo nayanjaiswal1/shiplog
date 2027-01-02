@@ -65,13 +65,13 @@ func (h *Handler) Routes(r chi.Router) {
 
 func uid(r *http.Request) string { id, _ := auth.UserID(r.Context()); return id }
 
-// installURL starts the App install ("" when no App is configured). GitHub
+// InstallURL starts the App install ("" when no App is configured). GitHub
 // hands state back on the Setup URL: the workspace to link, or none for a new one.
-func (h *Handler) installURL(workspaceID string) string {
-	if h.App.Slug == "" {
+func (a AppInfo) InstallURL(workspaceID string) string {
+	if a.Slug == "" {
 		return ""
 	}
-	u := h.App.WebURL + "/apps/" + h.App.Slug + "/installations/new"
+	u := a.WebURL + "/apps/" + a.Slug + "/installations/new"
 	if workspaceID != "" {
 		u += "?state=" + url.QueryEscape(workspaceID)
 	}
@@ -91,7 +91,7 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{
-		"items": items, "invites": invites, "install_url": h.installURL(""),
+		"items": items, "invites": invites, "install_url": h.App.InstallURL(""),
 	})
 }
 
@@ -205,7 +205,7 @@ func (h *Handler) current(w http.ResponseWriter, r *http.Request) {
 	}
 	installURL := ""
 	if cur.CanManage() && !ws.Installed {
-		installURL = h.installURL(cur.ID)
+		installURL = h.App.InstallURL(cur.ID)
 	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{
 		"workspace": ws, "members": members, "invites": invites,

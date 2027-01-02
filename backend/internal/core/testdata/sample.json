@@ -1,0 +1,1013 @@
+{
+ "repo": "acme/notes",
+ "tags": [
+  {
+   "name": "v0.1.0",
+   "sha": "f053ddb33a01ef331339f35d551e151926d9a008",
+   "date": "2026-03-02T09:00:00Z",
+   "commits": []
+  },
+  {
+   "name": "v0.2.0",
+   "sha": "9d2024bf945ca734198d0febc7d50ef693356a1d",
+   "date": "2026-03-03T21:57:00Z",
+   "commits": [
+    {
+     "sha": "a751d0628e7b14aca6c2086fd69f378f313bc6f9",
+     "message": "feat(notes): create and list notes (#2)"
+    },
+    {
+     "sha": "0d9afd03d972335b88ddc55dac318201c742a259",
+     "message": "feat(editor): markdown preview (#3)"
+    },
+    {
+     "sha": "f7adcf604689b6507c17fdc26b6c896fd2cc8a9d",
+     "message": "fix(notes): keep line breaks when saving (#4)"
+    },
+    {
+     "sha": "fc5a97998b74e4c4e2f6dea30d73256960961a04",
+     "message": "chore(deps): bump the go-minor group with 2 updates (#5)"
+    },
+    {
+     "sha": "9c21fbfa9cf0dd115e509b09e46c6dd5d65dbe4e",
+     "message": "ci: run tests on pull requests (#6)"
+    },
+    {
+     "sha": "f055dd93947667877cb99d92a8d556c4b5451e0e",
+     "message": "docs: setup steps in the README (#7)"
+    },
+    {
+     "sha": "93191b2688c85e299bca4d232ddfae2594402a99",
+     "message": "feat(search): full-text search over titles and bodies (#8)"
+    },
+    {
+     "sha": "36ab3a80e62e013b6341fa56bf53bfc2607c4112",
+     "message": "fix(search): escape quotes in the query (#9)"
+    },
+    {
+     "sha": "a44e8542f072c455ce471b68ca1e707cc53e0484",
+     "message": "refactor(store): one query helper for notes (#10)"
+    },
+    {
+     "sha": "2edbcc1afe33173ee6c8f36da9800076ef5822c3",
+     "message": "test(notes): cover empty and very long notes (#11)"
+    },
+    {
+     "sha": "cab8795e6fcc1c43fe708931ca939a902623d577",
+     "message": "perf(search): index note bodies (#12)"
+    },
+    {
+     "sha": "3a805745b11bffa5ea72652b0ee9d716fb0ae4ec",
+     "message": "feat(tags): tag notes and filter by tag (#13)"
+    },
+    {
+     "sha": "4aab0ba6803d901a14d9e8d82bbfc6ab7431c7b8",
+     "message": "fix(tags): trim spaces around tag names (#14)"
+    },
+    {
+     "sha": "8cc4d53cb2aaf31986c7bbed45a161e198d18482",
+     "message": "Add a keyboard shortcut for a new note (#15)"
+    },
+    {
+     "sha": "fc03cad0c4f57b474a0ad0e76b99c8c1b5919f4d",
+     "message": "Tidy the settings page (#16)"
+    },
+    {
+     "sha": "11e2fb023b50dcdffcb7d7fd556494964fe40c11",
+     "message": "feat(auth): sign in with a magic link (#17)"
+    },
+    {
+     "sha": "6ec53ea26a75102f9c9ffca32546c900bfe7f75a",
+     "message": "fix(auth): expire magic links after 15 minutes (#18)"
+    },
+    {
+     "sha": "6b6160d6d58d4c84b79312d8275fb6d64790c43d",
+     "message": "build: multi-stage Dockerfile (#19)"
+    },
+    {
+     "sha": "0d1314cdb211da6785c83a7c08c07d18a2fbb9ad",
+     "message": "style: format the web app with prettier (#20)"
+    },
+    {
+     "sha": "6e0e7cd51f959b2889c9515f5965992d4affd85d",
+     "message": "feat(export): download all notes as a zip (#21)"
+    },
+    {
+     "sha": "9d2024bf945ca734198d0febc7d50ef693356a1d",
+     "message": "chore(main): release 0.2.0 (#22)"
+    }
+   ]
+  },
+  {
+   "name": "v0.3.0",
+   "sha": "9ae0e944f29cc831398f706c937234c058d2b5e5",
+   "date": "2026-04-06T17:39:00Z",
+   "commits": [
+    {
+     "sha": "9a1f0199c6de8a3705fe783ed1163aa8a4d99bdf",
+     "message": "feat(sharing): share a note by link (#23)"
+    },
+    {
+     "sha": "6acb8daf4beefb4d5f6b3c69a219627f1438fafb",
+     "message": "fix(sharing): read-only links cannot edit (#24)"
+    },
+    {
+     "sha": "f1cc11c6e3ae8760fe5e585bafcf81b9605d4a7d",
+     "message": "chore(deps): bump vite from 6.1.0 to 6.2.1 (#25)"
+    },
+    {
+     "sha": "b5a680dba0edfc5bbca3cc08a6a8be90f8875f10",
+     "message": "feat(editor): checklists in notes (#26)"
+    },
+    {
+     "sha": "f6d48c3b948aa3eac1c5592736dfbe71d67c13df",
+     "message": "fix(editor): cursor jumps after paste (#27)"
+    },
+    {
+     "sha": "b6f4badc76518290b4ffe75867265abcf0af49d4",
+     "message": "docs(api): document the notes endpoints (#28)"
+    },
+    {
+     "sha": "8f70250e6b1580d5ca0fa531a440e4eee89a0588",
+     "message": "refactor(editor): toolbar in its own component (#29)"
+    },
+    {
+     "sha": "78c176d2986babf7bc1fd65895e22a49b74f55a2",
+     "message": "perf(notes): paginate the note list (#30)"
+    },
+    {
+     "sha": "b4ebbb1eb4fe030662a68c1aed46db76f3223123",
+     "message": "fix(export): include tags in the zip (#31)"
+    },
+    {
+     "sha": "777bec408ad45462c81a84a1e2b3b0bd7cfde7b0",
+     "message": "test(sharing): link expiry cases (#32)"
+    },
+    {
+     "sha": "0fb609abe9f990ecd51f4e43dafe8d2a98e16496",
+     "message": "ci: cache Go modules (#33)"
+    },
+    {
+     "sha": "906923f48675b795e01cd1f85b1809e5a937df85",
+     "message": "feat(trash): restore deleted notes for 30 days (#34)"
+    },
+    {
+     "sha": "a4646d788acd46223a2e7e9acf1ac095da4932f4",
+     "message": "Fixed a typo on the sign-in page (#35)"
+    },
+    {
+     "sha": "b76ccf1c3da74260b28dc641f288e82404c4ed73",
+     "message": "feat(reminders): remind me about a note (#37)"
+    },
+    {
+     "sha": "9ae0e944f29cc831398f706c937234c058d2b5e5",
+     "message": "chore(main): release 0.3.0 (#36)"
+    }
+   ]
+  }
+ ],
+ "prs": [
+  {
+   "repo": "acme/notes",
+   "number": 2,
+   "title": "feat(notes): create and list notes",
+   "author": "",
+   "url": "https://github.com/acme/notes/pull/2",
+   "labels": [],
+   "merged_at": "2026-03-03T09:37:00Z",
+   "merge_sha": "a751d0628e7b14aca6c2086fd69f378f313bc6f9",
+   "files": [
+    {
+     "path": "api/notes.go",
+     "status": "added",
+     "additions": 20,
+     "deletions": 3
+    },
+    {
+     "path": "api/notes_test.go",
+     "status": "modified",
+     "additions": 20,
+     "deletions": 3
+    },
+    {
+     "path": "web/src/NoteList.tsx",
+     "status": "modified",
+     "additions": 20,
+     "deletions": 3
+    }
+   ]
+  },
+  {
+   "repo": "acme/notes",
+   "number": 3,
+   "title": "feat(editor): markdown preview",
+   "author": "",
+   "url": "https://github.com/acme/notes/pull/3",
+   "labels": [],
+   "merged_at": "2026-03-03T10:14:00Z",
+   "merge_sha": "0d9afd03d972335b88ddc55dac318201c742a259",
+   "files": [
+    {
+     "path": "web/src/Editor.tsx",
+     "status": "added",
+     "additions": 20,
+     "deletions": 3
+    },
+    {
+     "path": "web/src/Preview.tsx",
+     "status": "modified",
+     "additions": 20,
+     "deletions": 3
+    }
+   ]
+  },
+  {
+   "repo": "acme/notes",
+   "number": 4,
+   "title": "fix(notes): keep line breaks when saving",
+   "author": "",
+   "url": "https://github.com/acme/notes/pull/4",
+   "labels": [],
+   "merged_at": "2026-03-03T10:51:00Z",
+   "merge_sha": "f7adcf604689b6507c17fdc26b6c896fd2cc8a9d",
+   "files": [
+    {
+     "path": "api/notes.go",
+     "status": "added",
+     "additions": 20,
+     "deletions": 3
+    },
+    {
+     "path": "api/notes_test.go",
+     "status": "modified",
+     "additions": 20,
+     "deletions": 3
+    }
+   ]
+  },
+  {
+   "repo": "acme/notes",
+   "number": 5,
+   "title": "chore(deps): bump the go-minor group with 2 updates",
+   "author": "",
+   "url": "https://github.com/acme/notes/pull/5",
+   "labels": [
+    "dependencies"
+   ],
+   "merged_at": "2026-03-03T11:28:00Z",
+   "merge_sha": "fc5a97998b74e4c4e2f6dea30d73256960961a04",
+   "files": [
+    {
+     "path": "api/go.mod",
+     "status": "added",
+     "additions": 20,
+     "deletions": 3
+    },
+    {
+     "path": "api/go.sum",
+     "status": "modified",
+     "additions": 20,
+     "deletions": 3
+    }
+   ]
+  },
+  {
+   "repo": "acme/notes",
+   "number": 6,
+   "title": "ci: run tests on pull requests",
+   "author": "",
+   "url": "https://github.com/acme/notes/pull/6",
+   "labels": [],
+   "merged_at": "2026-03-03T12:05:00Z",
+   "merge_sha": "9c21fbfa9cf0dd115e509b09e46c6dd5d65dbe4e",
+   "files": [
+    {
+     "path": ".github/workflows/test.yml",
+     "status": "added",
+     "additions": 20,
+     "deletions": 3
+    }
+   ]
+  },
+  {
+   "repo": "acme/notes",
+   "number": 7,
+   "title": "docs: setup steps in the README",
+   "author": "",
+   "url": "https://github.com/acme/notes/pull/7",
+   "labels": [],
+   "merged_at": "2026-03-03T12:42:00Z",
+   "merge_sha": "f055dd93947667877cb99d92a8d556c4b5451e0e",
+   "files": [
+    {
+     "path": "README.md",
+     "status": "added",
+     "additions": 20,
+     "deletions": 3
+    }
+   ]
+  },
+  {
+   "repo": "acme/notes",
+   "number": 8,
+   "title": "feat(search): full-text search over titles and bodies",
+   "author": "",
+   "url": "https://github.com/acme/notes/pull/8",
+   "labels": [],
+   "merged_at": "2026-03-03T13:19:00Z",
+   "merge_sha": "93191b2688c85e299bca4d232ddfae2594402a99",
+   "files": [
+    {
+     "path": "api/search.go",
+     "status": "added",
+     "additions": 20,
+     "deletions": 3
+    },
+    {
+     "path": "api/search_test.go",
+     "status": "modified",
+     "additions": 20,
+     "deletions": 3
+    },
+    {
+     "path": "web/src/SearchBox.tsx",
+     "status": "modified",
+     "additions": 20,
+     "deletions": 3
+    }
+   ]
+  },
+  {
+   "repo": "acme/notes",
+   "number": 9,
+   "title": "fix(search): escape quotes in the query",
+   "author": "",
+   "url": "https://github.com/acme/notes/pull/9",
+   "labels": [],
+   "merged_at": "2026-03-03T13:56:00Z",
+   "merge_sha": "36ab3a80e62e013b6341fa56bf53bfc2607c4112",
+   "files": [
+    {
+     "path": "api/search.go",
+     "status": "added",
+     "additions": 20,
+     "deletions": 3
+    },
+    {
+     "path": "api/search_test.go",
+     "status": "modified",
+     "additions": 20,
+     "deletions": 3
+    }
+   ]
+  },
+  {
+   "repo": "acme/notes",
+   "number": 10,
+   "title": "refactor(store): one query helper for notes",
+   "author": "",
+   "url": "https://github.com/acme/notes/pull/10",
+   "labels": [],
+   "merged_at": "2026-03-03T14:33:00Z",
+   "merge_sha": "a44e8542f072c455ce471b68ca1e707cc53e0484",
+   "files": [
+    {
+     "path": "api/store.go",
+     "status": "added",
+     "additions": 20,
+     "deletions": 3
+    }
+   ]
+  },
+  {
+   "repo": "acme/notes",
+   "number": 11,
+   "title": "test(notes): cover empty and very long notes",
+   "author": "",
+   "url": "https://github.com/acme/notes/pull/11",
+   "labels": [],
+   "merged_at": "2026-03-03T15:10:00Z",
+   "merge_sha": "2edbcc1afe33173ee6c8f36da9800076ef5822c3",
+   "files": [
+    {
+     "path": "api/notes_test.go",
+     "status": "added",
+     "additions": 20,
+     "deletions": 3
+    }
+   ]
+  },
+  {
+   "repo": "acme/notes",
+   "number": 12,
+   "title": "perf(search): index note bodies",
+   "author": "",
+   "url": "https://github.com/acme/notes/pull/12",
+   "labels": [],
+   "merged_at": "2026-03-03T15:47:00Z",
+   "merge_sha": "cab8795e6fcc1c43fe708931ca939a902623d577",
+   "files": [
+    {
+     "path": "db/migrations/002_search_index.sql",
+     "status": "added",
+     "additions": 20,
+     "deletions": 3
+    }
+   ]
+  },
+  {
+   "repo": "acme/notes",
+   "number": 13,
+   "title": "feat(tags): tag notes and filter by tag",
+   "author": "",
+   "url": "https://github.com/acme/notes/pull/13",
+   "labels": [],
+   "merged_at": "2026-03-03T16:24:00Z",
+   "merge_sha": "3a805745b11bffa5ea72652b0ee9d716fb0ae4ec",
+   "files": [
+    {
+     "path": "api/tags.go",
+     "status": "added",
+     "additions": 20,
+     "deletions": 3
+    },
+    {
+     "path": "api/tags_test.go",
+     "status": "modified",
+     "additions": 20,
+     "deletions": 3
+    },
+    {
+     "path": "web/src/TagFilter.tsx",
+     "status": "modified",
+     "additions": 20,
+     "deletions": 3
+    }
+   ]
+  },
+  {
+   "repo": "acme/notes",
+   "number": 14,
+   "title": "fix(tags): trim spaces around tag names",
+   "author": "",
+   "url": "https://github.com/acme/notes/pull/14",
+   "labels": [],
+   "merged_at": "2026-03-03T17:01:00Z",
+   "merge_sha": "4aab0ba6803d901a14d9e8d82bbfc6ab7431c7b8",
+   "files": [
+    {
+     "path": "api/tags.go",
+     "status": "added",
+     "additions": 20,
+     "deletions": 3
+    }
+   ]
+  },
+  {
+   "repo": "acme/notes",
+   "number": 15,
+   "title": "Add a keyboard shortcut for a new note",
+   "author": "",
+   "url": "https://github.com/acme/notes/pull/15",
+   "labels": [],
+   "merged_at": "2026-03-03T17:38:00Z",
+   "merge_sha": "8cc4d53cb2aaf31986c7bbed45a161e198d18482",
+   "files": [
+    {
+     "path": "web/src/shortcuts.ts",
+     "status": "added",
+     "additions": 20,
+     "deletions": 3
+    }
+   ]
+  },
+  {
+   "repo": "acme/notes",
+   "number": 16,
+   "title": "Tidy the settings page",
+   "author": "",
+   "url": "https://github.com/acme/notes/pull/16",
+   "labels": [],
+   "merged_at": "2026-03-03T18:15:00Z",
+   "merge_sha": "fc03cad0c4f57b474a0ad0e76b99c8c1b5919f4d",
+   "files": [
+    {
+     "path": "web/src/Settings.tsx",
+     "status": "added",
+     "additions": 20,
+     "deletions": 3
+    }
+   ]
+  },
+  {
+   "repo": "acme/notes",
+   "number": 17,
+   "title": "feat(auth): sign in with a magic link",
+   "author": "",
+   "url": "https://github.com/acme/notes/pull/17",
+   "labels": [],
+   "merged_at": "2026-03-03T18:52:00Z",
+   "merge_sha": "ca0c22a15b68ae0d24a607fe326cafd527b4b66b",
+   "files": [
+    {
+     "path": "api/auth.go",
+     "status": "added",
+     "additions": 20,
+     "deletions": 3
+    },
+    {
+     "path": "api/auth_test.go",
+     "status": "modified",
+     "additions": 20,
+     "deletions": 3
+    },
+    {
+     "path": "web/src/SignIn.tsx",
+     "status": "modified",
+     "additions": 20,
+     "deletions": 3
+    }
+   ]
+  },
+  {
+   "repo": "acme/notes",
+   "number": 18,
+   "title": "fix(auth): expire magic links after 15 minutes",
+   "author": "",
+   "url": "https://github.com/acme/notes/pull/18",
+   "labels": [],
+   "merged_at": "2026-03-03T19:29:00Z",
+   "merge_sha": "6ec53ea26a75102f9c9ffca32546c900bfe7f75a",
+   "files": [
+    {
+     "path": "api/auth.go",
+     "status": "added",
+     "additions": 20,
+     "deletions": 3
+    },
+    {
+     "path": "api/auth_test.go",
+     "status": "modified",
+     "additions": 20,
+     "deletions": 3
+    }
+   ]
+  },
+  {
+   "repo": "acme/notes",
+   "number": 19,
+   "title": "build: multi-stage Dockerfile",
+   "author": "",
+   "url": "https://github.com/acme/notes/pull/19",
+   "labels": [],
+   "merged_at": "2026-03-03T20:06:00Z",
+   "merge_sha": "6b6160d6d58d4c84b79312d8275fb6d64790c43d",
+   "files": [
+    {
+     "path": "Dockerfile",
+     "status": "added",
+     "additions": 20,
+     "deletions": 3
+    }
+   ]
+  },
+  {
+   "repo": "acme/notes",
+   "number": 20,
+   "title": "style: format the web app with prettier",
+   "author": "",
+   "url": "https://github.com/acme/notes/pull/20",
+   "labels": [],
+   "merged_at": "2026-03-03T20:43:00Z",
+   "merge_sha": "0d1314cdb211da6785c83a7c08c07d18a2fbb9ad",
+   "files": [
+    {
+     "path": "web/src/Editor.tsx",
+     "status": "added",
+     "additions": 20,
+     "deletions": 3
+    },
+    {
+     "path": "web/src/NoteList.tsx",
+     "status": "modified",
+     "additions": 20,
+     "deletions": 3
+    }
+   ]
+  },
+  {
+   "repo": "acme/notes",
+   "number": 21,
+   "title": "feat(export): download all notes as a zip",
+   "author": "",
+   "url": "https://github.com/acme/notes/pull/21",
+   "labels": [],
+   "merged_at": "2026-03-03T21:20:00Z",
+   "merge_sha": "6e0e7cd51f959b2889c9515f5965992d4affd85d",
+   "files": [
+    {
+     "path": "api/export.go",
+     "status": "added",
+     "additions": 20,
+     "deletions": 3
+    },
+    {
+     "path": "api/export_test.go",
+     "status": "modified",
+     "additions": 20,
+     "deletions": 3
+    }
+   ]
+  },
+  {
+   "repo": "acme/notes",
+   "number": 22,
+   "title": "chore(main): release 0.2.0",
+   "author": "",
+   "url": "https://github.com/acme/notes/pull/22",
+   "labels": [
+    "autorelease: tagged"
+   ],
+   "merged_at": "2026-03-03T21:57:00Z",
+   "merge_sha": "9d2024bf945ca734198d0febc7d50ef693356a1d",
+   "files": [
+    {
+     "path": ".release-please-manifest.json",
+     "status": "added",
+     "additions": 20,
+     "deletions": 3
+    },
+    {
+     "path": "CHANGELOG.md",
+     "status": "modified",
+     "additions": 20,
+     "deletions": 3
+    }
+   ]
+  },
+  {
+   "repo": "acme/notes",
+   "number": 23,
+   "title": "feat(sharing): share a note by link",
+   "author": "",
+   "url": "https://github.com/acme/notes/pull/23",
+   "labels": [],
+   "merged_at": "2026-04-06T09:37:00Z",
+   "merge_sha": "9a1f0199c6de8a3705fe783ed1163aa8a4d99bdf",
+   "files": [
+    {
+     "path": "api/share.go",
+     "status": "added",
+     "additions": 20,
+     "deletions": 3
+    },
+    {
+     "path": "api/share_test.go",
+     "status": "modified",
+     "additions": 20,
+     "deletions": 3
+    },
+    {
+     "path": "web/src/ShareDialog.tsx",
+     "status": "modified",
+     "additions": 20,
+     "deletions": 3
+    }
+   ]
+  },
+  {
+   "repo": "acme/notes",
+   "number": 24,
+   "title": "fix(sharing): read-only links cannot edit",
+   "author": "",
+   "url": "https://github.com/acme/notes/pull/24",
+   "labels": [],
+   "merged_at": "2026-04-06T10:14:00Z",
+   "merge_sha": "6acb8daf4beefb4d5f6b3c69a219627f1438fafb",
+   "files": [
+    {
+     "path": "api/share.go",
+     "status": "added",
+     "additions": 20,
+     "deletions": 3
+    },
+    {
+     "path": "api/share_test.go",
+     "status": "modified",
+     "additions": 20,
+     "deletions": 3
+    }
+   ]
+  },
+  {
+   "repo": "acme/notes",
+   "number": 25,
+   "title": "chore(deps): bump vite from 6.1.0 to 6.2.1",
+   "author": "",
+   "url": "https://github.com/acme/notes/pull/25",
+   "labels": [
+    "dependencies"
+   ],
+   "merged_at": "2026-04-06T10:51:00Z",
+   "merge_sha": "f1cc11c6e3ae8760fe5e585bafcf81b9605d4a7d",
+   "files": [
+    {
+     "path": "web/package.json",
+     "status": "added",
+     "additions": 20,
+     "deletions": 3
+    },
+    {
+     "path": "web/bun.lock",
+     "status": "modified",
+     "additions": 20,
+     "deletions": 3
+    }
+   ]
+  },
+  {
+   "repo": "acme/notes",
+   "number": 26,
+   "title": "feat(editor): checklists in notes",
+   "author": "",
+   "url": "https://github.com/acme/notes/pull/26",
+   "labels": [],
+   "merged_at": "2026-04-06T11:28:00Z",
+   "merge_sha": "b5a680dba0edfc5bbca3cc08a6a8be90f8875f10",
+   "files": [
+    {
+     "path": "web/src/Editor.tsx",
+     "status": "added",
+     "additions": 20,
+     "deletions": 3
+    },
+    {
+     "path": "web/src/Checklist.tsx",
+     "status": "modified",
+     "additions": 20,
+     "deletions": 3
+    }
+   ]
+  },
+  {
+   "repo": "acme/notes",
+   "number": 27,
+   "title": "fix(editor): cursor jumps after paste",
+   "author": "",
+   "url": "https://github.com/acme/notes/pull/27",
+   "labels": [],
+   "merged_at": "2026-04-06T12:05:00Z",
+   "merge_sha": "f6d48c3b948aa3eac1c5592736dfbe71d67c13df",
+   "files": [
+    {
+     "path": "web/src/Editor.tsx",
+     "status": "added",
+     "additions": 20,
+     "deletions": 3
+    }
+   ]
+  },
+  {
+   "repo": "acme/notes",
+   "number": 28,
+   "title": "docs(api): document the notes endpoints",
+   "author": "",
+   "url": "https://github.com/acme/notes/pull/28",
+   "labels": [],
+   "merged_at": "2026-04-06T12:42:00Z",
+   "merge_sha": "b6f4badc76518290b4ffe75867265abcf0af49d4",
+   "files": [
+    {
+     "path": "docs/api.md",
+     "status": "added",
+     "additions": 20,
+     "deletions": 3
+    }
+   ]
+  },
+  {
+   "repo": "acme/notes",
+   "number": 29,
+   "title": "refactor(editor): toolbar in its own component",
+   "author": "",
+   "url": "https://github.com/acme/notes/pull/29",
+   "labels": [],
+   "merged_at": "2026-04-06T13:19:00Z",
+   "merge_sha": "8f70250e6b1580d5ca0fa531a440e4eee89a0588",
+   "files": [
+    {
+     "path": "web/src/Toolbar.tsx",
+     "status": "added",
+     "additions": 20,
+     "deletions": 3
+    },
+    {
+     "path": "web/src/Editor.tsx",
+     "status": "modified",
+     "additions": 20,
+     "deletions": 3
+    }
+   ]
+  },
+  {
+   "repo": "acme/notes",
+   "number": 30,
+   "title": "perf(notes): paginate the note list",
+   "author": "",
+   "url": "https://github.com/acme/notes/pull/30",
+   "labels": [],
+   "merged_at": "2026-04-06T13:56:00Z",
+   "merge_sha": "78c176d2986babf7bc1fd65895e22a49b74f55a2",
+   "files": [
+    {
+     "path": "api/notes.go",
+     "status": "added",
+     "additions": 20,
+     "deletions": 3
+    },
+    {
+     "path": "web/src/NoteList.tsx",
+     "status": "modified",
+     "additions": 20,
+     "deletions": 3
+    }
+   ]
+  },
+  {
+   "repo": "acme/notes",
+   "number": 31,
+   "title": "fix(export): include tags in the zip",
+   "author": "",
+   "url": "https://github.com/acme/notes/pull/31",
+   "labels": [],
+   "merged_at": "2026-04-06T14:33:00Z",
+   "merge_sha": "b4ebbb1eb4fe030662a68c1aed46db76f3223123",
+   "files": [
+    {
+     "path": "api/export.go",
+     "status": "added",
+     "additions": 20,
+     "deletions": 3
+    },
+    {
+     "path": "api/export_test.go",
+     "status": "modified",
+     "additions": 20,
+     "deletions": 3
+    }
+   ]
+  },
+  {
+   "repo": "acme/notes",
+   "number": 32,
+   "title": "test(sharing): link expiry cases",
+   "author": "",
+   "url": "https://github.com/acme/notes/pull/32",
+   "labels": [],
+   "merged_at": "2026-04-06T15:10:00Z",
+   "merge_sha": "777bec408ad45462c81a84a1e2b3b0bd7cfde7b0",
+   "files": [
+    {
+     "path": "api/share_test.go",
+     "status": "added",
+     "additions": 20,
+     "deletions": 3
+    }
+   ]
+  },
+  {
+   "repo": "acme/notes",
+   "number": 33,
+   "title": "ci: cache Go modules",
+   "author": "",
+   "url": "https://github.com/acme/notes/pull/33",
+   "labels": [],
+   "merged_at": "2026-04-06T15:47:00Z",
+   "merge_sha": "0fb609abe9f990ecd51f4e43dafe8d2a98e16496",
+   "files": [
+    {
+     "path": ".github/workflows/test.yml",
+     "status": "added",
+     "additions": 20,
+     "deletions": 3
+    }
+   ]
+  },
+  {
+   "repo": "acme/notes",
+   "number": 34,
+   "title": "feat(trash): restore deleted notes for 30 days",
+   "author": "",
+   "url": "https://github.com/acme/notes/pull/34",
+   "labels": [],
+   "merged_at": "2026-04-06T16:24:00Z",
+   "merge_sha": "906923f48675b795e01cd1f85b1809e5a937df85",
+   "files": [
+    {
+     "path": "api/trash.go",
+     "status": "added",
+     "additions": 20,
+     "deletions": 3
+    },
+    {
+     "path": "api/trash_test.go",
+     "status": "modified",
+     "additions": 20,
+     "deletions": 3
+    },
+    {
+     "path": "web/src/Trash.tsx",
+     "status": "modified",
+     "additions": 20,
+     "deletions": 3
+    }
+   ]
+  },
+  {
+   "repo": "acme/notes",
+   "number": 35,
+   "title": "Fixed a typo on the sign-in page",
+   "author": "",
+   "url": "https://github.com/acme/notes/pull/35",
+   "labels": [],
+   "merged_at": "2026-04-06T17:01:00Z",
+   "merge_sha": "a4646d788acd46223a2e7e9acf1ac095da4932f4",
+   "files": [
+    {
+     "path": "web/src/SignIn.tsx",
+     "status": "added",
+     "additions": 20,
+     "deletions": 3
+    }
+   ]
+  },
+  {
+   "repo": "acme/notes",
+   "number": 37,
+   "title": "feat(reminders): remind me about a note",
+   "author": "",
+   "url": "https://github.com/acme/notes/pull/37",
+   "labels": [],
+   "merged_at": "2026-04-06T17:38:00Z",
+   "merge_sha": "b76ccf1c3da74260b28dc641f288e82404c4ed73",
+   "files": [
+    {
+     "path": "api/reminders.go",
+     "status": "added",
+     "additions": 20,
+     "deletions": 3
+    },
+    {
+     "path": "api/reminders_test.go",
+     "status": "modified",
+     "additions": 20,
+     "deletions": 3
+    }
+   ]
+  },
+  {
+   "repo": "acme/notes",
+   "number": 36,
+   "title": "chore(main): release 0.3.0",
+   "author": "",
+   "url": "https://github.com/acme/notes/pull/36",
+   "labels": [
+    "autorelease: tagged"
+   ],
+   "merged_at": "2026-04-06T17:39:00Z",
+   "merge_sha": "9ae0e944f29cc831398f706c937234c058d2b5e5",
+   "files": [
+    {
+     "path": ".release-please-manifest.json",
+     "status": "added",
+     "additions": 20,
+     "deletions": 3
+    },
+    {
+     "path": "CHANGELOG.md",
+     "status": "modified",
+     "additions": 20,
+     "deletions": 3
+    }
+   ]
+  },
+  {
+   "repo": "acme/notes",
+   "number": 38,
+   "title": "feat(themes): dark mode",
+   "author": "",
+   "url": "https://github.com/acme/notes/pull/38",
+   "labels": [],
+   "merged_at": "2026-05-04T09:37:00Z",
+   "merge_sha": "0d2e6622a3a7b79f12c7372d9b6f32ca5da7c286",
+   "files": [
+    {
+     "path": "web/src/theme.css",
+     "status": "added",
+     "additions": 20,
+     "deletions": 3
+    }
+   ]
+  }
+ ]
+}

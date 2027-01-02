@@ -1,0 +1,13 @@
+# Preview links of the local install: k3s's port 30080 → the runner's proxy (8080). The runner's
+# NetworkPolicy already admits port 8080 from anywhere.
+apiVersion: v1
+kind: Service
+metadata:
+  name: shiplog-runner-preview
+  namespace: shiplog-runner
+  labels: { app.kubernetes.io/name: shiplog-runner }
+spec:
+  type: NodePort
+  selector: { app.kubernetes.io/name: shiplog-runner }
+  ports:
+    - { name: proxy, port: 8080, targetPort: proxy, nodePort: 30080 }

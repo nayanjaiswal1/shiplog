@@ -1,0 +1,11 @@
+# Shared data servers for shiplog previews: one Postgres and one MinIO that hold every task's
+# own database and bucket. Create the two Secrets first (README.md), then
+# kubectl apply -k deploy/data
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: shiplog-data
+resources:
+  - namespace.yaml
+  - postgres.yaml
+  - minio.yaml
+  - networkpolicy.yaml

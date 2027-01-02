@@ -1,4 +1,5 @@
-# Port 8000 = Traefik's internal "web" entryPoint (exposed as :80), same as mindforge's "public" listener.
+# Port 8000 = Traefik's internal "web" entryPoint (exposed as :80) on a default k3s install.
+# deploy/deploy-k3s.sh replaces shiplog.example.com with SHIPLOG_DOMAIN in both host fields.
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
 metadata:
@@ -7,7 +8,7 @@ spec:
   gatewayClassName: traefik
   listeners:
     - name: public
-      hostname: shiplog.sadhaklab.in
+      hostname: shiplog.example.com
       port: 8000
       protocol: HTTP
       allowedRoutes: { namespaces: { from: Same } }
@@ -19,7 +20,7 @@ metadata:
   name: shiplog
 spec:
   parentRefs: [{ name: shiplog, sectionName: public }]
-  hostnames: [shiplog.sadhaklab.in]
+  hostnames: [shiplog.example.com]
   rules:
     - matches:
         - path: { type: PathPrefix, value: /api }

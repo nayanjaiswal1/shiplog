@@ -1,0 +1,1 @@
+`turn.jsonl` is hand-made from the documented `codex exec --json` event shapes of `@openai/codex@0.147.0` (the version pinned in `deploy/agent/Dockerfile`), not recorded from a real run. Replace it with a real recording of one turn that edits a file and runs a command when the owner records one, and again whenever the pinned version changes.

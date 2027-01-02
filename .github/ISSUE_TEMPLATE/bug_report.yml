@@ -1,0 +1,73 @@
+name: Bug report
+description: Something in shiplog does not work as documented.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. **Security problems go through the private report in SECURITY.md, not here.**
+        Remove secrets from everything you paste: API keys, GitHub tokens, `.env` values, setup tokens, cookies.
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      description: The image tag (`main`, `sha-<short>`) or the commit you built from (`git rev-parse --short HEAD`).
+      placeholder: sha-1a2b3c4
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: Install kind
+      options:
+        - One command (deploy/local/install.sh)
+        - One command with --build
+        - Kubernetes (deploy/k8s, deploy/runner)
+        - Developer setup (make dev-backend / dev-frontend)
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Machine
+      description: OS, Docker or Kubernetes version, browser if it is a screen problem.
+      placeholder: Ubuntu 24.04, Docker 28.1, Compose 2.36, Firefox 140
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Numbered steps from a clean start, naming each screen or command.
+      placeholder: |
+        1. On a project's Preview settings, press Draft it for me
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual
+      description: What happened instead, with the exact error text.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs, secrets removed
+      description: For the local install, `docker compose -f deploy/local/compose.yaml logs backend worker web k3s`. Shorten to the relevant part.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you send
+      options:
+        - label: I removed every secret from this report.
+          required: true
+        - label: I searched the open issues for the same problem.
+          required: true

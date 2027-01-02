@@ -1,9 +1,14 @@
 # What the runner may do. Cluster-wide it holds only namespaces (no reads of other namespaces'
 # objects) and the right to bind shiplog-runner-task. Everything inside a task namespace comes
 # from that ClusterRole, bound in each "sl-<instance>-" namespace by a RoleBinding the runner
-# creates there, so the runner cannot read pods, logs or Deployments of other apps. No secrets,
-# configmaps, exec or volumes anywhere. admission.yaml narrows every write, RoleBindings
-# included, to the runner's own namespaces.
+# creates there, so the runner cannot read pods, logs or Deployments of other apps. Secrets only
+# inside task namespaces, and only create and delete (a Job's secret variables): the runner never
+# reads one back. Inside task namespaces only: the task's code volume (PersistentVolumeClaims,
+# whose labels alone it may change) and exec into its pods (the coding agent, milestone 2). No configmaps anywhere, and no
+# PersistentVolumes. admission.yaml narrows every write, exec and RoleBindings included, to the
+# runner's own namespaces. A waiting workspace (milestone 6) is such a namespace too: taking it
+# for a task swaps the shiplog.dev/pool label for shiplog.dev/task on the namespace and its
+# objects with the same patch rights, and asleep tasks scale their Deployments to zero by apply.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -44,6 +49,23 @@ rules:
   - apiGroups: [""]
     resources: [pods]
     verbs: [get, list, create, delete]
+  # Jobs (prepare, database templates) are created once and never changed.
+  - apiGroups: [batch]
+    resources: [jobs]
+    verbs: [get, list, create, delete]
+  # A Job's secret variables; written and dropped, never read back.
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create, delete]
+  # The task's code volume, created once; the quota allows one. Patch only relabels it when a
+  # task takes a waiting workspace: admission.yaml refuses any change to its spec.
+  - apiGroups: [""]
+    resources: [persistentvolumeclaims]
+    verbs: [get, list, create, patch, delete]
+  # The agent runs in its pod through exec (get for WebSocket, create for SPDY).
+  - apiGroups: [""]
+    resources: [pods/exec]
+    verbs: [create, get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

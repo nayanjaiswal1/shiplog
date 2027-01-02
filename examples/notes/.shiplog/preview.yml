@@ -1,0 +1,31 @@
+# shiplog preview config for the notes sample. Runs on the default
+# toolchain image (Bun and psql), so there is nothing to prepare.
+version: 1
+
+services:
+  api:
+    dir: api
+    run: bun --watch server.ts
+    port: 8080
+    ready: /ready
+    env:
+      DATABASE_URL: ${postgres.url}
+      PORT: "8080"
+  web:
+    dir: web
+    run: bun --watch server.ts
+    port: 3000
+    public: true
+    ready: /
+    env:
+      API_URL: ${services.api.url}
+      PORT: "3000"
+
+data:
+  postgres:
+    version: 17
+    # Runs from the repo root with PGHOST, PGPORT, PGUSER, PGPASSWORD and
+    # PGDATABASE set to the template database, so plain psql reaches it.
+    migrate: psql -v ON_ERROR_STOP=1 -1 -f db/schema.sql
+    seed: [db/seed.sql]
+    watch: [db]                       # a change in db/ makes a new template

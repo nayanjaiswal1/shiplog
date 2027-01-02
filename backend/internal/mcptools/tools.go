@@ -13,18 +13,22 @@ import (
 	"github.com/nayanjaiswal1/shiplog/backend/internal/projects"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/releasenotes"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/report"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/tasks"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/users"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/workspaces"
 )
 
 // Instructions tells the model how the tools fit together.
 const Instructions = `shiplog answers "what shipped, and is it tested and documented?" from synced GitHub history.
-Start with list_projects. compare_releases(project, from, to) groups the PRs released in (from, to] by feature into new/changed/fixed/removed/other and lists gaps; every classification and link carries the rule that produced it, so quote the rule when a result looks surprising. get_change explains one PR; feature_status summarises one feature; release_notes writes a tag's engineering release notes (saved in shiplog, not published). Data is as fresh as the project's last sync.`
+Start with list_projects. compare_releases(project, from, to) groups the PRs released in (from, to] by feature into new/changed/fixed/removed/other and lists gaps; every classification and link carries the rule that produced it, so quote the rule when a result looks surprising. get_change explains one PR; feature_status summarises one feature; release_notes writes a tag's engineering release notes (saved in shiplog, not published). Data is as fresh as the project's last sync.
+create_task starts a preview task with a coding agent on a project's repo; poll task_status until its state is ready or failed (and the agent's messages are done), then send_task_message to steer it; the preview link opens only from the dashboard, while signed in.`
 
 // Tools builds the tool list. Each token reads the workspace it was created
-// in, and sees only the projects its owner can read on GitHub.
-func Tools(ps *projects.Store, rp *report.Reports, ws *workspaces.Service, notes *releasenotes.Service) []mcp.Tool {
-	t := &tools{projects: ps, reports: rp, workspaces: ws, notes: notes}
+// in, and sees only the projects its owner can read on GitHub. ts serves
+// the task tools (create_task, task_status, send_task_message; contracts
+// m4 §7).
+func Tools(ps *projects.Store, rp *report.Reports, ws *workspaces.Service, notes *releasenotes.Service, ts *tasks.Service) []mcp.Tool {
+	t := &tools{projects: ps, reports: rp, workspaces: ws, notes: notes, tasks: ts}
 	str := func(desc string) map[string]any { return map[string]any{"type": "string", "description": desc} }
 	project := str("Project slug from list_projects.")
 	from := str("Older version tag, e.g. v0.3.0 (exclusive).")
@@ -78,6 +82,40 @@ func Tools(ps *projects.Store, rp *report.Reports, ws *workspaces.Service, notes
 			}, "project", "tag"),
 			Call: t.releaseNotes,
 		},
+		{
+			Name: "create_task",
+			Description: "Start a preview task: shiplog runs the repo at ref on a runner and gives the prompt to a coding agent. " +
+				"Returns the task with its merged settings and where each came from. Repeat with the same idempotency_key to get the same task back.",
+			InputSchema: obj(map[string]any{
+				"project":         project,
+				"prompt":          str("The first message for the coding agent."),
+				"repo":            str("owner/name; optional when the project has one repo."),
+				"ref":             str("Branch or tag; defaults to the repo's default branch."),
+				"title":           str("Task title (at most 200 characters); defaults to ref."),
+				"template":        str(`Template: "" for none, a template id, or builtin:<slug>.`),
+				"settings":        map[string]any{"type": "object", "description": "The task's own settings layer, as the dashboard's Settings (type, data, memory_mib, disk_mib, env, agent, model, rules, prompt_before, prompt_after, labels, idle_minutes)."},
+				"idempotency_key": str("At most 100 characters; the same key within 24 hours returns the first task."),
+				"agent":           str("Coding agent: claude (default) or codex; the same as settings.agent."),
+			}, "project", "prompt"),
+			Call: t.createTask,
+		},
+		{
+			Name:        "task_status",
+			Description: "A task's state, preview link, type, template, pending choices, its last 5 agent messages and last 10 timeline lines.",
+			InputSchema: obj(map[string]any{"task": str("Task id from create_task.")}, "task"),
+			Call:        t.taskStatus,
+		},
+		{
+			Name:        "send_task_message",
+			Description: "Queue a message for a task's coding agent; it runs after the agent's current turn.",
+			InputSchema: obj(map[string]any{
+				"task":  str("Task id from create_task."),
+				"body":  str("The message."),
+				"model": str("Model API name for this message; omit for the task's."),
+				"agent": str("claude or codex; omit for the task's. Another agent than the task's switches it: allowed only when no message is queued or running, and the new agent starts a new session with a summary of the task so far."),
+			}, "task", "body"),
+			Call: t.sendTaskMessage,
+		},
 	}
 }
 
@@ -86,6 +124,7 @@ type tools struct {
 	reports    *report.Reports
 	workspaces *workspaces.Service
 	notes      *releasenotes.Service
+	tasks      *tasks.Service
 }
 
 // scope resolves an MCP subject to its user and workspace and refreshes the

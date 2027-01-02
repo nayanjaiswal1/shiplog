@@ -37,6 +37,11 @@ func newKube(s settings) (func(instance string) (runtime.Runtime, error), error)
 			RunnerNamespace: s.namespace,
 			CodePort:        s.codePort,
 			Defaults:        runtime.Limits{MemoryMiB: s.taskMemoryMiB, CPUMilli: s.taskCPUMilli},
+			RESTConfig:      cfg,
+			ToolImage:       s.defaultImage,
+			DataNamespace:   s.dataNamespace,
+			GatewayPort:     s.gatewayPort,
+			StorageClass:    s.storageClass,
 		})
 	}, nil
 }

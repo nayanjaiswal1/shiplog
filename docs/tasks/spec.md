@@ -185,7 +185,7 @@ Fixed rules decide, not AI, so the same project always gets the same answer. Eac
 What the user sees:
 
 ```
-Postgres   new database on the shared server     version 16 and all 5 extensions available
+Postgres   new database on the shared server     version 17 and all 5 extensions available
 Redis      new container                         this project has no key prefix setting
 MinIO      new bucket on the shared server       default
 Backend    shared (base branch)                  task type is UI only
@@ -246,6 +246,7 @@ Two previews side by side, or one at a time on a phone, with changed files, chec
 | Working | agent is running | message, stop |
 | Needs you | agent asked a question or needs approval | answer |
 | Ready | agent finished; checks shown | message, create PR, delete |
+| Asleep | no visit for the idle time (default 30 minutes); containers stopped, files and data kept. "Waking up" while it starts again | open the preview or send a message (both wake it), delete; after 14 days asleep you are asked to delete or keep it |
 | Failed | could not prepare, or the agent stopped with an error | see the reason, retry, delete |
 | Stopped | you stopped it, or a limit was reached | continue, delete |
 | PR open | PR exists | message, delete |
@@ -257,7 +258,7 @@ Two previews side by side, or one at a time on a phone, with changed files, chec
 | Starting | services starting; the page shows which one |
 | Live | public service answers |
 | Broken | a service stopped or never became ready; logs shown |
-| Asleep | containers stopped after no visits; opening the link wakes it |
+| Asleep | containers stopped after no visits; opening the link shows "Waking up" and wakes it in about 30 seconds |
 
 The two are separate. A broken preview does not stop the agent, and a failed check does not hide the preview.
 
@@ -358,6 +359,6 @@ Speed goals. These are guesses until milestone 1 measures them on MindForge:
 
 | Question | This spec assumes |
 |---|---|
-| Does the hosted shiplog.sadhaklab.in offer tasks? | No, only self-hosted installs |
+| Does the maintainer's hosted instance offer tasks? | No, only self-hosted installs |
 | Should finished tasks' chats be deleted after a time? | Kept until the task is removed from the list |
 | Is the feature called "Tasks"? | Yes |

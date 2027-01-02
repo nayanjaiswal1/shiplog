@@ -1,0 +1,22 @@
+# The runner inside the local install's k3s (deploy/local/install.sh applies it). It is
+# deploy/runner plus:
+# - the image tag of the install (main by default; install.sh renders this overlay and swaps
+#   in <SHIPLOG_IMAGE_PREFIX>-runner:<SHIPLOG_VERSION> when they differ),
+# - IfNotPresent, because install.sh imports the images into k3s's containerd (a --build
+#   image exists nowhere else),
+# - a NodePort Service on 30080, which compose publishes on 127.0.0.1:<SHIPLOG_PREVIEW_PORT>
+#   for preview links (no Ingress controller in the local cluster).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../runner
+  - preview.yaml
+images:
+  - name: ghcr.io/nayanjaiswal1/shiplog-runner
+    newTag: main
+patches:
+  - target: { kind: Deployment, name: shiplog-runner }
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: IfNotPresent

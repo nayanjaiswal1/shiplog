@@ -60,7 +60,7 @@ func (r *Runtime) CheckIsolation(ctx context.Context) (err error) {
 	}); err != nil {
 		return fmt.Errorf("isolation check: apply network policy: %w", err)
 	}
-	pod, err := toPod(probePodAC(ns, base, r.set.HelperImage, api, dns))
+	pod, err := fromAC[corev1.Pod](probePodAC(ns, base, r.set.HelperImage, api, dns))
 	if err != nil {
 		return fmt.Errorf("isolation check: %w", err)
 	}
@@ -131,16 +131,17 @@ func (r *Runtime) waitGone(ctx context.Context, ns string) error {
 	}
 }
 
-// toPod turns the probe's apply configuration into a Pod for Create, so
-// the probe shares the task pods' hardening code.
-func toPod(ac any) (*corev1.Pod, error) {
+// fromAC turns an apply configuration into the typed object for Create, so
+// objects made with Create (the probe pod, Jobs) share the hardening code
+// of the applied ones.
+func fromAC[T any](ac any) (*T, error) {
 	b, err := json.Marshal(ac)
 	if err != nil {
-		return nil, fmt.Errorf("encode probe pod: %w", err)
+		return nil, fmt.Errorf("encode %T: %w", ac, err)
 	}
-	var p corev1.Pod
-	if err := json.Unmarshal(b, &p); err != nil {
-		return nil, fmt.Errorf("decode probe pod: %w", err)
+	var out T
+	if err := json.Unmarshal(b, &out); err != nil {
+		return nil, fmt.Errorf("decode %T: %w", out, err)
 	}
-	return &p, nil
+	return &out, nil
 }

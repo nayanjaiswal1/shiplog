@@ -317,6 +317,32 @@ func TestSyncThenCompare(t *testing.T) {
 		ghsync.KindRepo).Scan(&deliveries, &queued); err != nil || deliveries != 1 || queued != 1 {
 		t.Fatalf("deliveries = %d, queued = %d, %v", deliveries, queued, err)
 	}
+	// A PR event also queues the PR's preview sync, once per PR, in the
+	// delivery's transaction; a redelivery queues nothing more. The tasks
+	// package runs it (tested there).
+	opened := `{"action":"opened","installation":{"id":9},"repository":{"full_name":"Acme/App"},"pull_request":{"number":5}}`
+	omac := hmac.New(sha256.New, []byte("s3cret"))
+	omac.Write([]byte(opened))
+	for range 2 {
+		req := httptest.NewRequest(http.MethodPost, "/api/github/webhook", strings.NewReader(opened))
+		req.Header.Set("X-GitHub-Event", "pull_request")
+		req.Header.Set("X-GitHub-Delivery", "d-2")
+		req.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(omac.Sum(nil)))
+		w := httptest.NewRecorder()
+		hook.ServeHTTP(w, req)
+		if w.Code != http.StatusAccepted {
+			t.Fatalf("opened delivery: %d", w.Code)
+		}
+	}
+	var payload string
+	if err := pool.QueryRow(ctx, `SELECT payload::text FROM jobs WHERE kind = $1 AND key = 'acme/app#5'`, ghsync.KindPRPreview).Scan(&payload); err != nil ||
+		payload != `{"repo": "acme/app", "number": 5, "installation_id": 9}` {
+		t.Fatalf("pr preview job %s %v", payload, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE kind = $1`, ghsync.KindPRPreview).Scan(&queued); err != nil || queued != 1 {
+		t.Fatalf("pr preview jobs = %d, %v", queued, err)
+	}
+	dbtest.Exec(t, pool, `DELETE FROM jobs WHERE kind = $1`, ghsync.KindPRPreview)
 	q := jobs.New(pool, 2)
 	syncer.Register(q)
 	drain := func() {

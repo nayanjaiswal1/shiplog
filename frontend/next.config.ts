@@ -19,6 +19,17 @@ const csp = [
   "frame-ancestors 'none'",
 ].join("; ");
 
+// devOrigins reads NEXT_ALLOWED_DEV_ORIGINS: comma-separated host names or
+// URLs; a URL becomes its host name, since Next matches the Origin host name.
+export function devOrigins(v: string | undefined): string[] | undefined {
+  const out = v
+    ?.split(",")
+    .map((e) => e.trim())
+    .filter(Boolean)
+    .map((e) => (e.includes("://") ? new URL(e).hostname : e));
+  return out?.length ? out : undefined;
+}
+
 const nextConfig: NextConfig = {
   turbopack: { root: fileURLToPath(new URL(".", import.meta.url)) },
   output: "standalone",
@@ -27,6 +38,11 @@ const nextConfig: NextConfig = {
   transpilePackages: ["@nayanjaiswal1/kit"],
   agentRules: false,
   devIndicators: false,
+  // next dev blocks its dev resources (the HMR socket) from other hosts; a
+  // preview served on its own host lists it here (comma-separated). Next
+  // compares host names, so a full URL (a preview's ${preview.url}) is cut to
+  // its host name.
+  allowedDevOrigins: devOrigins(process.env.NEXT_ALLOWED_DEV_ORIGINS),
   typescript: { ignoreBuildErrors: false },
   images: { remotePatterns: [{ protocol: "https", hostname: "avatars.githubusercontent.com" }] },
   async headers() {

@@ -20,10 +20,13 @@ FROM src AS build-runner
 ARG VERSION=dev
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /shiplog-runner ./cmd/shiplog-runner
 
-# Static binary only: no shell, CA bundle included, uid 65532.
-FROM gcr.io/distroless/static-debian12:nonroot AS runner
+# The runner runs `git` for its bare repo cache (milestone 6) and nothing
+# else; uid 65532 as before. HOME is a fresh temp dir per git command.
+FROM alpine:3.22 AS runner
+RUN apk add --no-cache git ca-certificates
 COPY --from=build-runner /shiplog-runner /shiplog-runner
 USER 65532:65532
+
 EXPOSE 8080 8081 8082
 ENTRYPOINT ["/shiplog-runner"]
 
