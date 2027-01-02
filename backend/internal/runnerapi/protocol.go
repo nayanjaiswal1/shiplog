@@ -1,0 +1,169 @@
+// Package runnerapi is the wire contract between the shiplog API and
+// shiplog-runner. The runner always calls the API; the API never calls the
+// runner. Both sides import these types, so they cannot drift.
+//
+// Every request carries "Authorization: Bearer <runner token>" and the
+// header VersionHeader. The API answers 426 when the major versions differ.
+package runnerapi
+
+import (
+	"errors"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// Major is the protocol's major version. Bump it on any breaking change.
+const Major = "1"
+
+// VersionHeader carries Major on every runner request.
+const VersionHeader = "X-Shiplog-Runner-Protocol"
+
+// TokenPrefix starts every runner token, so a leaked one is recognisable.
+const TokenPrefix = "slr_"
+
+// PollWait is the longest the API holds a poll open.
+const PollWait = 25 * time.Second
+
+// Paths, relative to the API's base URL.
+const (
+	PathPoll  = "/api/runner/poll"             // POST PollRequest → PollResponse
+	PathState = "/api/runner/tasks/{id}/state" // POST StateReport → 204
+	PathCode  = "/api/runner/tasks/{id}/code"  // GET → application/gzip tar of the task's commit
+)
+
+// Desired states, set by users through the API.
+const (
+	DesiredRunning = "running"
+	DesiredDeleted = "deleted"
+)
+
+// Task states. The API sets queued; the runner sets the rest.
+const (
+	StateQueued        = "queued"         // waiting for a runner
+	StatePreparing     = "preparing"      // runner fetches code and reads the config
+	StateNeedsApproval = "needs_approval" // config found but its hash is not approved
+	StateStarting      = "starting"       // namespace made, services not all ready
+	StateReady         = "ready"          // every service ready; link works
+	StateFailed        = "failed"         // detail says why; retried after a change
+	StateDeleting      = "deleting"       // namespace is being removed
+	StateClosed        = "closed"         // nothing left in the cluster; final
+)
+
+// ValidRunnerState reports whether a runner may report s.
+func ValidRunnerState(s string) bool {
+	switch s {
+	case StatePreparing, StateNeedsApproval, StateStarting, StateReady, StateFailed, StateDeleting, StateClosed:
+		return true
+	}
+	return false
+}
+
+// MaxRunnerTasks bounds PollRequest.MaxTasks; the API answers 400 above it.
+const MaxRunnerTasks = 100
+
+// PollRequest is sent by the runner every time it asks for work.
+type PollRequest struct {
+	RunnerVersion string `json:"runner_version"`
+	// PreviewURL is the link template with "{host}", e.g.
+	// "https://{host}.preview.example.com".
+	PreviewURL string `json:"preview_url"`
+	// MaxTasks is how many unclosed tasks this runner accepts; 0 = none new,
+	// at most MaxRunnerTasks.
+	MaxTasks int `json:"max_tasks"`
+	// Since is the largest Generation the runner has seen; the API answers at
+	// once when any of the runner's tasks has a larger one, else waits up to
+	// PollWait. 0 answers at once.
+	Since int64 `json:"since"`
+}
+
+// PollResponse lists every task assigned to the runner that is not closed,
+// including ones claimed by this poll. A task missing from the list is not
+// the runner's (any more) and must not be touched.
+type PollResponse struct {
+	Instance string `json:"instance"`
+	Tasks    []Task `json:"tasks"`
+}
+
+// Task is what the runner needs to make the cluster match the API.
+type Task struct {
+	ID         string `json:"id"`
+	Number     int64  `json:"number"`
+	Generation int64  `json:"generation"`
+	Desired    string `json:"desired"`
+	State      string `json:"state"`
+	Repo       string `json:"repo"`   // owner/name, lower case
+	Commit     string `json:"commit"` // 40 hex
+	// PreviewHost is the first DNS label of the preview link.
+	PreviewHost string `json:"preview_host"`
+	// PreviewKey (base64, 32 bytes) signs preview tickets and derives the
+	// task's ${random.*} values and code-download secret.
+	PreviewKey string `json:"preview_key"`
+	// ApprovedConfigs are the sha256 hashes of preview.yml bodies approved
+	// for the task's project.
+	ApprovedConfigs []string `json:"approved_configs"`
+}
+
+// StateReport is sent by the runner whenever a task's state changes or it
+// has events. The API ignores reports for tasks not assigned to the runner.
+type StateReport struct {
+	State  string `json:"state"`
+	Detail string `json:"detail"` // shown to the user; at most 2000 characters
+	// Config is set with StateNeedsApproval (and may be with others): the
+	// preview.yml found at the commit, so an admin can read and approve it.
+	Config *Config `json:"config,omitempty"`
+	Events []Event `json:"events"`
+}
+
+// Config is a preview.yml body and its sha256 (hex).
+type Config struct {
+	SHA256 string `json:"sha256"`
+	Body   string `json:"body"`
+}
+
+// Event is one line for the task's timeline.
+type Event struct {
+	At      time.Time `json:"at"`
+	Level   string    `json:"level"` // info | warn | error
+	Message string    `json:"message"`
+}
+
+// MaxEvents bounds Events in one StateReport.
+const MaxEvents = 100
+
+// Ticket query parameter and cookie used by the preview proxy. The API mints
+// a ticket (see Ticket); the proxy checks it and sets the cookie.
+const (
+	TicketPath  = "/__shiplog/open"
+	TicketParam = "t"
+	CookieName  = "__shiplog_preview"
+	TicketTTL   = 60 * time.Second
+	CookieTTL   = 12 * time.Hour
+)
+
+var hostRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+// ValidHost reports whether h is a valid preview host label.
+func ValidHost(h string) bool { return hostRe.MatchString(h) }
+
+// MaxPreviewURL bounds a preview URL template.
+const MaxPreviewURL = 500
+
+// ErrPreviewURL explains what a preview URL template must look like.
+var ErrPreviewURL = errors.New("preview_url must be an http(s) URL whose host starts with {host}., such as https://{host}.preview.example.com, " +
+	"with {host} nowhere else, no user info, query or fragment, and at most 500 characters")
+
+// CheckPreviewURL checks a runner's preview URL template. The proxy routes
+// by the first DNS label of the Host, so {host} must be exactly that label.
+func CheckPreviewURL(tmpl string) error {
+	if len(tmpl) > MaxPreviewURL || strings.Count(tmpl, "{host}") != 1 {
+		return ErrPreviewURL
+	}
+	u, err := url.Parse(strings.Replace(tmpl, "{host}", "host", 1))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
+		u.Opaque != "" || !strings.HasPrefix(u.Host, "host.") || len(u.Hostname()) <= len("host.") {
+		return ErrPreviewURL
+	}
+	return nil
+}

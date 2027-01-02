@@ -1,0 +1,199 @@
+"use client";
+
+import { zodResolver } from "@hookform/resolvers/zod";
+import { Play, X } from "lucide-react";
+import Link from "next/link";
+import { useRef, useState, useTransition } from "react";
+import { useForm } from "react-hook-form";
+import { z } from "zod";
+import { Button } from "@nayanjaiswal1/kit/ui/button";
+import { Field } from "@nayanjaiswal1/kit/ui/field";
+import { Input } from "@nayanjaiswal1/kit/ui/input";
+import type { ProjectSummary } from "@/lib/types";
+import { REPO_PATTERN, SLUG_PATTERN } from "@/lib/validation";
+import { createTask, projectRepos } from "./actions";
+
+const schema = z.object({
+  project: z.string().regex(SLUG_PATTERN, "Pick a project."),
+  repo: z.string().regex(REPO_PATTERN, "Pick a repo."),
+  // Git refuses these characters in branch and tag names.
+  ref: z
+    .string()
+    .trim()
+    .min(1, "Write a branch or tag.")
+    .max(255, "Keep it under 255 characters.")
+    .regex(/^[^\s~^:?*[\\]+$/, "A branch name has no spaces or ~ ^ : ? * [ \\."),
+  title: z.string().trim().max(200, "Keep it under 200 characters."),
+});
+type Values = z.infer<typeof schema>;
+type RepoOption = { full_name: string; default_branch: string };
+
+const SELECT =
+  "h-11 w-full rounded-md border border-input bg-background px-3 font-mono text-sm shadow-card aria-invalid:border-destructive disabled:opacity-50 lg:h-10";
+
+/** The Start preview button and its dialog: project, then repo, then branch, then title. */
+export function StartPreview({ projects, moreProjects }: { projects: ProjectSummary[]; moreProjects: boolean }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const latest = useRef("");
+  const [repos, setRepos] = useState<RepoOption[] | null>(null);
+  const [loadError, setLoadError] = useState("");
+  // Shown inside the dialog: a modal <dialog> sits in the top layer, above any toast.
+  const [submitError, setSubmitError] = useState("");
+  const [loading, startLoading] = useTransition();
+  const form = useForm<Values>({ resolver: zodResolver(schema), defaultValues: { project: "", repo: "", ref: "", title: "" } });
+  const { errors, isSubmitting } = form.formState;
+
+  function pickRepo(repo: RepoOption | undefined) {
+    form.setValue("repo", repo?.full_name ?? "");
+    // Keep a branch the user typed; otherwise follow the repo's default branch.
+    if (!form.getFieldState("ref").isDirty) form.setValue("ref", repo?.default_branch ?? "");
+  }
+
+  function loadRepos(slug: string) {
+    latest.current = slug;
+    setRepos(null);
+    setLoadError("");
+    pickRepo(undefined);
+    if (!slug) return;
+    startLoading(async () => {
+      const res = await projectRepos(slug);
+      if (latest.current !== slug) return; // the user picked another project meanwhile
+      if (!res.ok || !res.data) {
+        setLoadError(res.error ?? "Could not load the project's repos.");
+        return;
+      }
+      setRepos(res.data);
+      pickRepo(res.data[0]);
+    });
+  }
+
+  function open() {
+    dialog.current?.showModal();
+    const first = projects[0];
+    if (!form.getValues("project") && first) {
+      form.setValue("project", first.slug);
+      loadRepos(first.slug);
+    }
+  }
+
+  async function onSubmit(values: Values) {
+    setSubmitError("");
+    const res = await createTask({ ...values, title: values.title || values.ref });
+    // On success the action redirects to the new task.
+    if (res.ok) return;
+    const fields = res.fieldErrors ?? {};
+    let focused = false;
+    for (const name of ["project", "repo", "ref", "title"] as const) {
+      if (!fields[name]) continue;
+      form.setError(name, { message: fields[name] }, { shouldFocus: !focused });
+      focused = true;
+    }
+    if (!focused) setSubmitError(res.error ?? "Could not start the preview.");
+  }
+
+  const projectField = form.register("project");
+  const repoField = form.register("repo");
+
+  return (
+    <>
+      <Button onClick={open}>
+        <Play aria-hidden />
+        Start preview
+      </Button>
+      <dialog
+        ref={dialog}
+        aria-labelledby="start-preview-title"
+        className="m-auto max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-lg overflow-y-auto overscroll-contain rounded-lg border border-border bg-card p-0 text-card-foreground shadow-raised backdrop:bg-foreground/40"
+      >
+        <div className="card-header">
+          <h2 id="start-preview-title">Start preview</h2>
+          <Button type="button" variant="ghost" size="icon" aria-label="Close" onClick={() => dialog.current?.close()}>
+            <X aria-hidden />
+          </Button>
+        </div>
+        {projects.length === 0 ? (
+          <div className="flex flex-col items-start gap-3 p-4 text-sm text-muted-foreground">
+            <p>A preview runs one repo of a project. This workspace has no projects you can see yet.</p>
+            <Button asChild variant="outline">
+              <Link href="/projects" className="hover:no-underline">
+                Go to projects
+              </Link>
+            </Button>
+          </div>
+        ) : (
+          <form noValidate onSubmit={form.handleSubmit(onSubmit)} className="flex flex-col gap-4 p-4">
+            <Field
+              id="sp-project"
+              label="Project"
+              hint={moreProjects ? "Showing your first 50 projects." : undefined}
+              error={errors.project?.message}
+            >
+              {(a) => (
+                <select
+                  {...a}
+                  {...projectField}
+                  onChange={(e) => {
+                    void projectField.onChange(e);
+                    loadRepos(e.target.value);
+                  }}
+                  className={SELECT}
+                >
+                  {projects.map((p) => (
+                    <option key={p.slug} value={p.slug}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </Field>
+            <Field
+              id="sp-repo"
+              label="Repo"
+              error={errors.repo?.message ?? (loadError || undefined)}
+              hint={loading ? "Loading repos…" : repos?.length === 0 ? "This project has no repos. Add one on the project page." : undefined}
+            >
+              {(a) => (
+                <select
+                  {...a}
+                  {...repoField}
+                  onChange={(e) => {
+                    void repoField.onChange(e);
+                    pickRepo(repos?.find((r) => r.full_name === e.target.value));
+                  }}
+                  disabled={!repos?.length}
+                  className={SELECT}
+                >
+                  {repos?.length ? null : <option value="">{loading ? "Loading…" : "No repos"}</option>}
+                  {repos?.map((r) => (
+                    <option key={r.full_name} value={r.full_name}>
+                      {r.full_name}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </Field>
+            <Field id="sp-ref" label="Branch" hint="A branch or tag. Defaults to the repo's default branch." error={errors.ref?.message}>
+              {(a) => <Input {...a} {...form.register("ref")} placeholder="main…" autoComplete="off" autoCapitalize="none" spellCheck={false} className="font-mono" />}
+            </Field>
+            <Field id="sp-title" label="Title" hint="Optional. Defaults to the branch." error={errors.title?.message}>
+              {(a) => <Input {...a} {...form.register("title")} placeholder="Checkout redesign…" autoComplete="off" />}
+            </Field>
+            {submitError ? (
+              <p role="alert" className="alert-error break-words">
+                {submitError}
+              </p>
+            ) : null}
+            <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+              <Button type="button" variant="outline" onClick={() => dialog.current?.close()}>
+                Cancel
+              </Button>
+              <Button type="submit" disabled={isSubmitting || loading || !repos?.length}>
+                {isSubmitting ? "Starting preview…" : "Start preview"}
+              </Button>
+            </div>
+          </form>
+        )}
+      </dialog>
+    </>
+  );
+}

@@ -84,9 +84,9 @@ type Summary struct {
 	CreatedAt time.Time  `json:"created_at"`
 }
 
-// visible is the SQL condition for "member $2 of workspace $1 may see
+// Visible is the SQL condition for "member $2 of workspace $1 may see
 // project p": a member, able to read every repo of the project on GitHub.
-const visible = `p.workspace_id = $1
+const Visible = `p.workspace_id = $1
 	AND EXISTS (SELECT 1 FROM workspace_members m WHERE m.workspace_id = $1 AND m.user_id = $2)
 	AND NOT EXISTS (
 	  SELECT 1 FROM repos vr WHERE vr.project_id = p.id AND NOT EXISTS (
@@ -100,7 +100,7 @@ func (s *Store) List(ctx context.Context, workspaceID, userID, after string) ([]
 		        COALESCE(array_agg(r.full_name ORDER BY r.full_name) FILTER (WHERE r.id IS NOT NULL), '{}'),
 		        max(r.synced_at)
 		 FROM projects p LEFT JOIN repos r ON r.project_id = p.id
-		 WHERE `+visible+` AND p.slug > $3
+		 WHERE `+Visible+` AND p.slug > $3
 		 GROUP BY p.id ORDER BY p.slug LIMIT $4`,
 		workspaceID, userID, after, PageSize+1)
 	if err != nil {
@@ -125,7 +125,7 @@ func (s *Store) List(ctx context.Context, workspaceID, userID, after string) ([]
 func (s *Store) Get(ctx context.Context, workspaceID, userID, slug string) (Project, error) {
 	var id string
 	err := s.pool.QueryRow(ctx,
-		`SELECT p.id::text FROM projects p WHERE `+visible+` AND p.slug = $3`, workspaceID, userID, slug,
+		`SELECT p.id::text FROM projects p WHERE `+Visible+` AND p.slug = $3`, workspaceID, userID, slug,
 	).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Project{}, ErrNotFound

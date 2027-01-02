@@ -1,0 +1,8 @@
+# The runner's own namespace. Fixed name: the admission policy and the ClusterRoleBinding
+# name its ServiceAccount, system:serviceaccount:shiplog-runner:shiplog-runner.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: shiplog-runner
+  labels:
+    pod-security.kubernetes.io/enforce: restricted

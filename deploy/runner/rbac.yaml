@@ -1,0 +1,111 @@
+# What the runner may do. Cluster-wide it holds only namespaces (no reads of other namespaces'
+# objects) and the right to bind shiplog-runner-task. Everything inside a task namespace comes
+# from that ClusterRole, bound in each "sl-<instance>-" namespace by a RoleBinding the runner
+# creates there, so the runner cannot read pods, logs or Deployments of other apps. No secrets,
+# configmaps, exec or volumes anywhere. admission.yaml narrows every write, RoleBindings
+# included, to the runner's own namespaces.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: shiplog-runner
+  namespace: shiplog-runner
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: shiplog-runner
+rules:
+  - apiGroups: [""]
+    resources: [namespaces]
+    verbs: [get, list, create, patch, delete]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [rolebindings]
+    verbs: [create, patch]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [clusterroles]
+    verbs: [bind]
+    resourceNames: [shiplog-runner-task]
+---
+# The runner's rights inside one task namespace; never bound cluster-wide.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: shiplog-runner-task
+rules:
+  - apiGroups: [""]
+    resources: [resourcequotas, limitranges, services]
+    verbs: [get, list, create, patch, delete]
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies]
+    verbs: [get, list, create, patch, delete]
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get, list, create, patch, delete]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, create, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: shiplog-runner
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: shiplog-runner
+subjects:
+  - kind: ServiceAccount
+    name: shiplog-runner
+    namespace: shiplog-runner
+---
+# The two cluster Services the runner reads: the Kubernetes API address (task pods wait until
+# it is blocked) and kube-dns (the isolation probe's control check).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: shiplog-runner
+  namespace: default
+rules:
+  - apiGroups: [""]
+    resources: [services]
+    verbs: [get]
+    resourceNames: [kubernetes]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: shiplog-runner
+  namespace: default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: shiplog-runner
+subjects:
+  - kind: ServiceAccount
+    name: shiplog-runner
+    namespace: shiplog-runner
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: shiplog-runner
+  namespace: kube-system
+rules:
+  - apiGroups: [""]
+    resources: [services]
+    verbs: [get]
+    resourceNames: [kube-dns]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: shiplog-runner
+  namespace: kube-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: shiplog-runner
+subjects:
+  - kind: ServiceAccount
+    name: shiplog-runner
+    namespace: shiplog-runner

@@ -1,0 +1,107 @@
+# The runner: polls the shiplog API, runs previews in "sl-<instance>-" namespaces and serves
+# preview traffic (:8080, through the wildcard Ingress) and code downloads to task pods (:8081).
+# Settings: the shiplog-runner ConfigMap (SHIPLOG_URL, SHIPLOG_PREVIEW_URL, optional limits)
+# and the shiplog-runner Secret (SHIPLOG_RUNNER_TOKEN); see README.md.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shiplog-runner
+  namespace: shiplog-runner
+  labels: { app.kubernetes.io/name: shiplog-runner }
+spec:
+  # One runner per token. Recreate, so two pods never reconcile the same tasks at once.
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app.kubernetes.io/name: shiplog-runner }
+  template:
+    metadata:
+      # Task namespaces' network rules admit the runner pods by this label.
+      labels: { app.kubernetes.io/name: shiplog-runner }
+    spec:
+      serviceAccountName: shiplog-runner
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: runner
+          image: shiplog-runner
+          imagePullPolicy: Always
+          envFrom:
+            - configMapRef: { name: shiplog-runner }
+          env:
+            - name: SHIPLOG_RUNNER_TOKEN
+              valueFrom: { secretKeyRef: { name: shiplog-runner, key: SHIPLOG_RUNNER_TOKEN } }
+            - name: SHIPLOG_RUNNER_NAMESPACE
+              valueFrom: { fieldRef: { fieldPath: metadata.namespace } }
+            - { name: SHIPLOG_RUNNER_SERVICE, value: shiplog-runner }
+            - { name: SHIPLOG_DATA_DIR, value: /var/lib/shiplog-runner }
+          ports:
+            - { name: proxy, containerPort: 8080 }
+            - { name: code, containerPort: 8081 }
+            - { name: health, containerPort: 8082 }
+          startupProbe:
+            httpGet: { path: /livez, port: health }
+            periodSeconds: 5
+            failureThreshold: 24
+          # /readyz fails while the isolation check fails, so no preview traffic arrives then.
+          readinessProbe:
+            httpGet: { path: /readyz, port: health }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /livez, port: health }
+            periodSeconds: 20
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { memory: 512Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/shiplog-runner }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        # ponytail: emptyDir code cache; a restart re-downloads code from the API (running
+        # previews keep serving meanwhile). Use a PVC if restarts become frequent. The runner
+        # keeps the cache within SHIPLOG_CODE_CACHE_MIB (default 3072, 6 archives at the API's
+        # 500 MiB cap), below this limit: going over it would evict the pod. Raise both together.
+        - name: data
+          emptyDir: { sizeLimit: 4Gi }
+        - name: tmp
+          emptyDir: { sizeLimit: 256Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: shiplog-runner
+  namespace: shiplog-runner
+  labels: { app.kubernetes.io/name: shiplog-runner }
+spec:
+  selector: { app.kubernetes.io/name: shiplog-runner }
+  ports:
+    - { name: proxy, port: 8080, targetPort: proxy }
+    - { name: code, port: 8081, targetPort: code }
+---
+# Preview traffic and health from anywhere; code downloads only from the runner's task
+# namespaces (each download also needs the task's secret).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: shiplog-runner
+  namespace: shiplog-runner
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: shiplog-runner }
+  policyTypes: [Ingress]
+  ingress:
+    - ports: [{ port: 8080 }, { port: 8082 }]
+    - from:
+        - namespaceSelector:
+            matchLabels: { app.kubernetes.io/managed-by: shiplog-runner }
+      ports: [{ port: 8081 }]

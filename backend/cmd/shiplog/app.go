@@ -42,6 +42,7 @@ import (
 	"github.com/nayanjaiswal1/shiplog/backend/internal/releasenotes"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/report"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/store/migrations"
+	"github.com/nayanjaiswal1/shiplog/backend/internal/tasks"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/users"
 	"github.com/nayanjaiswal1/shiplog/backend/internal/workspaces"
 )
@@ -65,6 +66,7 @@ type app struct {
 	mcp      *mcp.Server
 	mcpAuth  *mcpauth.Service
 	agent    *agent.Handler
+	tasks    *tasks.Service
 	stop     context.CancelFunc // ends background work
 	bg       sync.WaitGroup
 	draining atomic.Bool // SIGTERM received: /readyz fails so traffic moves away
@@ -131,6 +133,7 @@ func newApp(ctx context.Context) (*app, error) {
 		cfg: cfg, pool: pool, sessions: sessions, users: us, ws: ws, syncer: syncer, queue: queue, qa: tester, mcpAuth: mcpAuth,
 		projects: &api.Handler{Projects: store, Workspaces: ws, Sync: syncer, Reports: reports, Users: us, QA: tester, Notes: notes},
 		wsAPI:    &workspaces.Handler{S: ws},
+		tasks:    tasks.New(pool, vault, ws, store),
 		mcp: &mcp.Server{
 			Name: "shiplog", Version: version, Instructions: mcptools.Instructions,
 			Tools: mcptools.Tools(store, reports, ws, notes), Prompts: mcptools.Prompts(),
@@ -267,7 +270,14 @@ var (
 	registerLimit = ratelimit.New(100, time.Hour)    // dynamic client registration, under mcpauth's global hourly cap
 	tokenLimit    = ratelimit.New(600, time.Minute)  // OAuth token and revoke
 	webhookLimit  = ratelimit.New(3000, time.Minute) // GitHub's delivery IPs; signatures are checked after
+	// Runners: one long poll at a time plus state reports and code downloads;
+	// several runners may share one egress IP.
+	runnerLimit = ratelimit.New(1200, time.Minute)
 )
+
+// runnerMaxBody fits a state report: a 64 KiB preview.yml and 100 events of
+// 2000 characters, JSON-escaped.
+const runnerMaxBody = 4 << 20
 
 // healthRoutes serves only the probes, for the worker process.
 func (a *app) healthRoutes() http.Handler {
@@ -322,6 +332,12 @@ func (a *app) routes() http.Handler {
 		// Outside the 1 MiB JSON-API limit: GitHub payloads reach 25 MiB.
 		r.With(webhookLimit.Middleware, middleware.MaxBody(ghsync.MaxWebhookBody)).Post("/api/github/webhook", a.webhook.ServeHTTP)
 	}
+	// Runners authenticate with their own token, not a session, so they sit
+	// outside the session and CSRF group.
+	r.Group(func(r chi.Router) {
+		r.Use(runnerLimit.Middleware, middleware.MaxBody(runnerMaxBody), middleware.RequireJSON)
+		a.tasks.RunnerRoutes(r)
+	})
 	// OAuth for remote MCP clients: token requests are form-encoded, so outside RequireJSON.
 	r.Group(func(r chi.Router) {
 		r.Use(func(next http.Handler) http.Handler {
@@ -365,7 +381,11 @@ func (a *app) routes() http.Handler {
 				r.Use(a.sessions.RequireAuth, a.sessions.RequireCSRF, a.ws.Middleware)
 				r.Get("/me", a.users.HandleMe)
 				a.wsAPI.Routes(r)
-				r.Route("/projects", a.projects.Routes)
+				r.Route("/projects", func(r chi.Router) {
+					a.projects.Routes(r)
+					a.tasks.ProjectRoutes(r)
+				})
+				a.tasks.Routes(r)
 				r.Route("/agent", a.agent.Routes)
 				r.Route("/settings/anthropic-key", func(r chi.Router) {
 					r.Get("/", a.users.HandleGetAnthropicKey)

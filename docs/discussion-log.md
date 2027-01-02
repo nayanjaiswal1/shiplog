@@ -40,6 +40,9 @@ How the design got to its current shape, in order. Dates: 2026-12-03.
 13. **"Live updates: webhooks, workers, Postgres." (#27)**
     → One Postgres job queue (SKIP LOCKED, leases, backoff, dead state) runs every sync, manual, reconcile and webhook-driven, in the server's own workers. Webhooks are verified, deduplicated by delivery id, stored, and turned into coalesced per-repo refreshes that reuse the incremental sync. The agent replay queue keeps its own table: its rows are the test-run history and its claims are gated by browser slots shared with live sessions. The queue stays in shiplog until MindForge needs one.
 
+14. **"One dashboard to run AI agents, a preview for each task, open source, and merge it with shiplog."**
+    → A Tasks section plus a separate runner program, the only part that can start containers. Built for many users, projects and machines. Kubernetes first, with a namespace for each task; plain Docker before the public release. The first feature's spec still waits for approval. Each task gets its own data. The runner's machine holds code; the shiplog server still does not. See [tasks/spec.md](tasks/spec.md), [tasks/design.md](tasks/design.md) and [open-source.md](open-source.md).
+
 ## Decisions taken
 
 - Separate product, MindForge as first user

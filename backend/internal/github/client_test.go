@@ -2,6 +2,7 @@ package github
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -63,5 +64,39 @@ func TestGetPlainForbiddenIsNotRetried(t *testing.T) {
 	var out any
 	if _, err := New(srv.URL, "tok").Get(context.Background(), "/x", "", &out); err == nil || calls.Load() != 1 {
 		t.Fatalf("plain 403 must fail once, err=%v calls=%d", err, calls.Load())
+	}
+}
+
+func TestRefCommitTakesBranchesAndTagsOnly(t *testing.T) {
+	const (
+		head = "1111111111111111111111111111111111111111"
+		tag  = "2222222222222222222222222222222222222222"
+		tip  = "3333333333333333333333333333333333333333"
+	)
+	obj := func(w http.ResponseWriter, sha, typ string) {
+		_, _ = w.Write([]byte(`{"object":{"sha":"` + sha + `","type":"` + typ + `"}}`))
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/o/r/git/ref/heads/feat/x":
+			obj(w, head, "commit")
+		case "/repos/o/r/git/ref/tags/v1":
+			obj(w, tag, "tag")
+		case "/repos/o/r/git/tags/" + tag:
+			obj(w, tip, "commit")
+		default: // a fork-network sha served under /commits/ is never asked for
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "tok")
+	ctx := context.Background()
+	for ref, want := range map[string]string{"feat/x": head, "v1": tip} {
+		if got, err := c.RefCommit(ctx, "o/r", ref); err != nil || got != want {
+			t.Errorf("RefCommit(%q) = %q, %v; want %q", ref, got, err, want)
+		}
+	}
+	if _, err := c.RefCommit(ctx, "o/r", tip); !errors.Is(err, ErrNotFound) {
+		t.Errorf("a raw commit sha must not resolve, got %v", err)
 	}
 }
